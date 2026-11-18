@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memorize</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo"></span>Memorize</div>
+  <div class="seg" id="tabs" hidden>
+    <button class="seg-btn" data-tab="overview">Overview</button>
+    <button class="seg-btn" data-tab="models">Models</button>
+    <button class="seg-btn" data-tab="keys">API keys</button>
+    <button class="seg-btn" data-tab="activity">Activity</button>
+  </div>
+  <div class="head-right">
+    <span class="meter" id="meter" hidden></span>
+    <span class="dot" id="conn" hidden></span>
+    <button class="icon-btn btn-ghost" id="logout" aria-label="Log out" hidden><span class="icon"><svg viewBox="0 0 16 16"><path d="M6 3H3.5v10H6M10 5l3 3-3 3M13 8H6"/></svg></span></button>
+  </div>
+</header>
+
+<div id="auth" hidden></div>
+
+<main id="app" hidden>
+  <section data-page="overview" hidden>
+    <div class="grid3" id="system"></div>
+    <div class="panel"><div class="panel-head"><h2>VRAM budget</h2><div class="head-right small muted" id="budget-note"></div></div>
+      <div class="budget" id="budget"></div>
+      <div class="facts" id="budget-facts"></div>
+    </div>
+    <div class="panel"><div class="panel-head"><h2>Loaded now</h2></div><div id="loaded"></div></div>
+    <div class="panel"><div class="panel-head"><h2>Sets</h2><div class="head-right small muted">Higher priority wins when memory is short</div></div><div class="sets" id="sets"></div></div>
+  </section>
+
+  <section data-page="models" hidden>
+    <div id="groups" style="display:flex;flex-direction:column;gap:14px"></div>
+  </section>
+
+  <section data-page="keys" hidden>
+    <div class="grid-keys">
+      <div class="panel">
+        <div class="panel-head"><h2>API keys</h2><div class="head-right"><button class="btn btn-primary" id="new-key">New key</button></div></div>
+        <div class="keylist" id="keylist"></div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div class="panel" id="key-editor"></div>
+        <div class="panel" id="key-stats" hidden></div>
+        <div class="panel">
+          <div class="panel-head"><h2>Web UI password</h2></div>
+          <form id="password-form" class="row">
+            <input class="input" type="password" id="pw-current" placeholder="Current password" autocomplete="current-password">
+            <input class="input" type="password" id="pw-new" placeholder="New password" autocomplete="new-password">
+            <button class="btn" type="submit">Change</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section data-page="activity" hidden>
+    <div class="panel">
+      <div class="panel-head"><h2>Recent requests</h2>
+        <div class="head-right"><div class="seg" id="recent-filter">
+          <button class="seg-btn on" data-f="">All</button><button class="seg-btn" data-f="stt">STT</button><button class="seg-btn" data-f="tts">TTS</button><button class="seg-btn" data-f="llm">LLM</button><button class="seg-btn" data-f="embed">Embed</button>
+        </div></div></div>
+      <div class="scroll"><table id="recent"></table></div>
+    </div>
+    <div class="panel"><div class="panel-head"><h2>Scheduler decisions</h2></div><div class="scroll"><table id="decisions"></table></div></div>
+  </section>
+</main>
+<div id="toast"></div>
+<script src="/ui/app.js"></script>
+</body>
+</html>

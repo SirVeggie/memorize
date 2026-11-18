@@ -1,4 +1,4 @@
-"""What depends on the operating system: making worker processes die with the gateway, process trees,
+"""What depends on the operating system: making worker processes die with Memorize, process trees,
 and per-process GPU and RAM use. Windows today; a Linux port replaces this module's internals only."""
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ from typing import Any
 
 
 def log(msg: str) -> None:
-    print(f"[gateway] {msg}", flush=True)
+    print(f"[memorize] {msg}", flush=True)
 
 
 # --------------------------------------------------------------------------- #
-# Windows job object: workers die with the gateway, even if it crashes.
+# Windows job object: workers die with the server, even if it crashes.
 # --------------------------------------------------------------------------- #
 class KillOnCloseJob:
     def __init__(self) -> None:
@@ -57,7 +57,7 @@ class KillOnCloseJob:
             self.handle = handle
             self._k32 = k32
         else:
-            log("could not create a job object; workers may outlive a crashed gateway")
+            log("could not create a job object; workers may outlive a crashed server")
 
     def add(self, proc: subprocess.Popen) -> None:
         if self.handle is not None:

@@ -1,7 +1,7 @@
-"""Qwen3-ASR-0.6B worker for the audio gateway (Memorize).
+"""Qwen3-ASR-0.6B worker for Memorize (Memorize).
 
 Runs llama.cpp's llama-server with the model as a child process (it has no transcription endpoint of its own: audio
-goes in as a chat message) and adapts it to the gateway's STT worker contract:
+goes in as a chat message) and adapts it to Memorize's STT worker contract:
 
   GET  /health
   POST /v1/audio/transcriptions   OpenAI multipart: file, model, response_format (json | text | verbose_json),
@@ -33,7 +33,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import PlainTextResponse
 
 HERE = Path(__file__).resolve().parent
-LLAMA_SERVER = Path(os.environ.get("QWEN_ASR_SERVER", HERE / "../../releases/b11574-v264/bin/llama-server.exe")).resolve()
+LLAMA_SERVER = Path(os.environ.get("QWEN_ASR_SERVER", "C:/llama.cpp/releases/b11574-v264/bin/llama-server.exe")).resolve()
 MODELS = Path(os.environ.get("QWEN_ASR_MODELS", r"C:\llm-models\asr"))
 MODEL = MODELS / os.environ.get("QWEN_ASR_MODEL", "Qwen3-ASR-0.6B-Q8_0.gguf")
 MMPROJ = MODELS / os.environ.get("QWEN_ASR_MMPROJ", "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf")
@@ -43,7 +43,7 @@ RATE = 16000
 
 
 # --------------------------------------------------------------------------- #
-# llama-server, in a job object so it dies with this worker (the gateway stops workers with TerminateProcess).
+# llama-server, in a job object so it dies with this worker (Memorize stops workers with TerminateProcess).
 # --------------------------------------------------------------------------- #
 def kill_with_me(proc: subprocess.Popen) -> None:
     if sys.platform != "win32":

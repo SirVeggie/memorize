@@ -1,7 +1,7 @@
-"""ZONOS3-Mini worker for the audio gateway.
+"""ZONOS3-Mini worker for Memorize.
 
-Runs Zyphra's C++ server (repo/servers/ggml, built by build-cpu.cmd) as a child process and adapts it to the
-gateway's worker contract:
+Runs Zyphra's C++ server (repo/servers/ggml, built by build-cpu.cmd) as a child process and adapts it to
+Memorize's worker contract:
 
   GET  /health
   GET  /voices
@@ -52,7 +52,7 @@ OPTION_KEYS = {"language", "seed", "controls", "control_spans", "temperature", "
 # guide's range for the base model (angry / happy x2-3, sad x4-6, calm x4, scared x8, confused x2; whisper x2 is
 # strong, x4 breaks speech): measured on the shipped voices (reference mode), lower doses of whisper, sad and
 # expressive barely changed the audio. Option "tag_strength" scales them all per request.
-# A tag anywhere in a chunk applies to the whole chunk. The gateway repeats the active style on later chunks until
+# A tag anywhere in a chunk applies to the whole chunk. Memorize repeats the active style on later chunks until
 # [normal], and when streaming text in (WS /tts/v1/stream) it starts a new chunk at a style tag.
 TAG_CONTROLS: dict[str, dict[str, float]] = {
     "whispering": {"delivery.whisper": 2.5},
@@ -90,7 +90,7 @@ def tag_controls(text: str) -> tuple[str, dict[str, float]]:
 
 
 # --------------------------------------------------------------------------- #
-# The C++ server, in a job object so it dies with this worker (the gateway stops workers with TerminateProcess).
+# The C++ server, in a job object so it dies with this worker (Memorize stops workers with TerminateProcess).
 # --------------------------------------------------------------------------- #
 def kill_with_me(proc: subprocess.Popen) -> None:
     if sys.platform != "win32":

@@ -1,0 +1,791 @@
+"""Memorize core: the configuration, model workers, memory admission and stats.
+
+Every model is a worker process (a llama-server, or a Python server in its own venv) that Memorize starts on demand on a
+free local port and stops when idle. Models are grouped (stt, tts, llm, embed, post) and spread over slots: models in
+one slot swap, models in different slots stay loaded side by side. Before anything loads, the scheduler (scheduler.py)
+checks that it fits in the memory budget and picks what to evict, or refuses.
+"""
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import os
+import socket
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import httpx
+import yaml
+from fastapi import HTTPException
+
+SERVER = Path(__file__).resolve().parent
+ROOT = SERVER.parent
+STATE = ROOT / "state"
+
+
+def log(msg: str) -> None:
+    print(f"[memorize] {msg}", flush=True)
+
+
+def load_env_file(path: Path) -> None:
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"'))
+
+
+load_env_file(ROOT / ".env")
+CONFIG_PATH = Path(os.environ.get("MEMORIZE_CONFIG", ROOT / "config.yaml"))
+
+import auth  # noqa: E402
+import scheduler  # noqa: E402
+from cmdline import apply_macros, split_cmd  # noqa: E402
+from machine import GPU, JOB, process_tree, psutil, ram_of  # noqa: E402
+from scheduler import Scheduler, Unit  # noqa: E402
+
+client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10))  # to the workers
+
+
+# --------------------------------------------------------------------------- #
+# Workers and swapping
+# --------------------------------------------------------------------------- #
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def expand(value: str, port: int) -> str:
+    return str(value).replace("${PORT}", str(port))
+
+
+@dataclass
+class ModelConfig:
+    name: str
+    category: str
+    cmd: list[str]
+    cwd: Path
+    env: dict[str, str]
+    health: str = "/health"
+    aliases: list[str] = field(default_factory=list)
+    start_timeout: float = 300.0
+    ttl: float = 0.0  # seconds idle before unloading; 0 = keep loaded
+    description: str = ""
+    # TTS only: how text is handed to the model. See speech.CHUNKERS.
+    #   sentence  Memorize splits text into sentences and streams each one as it is done
+    #   native    the model streams by itself; it gets the whole text in one piece
+    streaming: str = "sentence"
+    # TTS only: the voice list, served without loading the model.
+    #   voices      fixed voice names
+    #   voices_dir  folder whose *.wav file names are added as voices (read on every request)
+    # With neither set, the worker is asked, which loads the model.
+    voices: list[str] | None = None
+    voices_dir: Path | None = None
+    default_voice: str | None = None
+    # TTS only: tags like [whispering] that set a style. Once used, a style tag is repeated on the
+    # following chunks until another style tag or [normal]. See speech.carry_styles.
+    style_tags: list[str] = field(default_factory=list)
+    sound_tags: list[str] = field(default_factory=list)  # one-off tags like [laugh]; listed only
+    # For clients: free-form capability flags (e.g. speed, cloning) and a Markdown guide file,
+    # read on every request so it can be edited without a restart.
+    features: dict[str, Any] = field(default_factory=dict)
+    guide: Path | None = None
+    # Variants: `base` names another model whose worker this one shares (no reload when switching
+    # between them); everything not set on the variant comes from the base. `post` names a post
+    # processor from the config's `post:` section that the audio is run through (e.g. lavasr).
+    base: str | None = None
+    post: str | None = None
+    keep_warm: bool = True  # TTS: allow the keep-warm pings (off for CPU models, where they only cost CPU)
+    # TTS: cut the text at style tags and [normal] mid-chunk, for workers that apply a style per generation
+    # (Zonos, VoxCPM2) rather than inline (Chatterbox reads tags as tokens inside one generation).
+    split_at_styles: bool = False
+    # TTS: any bracketed text is a style tag (not only style_tags), e.g. [warm, teasing, a little smug] for VoxCPM2.
+    free_form_styles: bool = False
+    # The model to use instead when this one doesn't fit in memory (e.g. its CPU variant). See scheduler.py.
+    fallback: str | None = None
+
+
+STREAMING_MODES = ("sentence", "native")
+
+
+class Worker:
+    def __init__(self, cfg: ModelConfig) -> None:
+        self.cfg = cfg
+        self.name = cfg.name
+        self.port = free_port()
+        self.proc: subprocess.Popen | None = None
+        self.inflight = 0
+        self.idle = asyncio.Event()
+        self.idle.set()
+        self.last_used = time.monotonic()
+        self.started_at = 0.0
+        self.load_s = 0.0
+        self.ttl = cfg.ttl  # idle seconds before unloading; the web UI can change it for this load
+        self.error: str | None = None  # last request failure; the next request restarts the worker
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    async def start(self) -> None:
+        cfg = self.cfg
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "PORT": str(self.port)}
+        env.update({k: expand(v, self.port) for k, v in cfg.env.items()})
+        cmd = [expand(part, self.port) for part in cfg.cmd]
+        exe = Path(cmd[0])
+        if not exe.is_absolute() and (cfg.cwd / exe).exists():
+            cmd[0] = str((cfg.cwd / exe).resolve())
+        log(f"starting {cfg.category}:{self.name} on port {self.port}")
+        started = time.monotonic()
+        self.proc = subprocess.Popen(cmd, cwd=cfg.cwd, env=env)
+        JOB.add(self.proc)
+        deadline = started + cfg.start_timeout
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"{self.name} exited with code {self.proc.returncode} while starting")
+            with contextlib.suppress(httpx.HTTPError):
+                r = await client.get(self.base + cfg.health, timeout=2)
+                if r.status_code == 200:
+                    self.started_at = time.monotonic()
+                    self.load_s = self.started_at - started
+                    log(f"{self.name} ready in {self.load_s:.1f}s")
+                    return
+            await asyncio.sleep(0.25)
+        await self.stop()
+        raise RuntimeError(f"{self.name} did not become healthy within {cfg.start_timeout:.0f}s")
+
+    async def stop(self) -> None:
+        if self.proc is None:
+            return
+        proc, self.proc = self.proc, None
+        SCHED.unloaded(self.name)
+        if proc.poll() is None:
+            log(f"stopping {self.cfg.category}:{self.name}")
+            proc.terminate()
+            try:
+                await asyncio.to_thread(proc.wait, 10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                await asyncio.to_thread(proc.wait)
+
+
+class Category:
+    """One slot: its models swap, at most one is loaded."""
+
+    def __init__(self, name: str, models: dict[str, ModelConfig], default: str | None, swap_wait: float) -> None:
+        self.name = name
+        self.models = models
+        self.default = default or next(iter(models), None)
+        self.swap_wait = swap_wait
+        self.current: Worker | None = None
+        self.loading: str | None = None  # the model being started, for the web UI
+        self.load_error: dict[str, str] = {}  # model -> why its last load failed
+        self.lock = asyncio.Lock()
+        self.lookup: dict[str, str] = {}
+        for cfg in models.values():
+            self.lookup[cfg.name.lower()] = cfg.name
+            for alias in cfg.aliases:
+                self.lookup[str(alias).lower()] = cfg.name
+
+    def resolve(self, requested: str | None) -> str:
+        if requested and requested.lower() in self.lookup:
+            return self.lookup[requested.lower()]
+        if self.current is not None:
+            return self.current.name
+        if self.default is None:
+            raise HTTPException(503, f"no {self.name} models configured")
+        return self.default
+
+    def worker_name(self, name: str) -> str:
+        """The model whose process serves `name`: its base for a variant, else itself."""
+        return self.models[name].base or name
+
+    def is_loaded(self, name: str) -> bool:
+        return self.current is not None and self.current.name == self.worker_name(name)
+
+    async def _ensure(self, name: str) -> Worker:
+        async with self.lock:
+            cur = self.current
+            if cur is not None and cur.name == name and cur.alive() and not cur.error:
+                return cur
+            if cur is not None:
+                if cur.error:
+                    log(f"restarting {cur.name} after a failed request: {cur.error}")
+                elif cur.inflight and cur.alive():
+                    log(f"waiting for {cur.inflight} request(s) on {cur.name} before swapping to {name}")
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(cur.idle.wait(), self.swap_wait)
+                await cur.stop()
+                self.current = None
+            worker = Worker(self.models[name])
+            self.loading = name
+            try:
+                await worker.start()
+            except Exception as e:
+                await worker.stop()
+                self.load_error[name] = str(e)
+                raise HTTPException(503, f"could not load {name}: {e}") from e
+            finally:
+                self.loading = None
+            self.load_error.pop(name, None)
+            SCHED.loaded(name, worker.load_s)
+            stats(name)["loads"] += 1
+            stats(name)["load_s"] = round(worker.load_s, 1)
+            self.current = worker
+            return worker
+
+    @contextlib.asynccontextmanager
+    async def use(self, requested: str | None):
+        """Hold the worker for `requested` (a model, alias or variant). Variants share their base's worker."""
+        name = self.worker_name(self.resolve(requested))
+        while True:
+            worker = await self._ensure(name)
+            # A swap may have happened between _ensure and here; retry if so.
+            if self.current is worker:
+                break
+        worker.inflight += 1
+        worker.idle.clear()
+        speech = self.name.split(":")[0] in ("stt", "tts")
+        if speech:
+            note_activity()
+        requested = self.resolve(requested)
+        SCHED.touch(requested)
+        SCHED.touch(name)
+        try:
+            yield worker
+        finally:
+            worker.inflight -= 1
+            worker.last_used = time.monotonic()
+            SCHED.touch(requested)
+            SCHED.touch(name)
+            if worker.inflight == 0:
+                worker.idle.set()
+            if speech:
+                note_activity()
+
+    async def unload(self) -> None:
+        async with self.lock:
+            if self.current is not None:
+                await self.current.stop()
+                self.current = None
+
+
+class Group:
+    """All models of one kind (stt, tts, llm, embed), spread over slots (a model's `slot` setting). Models in one slot
+    swap; each slot keeps its own model loaded, so different slots stay up side by side. Has the same interface as
+    Category; a request without a known model goes to the default model's slot."""
+
+    def __init__(self, name: str, slots: dict[str, Category], default: str | None) -> None:
+        self.name = name
+        self.slots = slots
+        self.models = {n: m for c in slots.values() for n, m in c.models.items()}
+        self.lookup = {k: v for c in slots.values() for k, v in c.lookup.items()}
+        self.slot_of = {n: c for c in slots.values() for n in c.models}
+        self.default = default if default in self.models else next(iter(self.models), None)
+
+    @property
+    def main(self) -> Category | None:
+        return self.slot_of.get(self.default) if self.default else None
+
+    @property
+    def current(self) -> Worker | None:
+        """The loaded worker of the default model's slot."""
+        return self.main.current if self.main else None
+
+    def resolve(self, requested: str | None) -> str:
+        if requested and requested.lower() in self.lookup:
+            return self.lookup[requested.lower()]
+        if self.main is None:
+            raise HTTPException(503, f"no {self.name} models configured")
+        return self.main.resolve(None)
+
+    def worker_name(self, name: str) -> str:
+        return self.slot_of[name].worker_name(name)
+
+    def is_loaded(self, name: str) -> bool:
+        return self.slot_of[name].is_loaded(name)
+
+    def loaded(self) -> list[str]:
+        return [c.current.name for c in self.slots.values() if c.current is not None]
+
+    @contextlib.asynccontextmanager
+    async def use(self, requested: str | None):
+        """Like Category.use, but a model that isn't loaded is admitted by the scheduler first: it may evict other
+        models, run on its fallback instead, or be refused (503)."""
+        name = self.resolve(requested)
+        slot = self.slot_of[name]
+        fb = self.models[name].fallback
+        if (not slot.is_loaded(name) and fb in self.models and self.slot_of[fb].is_loaded(fb)
+                and time.monotonic() < FALLBACK_RETRY.get(name, 0)):
+            name, slot = fb, self.slot_of[fb]  # on the fallback; the preferred model is retried now and then
+        elif not slot.is_loaded(name) or (slot.current is not None and (slot.current.error or not slot.current.alive())):
+            name = await admit_model(self, name)
+            slot = self.slot_of[name]
+        start_warm(name)
+        async with slot.use(name) as w:
+            yield w
+
+    async def unload(self) -> None:
+        for c in self.slots.values():
+            await c.unload()
+
+
+GROUPS = ("stt", "tts", "llm", "embed")
+SECTIONS = (*GROUPS, "post")
+
+
+def read_config(path: Path) -> dict[str, Any]:
+    """config.yaml plus the files it includes (e.g. llm.yaml): their model sections, macros, sets and footprints
+    are merged into it."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    for inc in raw.get("include") or []:
+        extra = yaml.safe_load((path.parent / inc).read_text(encoding="utf-8")) or {}
+        for key, value in extra.items():
+            if key in SECTIONS and isinstance(value, dict):
+                section = raw.setdefault(key, {}) or {}
+                raw[key] = section
+                for sub, v in value.items():
+                    if sub in ("models", "defaults") and isinstance(v, dict):
+                        section[sub] = {**(section.get(sub) or {}), **v}
+                    else:
+                        section.setdefault(sub, v)
+            elif key in ("macros", "footprints", "sets") and isinstance(value, dict):
+                raw[key] = {**(raw.get(key) or {}), **value}
+            else:
+                raw.setdefault(key, value)
+    return raw
+
+
+def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict[str, Any]]:
+    """Returns the groups, the post processors (one single-model category each) and the raw config."""
+    raw = read_config(path)
+    base = path.parent
+    swap_wait = float(raw.get("swapWait", 30))
+    post_names = set((raw.get("post") or {}).keys())
+    global_macros = {str(k): str(v) for k, v in (raw.get("macros") or {}).items()}
+
+    def build(cat: str, name: str, m: dict) -> ModelConfig:
+        macros = {**global_macros, **{str(k): str(v) for k, v in (m.get("macros") or {}).items()}}
+        cmd = m["cmd"]
+        cmd = split_cmd(apply_macros(cmd, macros)) if isinstance(cmd, str) else [apply_macros(str(c), macros) for c in cmd]
+        streaming = str(m.get("streaming", "sentence")).lower()
+        if cat == "tts" and streaming not in STREAMING_MODES:
+            raise ValueError(f"{name}: streaming must be one of {', '.join(STREAMING_MODES)}")
+        if m.get("post") and m["post"] not in post_names:
+            raise ValueError(f"{name}: post processor '{m['post']}' is not in the post: section")
+        return ModelConfig(
+                name=name,
+                category=cat,
+                cmd=cmd,
+                cwd=(base / apply_macros(str(m.get("cwd", ".")), macros)).resolve(),
+                env={str(k): apply_macros(str(v), macros) for k, v in (m.get("env") or {}).items()},
+                health=m.get("health", "/health"),
+                aliases=list(m.get("aliases") or []),
+                start_timeout=float(m.get("startTimeout", raw.get("startTimeout", 300))),
+                ttl=float(m.get("ttl", raw.get("ttl", 0))),
+                description=m.get("description", ""),
+                streaming=streaming,
+                voices=[str(v) for v in m["voices"]] if "voices" in m else None,
+                voices_dir=(base / m["voicesDir"]).resolve() if m.get("voicesDir") else None,
+                default_voice=m.get("defaultVoice"),
+                style_tags=[str(t).strip("[] ").lower() for t in (m.get("styleTags") or [])],
+                sound_tags=[str(t).strip("[] ").lower() for t in (m.get("soundTags") or [])],
+                features=dict(m.get("features") or {}),
+                guide=(base / m["guide"]).resolve() if m.get("guide") else None,
+                base=m.get("base"),
+                post=m.get("post"),
+                keep_warm=bool(m.get("keepWarm", True)),
+                split_at_styles=bool(m.get("splitAtStyles", False)),
+                free_form_styles=bool(m.get("freeFormStyles", False)),
+                fallback=m.get("fallback"),
+            )
+
+    groups: dict[str, Group] = {}
+    for cat in GROUPS:
+        section = raw.get(cat) or {}
+        defaults = section.get("defaults") or {}
+        raw_models = {n: {**defaults, **(m or {})} for n, m in (section.get("models") or {}).items()}
+        by_slot: dict[str, dict[str, ModelConfig]] = {}
+        for name, m in raw_models.items():
+            if m.get("base"):
+                parent = raw_models.get(m["base"])
+                if parent is None or parent.get("base"):
+                    raise ValueError(f"{name}: base '{m['base']}' must be a non-variant model in {cat}")
+                # Inherit everything from the base except its names (so also its slot: they share a worker).
+                m = {**{k: v for k, v in parent.items() if k != "aliases"}, **m}
+                m.setdefault("slot", parent.get("slot") or (m["base"] if cat == "llm" else cat))
+            # LLMs each get their own slot unless they name one: the scheduler decides which fit side by side.
+            slot = str(m.get("slot") or (name if cat == "llm" else cat))
+            by_slot.setdefault(slot, {})[name] = build(cat, name, m)
+        default = section.get("default")
+        slots = {slot: Category(cat if slot == cat else f"{cat}:{slot}", models,
+                                default if default in models else None, swap_wait)
+                 for slot, models in by_slot.items()}
+        groups[cat] = Group(cat, slots, default)
+
+    post: dict[str, Category] = {}
+    for name, m in (raw.get("post") or {}).items():
+        post[name] = Category(f"post:{name}", {name: build("post", name, m)}, name, swap_wait)
+    return groups, post, raw
+
+
+CATEGORIES, POST, RAW_CONFIG = load_config(CONFIG_PATH)
+STT = CATEGORIES["stt"]
+TTS = CATEGORIES["tts"]
+LLM = CATEGORIES["llm"]
+EMBED = CATEGORIES["embed"]
+ALL_CATEGORIES = [*(c for g in CATEGORIES.values() for c in g.slots.values()), *POST.values()]
+
+
+def category_of(name: str) -> Category | None:
+    """The slot (or post processor) that serves model `name`."""
+    return next((c for c in ALL_CATEGORIES if name in c.models), None)
+
+
+def group_of(name: str) -> str | None:
+    """stt, tts, llm, embed or post."""
+    for g, group in CATEGORIES.items():
+        if name in group.models:
+            return g
+    return "post" if name in POST else None
+
+
+# --------------------------------------------------------------------------- #
+# Memory scheduling (scheduler.py decides; this part measures, loads and evicts)
+# --------------------------------------------------------------------------- #
+SCHED = Scheduler(RAW_CONFIG, STATE)
+LOAD_LOCK = asyncio.Lock()  # one load at a time: parallel loads were slow here, and it keeps measurements clean
+FALLBACK_RETRY: dict[str, float] = {}  # model -> when to try it again after running on its fallback
+MODEL_FILE_FLAGS = ("-m", "--model", "--mmproj", "-md", "--model-draft")
+
+
+def estimate(name: str) -> tuple[int, int] | None:
+    """A first guess at a llama-server model's footprint before it was ever measured: its GGUF files (weights,
+    projector, draft model) plus the KV cache for its context."""
+    cat = category_of(name)
+    if cat is None or name not in cat.models:
+        return None
+    cfg = cat.models[name]
+    args = cfg.cmd
+    vram = 0
+    for i, flag in enumerate(args[:-1]):
+        if flag in MODEL_FILE_FLAGS:
+            if flag == "--mmproj" and "--no-mmproj-offload" in args:
+                continue
+            f = Path(args[i + 1])
+            f = f if f.is_absolute() else cfg.cwd / f
+            with contextlib.suppress(OSError):
+                vram += f.stat().st_size
+    if not vram:
+        return None
+    ctx = next((int(args[i + 1]) for i, a in enumerate(args[:-1]) if a in ("-c", "--ctx-size") and args[i + 1].isdigit()), 8192)
+    return vram + int((0.6 + ctx / 32000 * 0.9) * scheduler.GB), int(1.5 * scheduler.GB)
+
+
+SCHED.estimate = estimate
+
+
+async def measure_units(fresh: bool = True) -> tuple[list[Unit], dict[str, Any]]:
+    gpu = await GPU.read(fresh=fresh)
+    per = gpu.get("per_pid") or {}
+    units = []
+    for cat in ALL_CATEGORIES:
+        w = cat.current
+        if w is None or not w.alive():
+            continue
+        pids = process_tree(w.proc.pid)
+        units.append(Unit(w.name, cat.name, sum(per.get(p, 0) for p in pids), ram_of(pids) or 0, w.inflight, cat.unload))
+    return units, gpu
+
+
+def free_ram() -> int:
+    return psutil.virtual_memory().available - SCHED.ram_reserve if psutil is not None else 1 << 50
+
+
+def model_loaded(model: str) -> bool:
+    for group in CATEGORIES.values():
+        if model in group.models:
+            return group.is_loaded(model)
+    return model in POST and POST[model].is_loaded(model)
+
+
+async def evict(units: list[Unit], why: str) -> None:
+    if not units:
+        return
+    before = (await GPU.read(fresh=True)).get("used") or 0
+    for u in units:
+        SCHED.log("evicted", u.name, why)
+        log(f"evicting {u.name} ({u.vram / scheduler.GB:.1f} GB): {why}")
+        await u.evict()
+    expect = before - int(sum(u.vram for u in units) * 0.8)
+    for _ in range(20):  # freed memory shows up a moment after the processes exit
+        if ((await GPU.read(fresh=True)).get("used") or 0) <= expect:
+            break
+        await asyncio.sleep(0.5)
+
+
+Option = tuple[str, str, str, Callable[[], Awaitable[Any]]]  # (requested model, scheduled name, slot, load)
+
+
+async def admit(options: list[Option], only_idle: bool = False) -> str:
+    """Make room for the first option that can load (the requested model, then its fallbacks) and load it, one load at a
+    time. Returns the requested-model name that was loaded. Raises 503 when nothing fits (after waiting, if its set
+    says so)."""
+    first = options[0][1]
+    policy = SCHED.policy(first)
+    on_full = policy.on_full if policy else "fallback"
+    tries = options if on_full in ("fallback", "wait") else options[:1]
+    deadline = time.monotonic() + (policy.wait_s if policy is not None and on_full == "wait" else 0)
+    while True:
+        async with LOAD_LOCK:
+            units, gpu = await measure_units()
+            used_v, free_r = gpu.get("used") or 0, free_ram()
+            reasons = []
+            for requested, name, slot, load in tries:
+                if model_loaded(name) and not any(c.current is not None and c.current.name == name and c.current.error
+                                                  for c in ALL_CATEGORIES):
+                    return requested  # e.g. the fallback is already up
+                plan = SCHED.plan(name, slot, units, used_v, free_r, only_idle=only_idle)
+                if not plan.ok:
+                    reasons.append(plan.reason)
+                    continue
+                await evict(plan.evict, f"making room for {name}")
+                t0 = time.monotonic()
+                await load()
+                for u in (await measure_units())[0]:  # weights and KV cache are allocated by now
+                    if u.name == name:
+                        SCHED.observe(name, u.vram, u.ram)
+                note = f"{plan.need_vram / scheduler.GB:.1f} GB" + (f", instead of {first} (doesn't fit)" if name != first else "")
+                SCHED.log("loaded", name, f"{note}, in {time.monotonic() - t0:.0f} s")
+                return requested
+        if time.monotonic() < deadline:
+            await asyncio.sleep(3)
+            continue
+        reason = reasons[0] if reasons else f"{first} can't load"
+        SCHED.log("refused", first, reason)
+        log(f"refused {first}: {reason}")
+        raise HTTPException(503, reason, headers={"Retry-After": "30"})
+
+
+async def admit_model(container: Group | Category, model: str, fallbacks: bool = True, only_idle: bool = False) -> str:
+    """Admit a model (a variant loads its base's worker), trying its fallback chain if it doesn't fit."""
+    options: list[Option] = []
+    seen = set()
+    m: str | None = model
+    while m and m not in seen and m in container.models:
+        seen.add(m)
+        slot = container.slot_of[m] if isinstance(container, Group) else container
+        wn = slot.worker_name(m)
+        options.append((m, wn, slot.name, (lambda s=slot, w=wn: s._ensure(w))))
+        m = container.models[m].fallback if fallbacks else None
+    chosen = await admit(options, only_idle=only_idle)
+    if chosen != model:
+        FALLBACK_RETRY[model] = time.monotonic() + 60
+    return chosen
+
+
+_warming: set[str] = set()
+
+
+def start_warm(trigger: str) -> None:
+    """A request for a set's warm trigger (e.g. speech input for realtime-voice) loads the set's other members in the
+    background, but only into room that's free or held by idle models."""
+    for s, members in SCHED.warm_targets(trigger):
+        if s.name not in _warming:
+            _warming.add(s.name)
+            asyncio.create_task(warm_set(s.name, members))
+
+
+async def warm_set(set_name: str, members: list[list[str]], only_idle: bool = True) -> None:
+    try:
+        for alts in members:
+            if any(model_loaded(a) for a in alts if "*" not in a):
+                continue
+            target = next((a for a in alts if "*" not in a and any(a in g.models for g in CATEGORIES.values())), None)
+            if target is None:
+                continue
+            try:
+                group = next(g for g in CATEGORIES.values() if target in g.models)
+                await admit_model(group, target, fallbacks=False, only_idle=only_idle)
+            except HTTPException as e:
+                SCHED.log("warm skipped", target, f"for {set_name}: {e.detail}")
+    except Exception as e:
+        log(f"warming {set_name} failed: {e!r}")
+    finally:
+        _warming.discard(set_name)
+
+
+async def monitor() -> None:
+    """Measure every loaded model every few seconds (its peak becomes its learned footprint), save stats now and then,
+    and when something outside Memorize (a game, say) pushes use past the ceiling, unload idle models."""
+    ticks = 0
+    while True:
+        await asyncio.sleep(3)
+        ticks += 1
+        try:
+            units, gpu = await measure_units(fresh=True)
+            for u in units:
+                SCHED.observe(u.name, u.vram, u.ram)
+            if ticks % 10 == 0:
+                SCHED.checkpoint()
+                auth.KEYS.save_if_dirty()
+            ceiling = max([SCHED.ceiling(u.name) for u in units] or [SCHED.vram_ceiling])  # a big LLM may go higher
+            over = (gpu.get("used") or 0) - ceiling
+            if over > 512 * 2**20 and not LOAD_LOCK.locked():
+                now = time.monotonic()
+                idle = sorted((u for u in units if not u.inflight and SCHED.rank(u.name, now) == (-1, False)),
+                              key=lambda u: SCHED.last_used.get(u.name, 0))
+                chosen, freed = [], 0
+                for u in idle:
+                    if freed >= over:
+                        break
+                    chosen.append(u)
+                    freed += u.vram
+                if chosen:
+                    async with LOAD_LOCK:
+                        await evict(chosen, f"GPU use is {over / scheduler.GB:.1f} GB over the ceiling")
+        except Exception as e:
+            log(f"monitor: {e!r}")
+
+
+async def idle_reaper() -> None:
+    while True:
+        await asyncio.sleep(10)
+        for cat in ALL_CATEGORIES:
+            w = cat.current
+            if w and w.ttl > 0 and w.inflight == 0 and time.monotonic() - w.last_used > w.ttl:
+                log(f"{w.name} idle for {w.ttl:.0f}s, unloading")
+                SCHED.log("unloaded", w.name, f"idle for {w.ttl / 60:.0f} min")
+                await cat.unload()
+
+
+async def preload() -> None:
+    for name in RAW_CONFIG.get("preload") or []:
+        group = next((g for g in CATEGORIES.values() if name in g.models), None)
+        if group is None:
+            log(f"preload: unknown model {name}")
+            continue
+        try:
+            async with group.use(name):
+                pass
+        except Exception as e:
+            log(f"preload of {name} failed: {getattr(e, 'detail', e)}")
+
+
+# --------------------------------------------------------------------------- #
+# Keep-warm: the GPU drops to idle clocks a few seconds after a request, and the next request then
+# waits ~100-330 ms for it to clock back up. While a conversation is active (any STT or TTS
+# request in the last `duration` seconds, or an STT stream open), a tiny generation on the loaded
+# TTS model every `interval` seconds keeps the clocks up.
+# --------------------------------------------------------------------------- #
+_warm_cfg = RAW_CONFIG.get("keepWarm") or {}
+WARM_ENABLED = bool(_warm_cfg.get("enabled", True))
+WARM_INTERVAL = float(_warm_cfg.get("interval", 2))
+WARM_FOR = float(_warm_cfg.get("duration", 30))
+WARM_TEXT = str(_warm_cfg.get("text", "Hi."))
+warm_until = 0.0
+
+
+def note_activity() -> None:
+    global warm_until
+    warm_until = max(warm_until, time.monotonic() + WARM_FOR)
+
+
+async def keep_warm() -> None:
+    while True:
+        await asyncio.sleep(WARM_INTERVAL)
+        if not WARM_ENABLED:
+            continue
+        if any(c.current is not None and c.current.inflight for c in (STT, TTS)):
+            note_activity()  # a live STT stream (user talking) or a reply in progress
+        w = TTS.current
+        if (time.monotonic() > warm_until or w is None or not w.alive() or w.inflight
+                or not w.cfg.keep_warm or time.monotonic() - w.last_used < WARM_INTERVAL):
+            continue
+        try:  # straight to the worker: never loads or swaps a model, and isn't counted as activity
+            await client.post(w.base + "/synthesize", timeout=10,
+                              json={"chunks": [WARM_TEXT], "voice": None, "speed": 1.0, "options": {}})
+        except Exception:
+            pass  # e.g. the worker was swapped out meanwhile
+
+
+# --------------------------------------------------------------------------- #
+# Stats (web UI)
+# --------------------------------------------------------------------------- #
+STATS: dict[str, dict[str, Any]] = {}
+RECENT: collections.deque = collections.deque(maxlen=200)  # last requests, newest first
+
+
+def stats(name: str) -> dict[str, Any]:
+    return STATS.setdefault(name, {"loads": 0, "load_s": None, "requests": 0, "errors": 0, "busy_s": 0.0,
+                                   "audio_s": 0.0, "first_sum": 0.0, "first_n": 0, "last_used": None,
+                                   "tokens_in": 0, "tokens_out": 0, "gen_ms": 0.0, "gen_tokens": 0})
+
+
+def record(name: str, kind: str, ok: bool, start: float, ready: float | None = None, audio_s: float | None = None,
+           first_at: float | None = None, size: str = "", error: str | None = None, key: auth.Key | None = None,
+           tokens_in: int | None = None, tokens_out: int | None = None, gen_ms: float | None = None) -> None:
+    """Times are time.monotonic() values: `start` when the request came in, `ready` when its model was loaded and
+    generation began (time before that, e.g. a model load, is reported as the wait), `first_at` the first audio or
+    token. gen_ms: the model's own generation time for tokens_out (llama-server timings), for tokens per second."""
+    ready = ready or start
+    total_s = time.monotonic() - ready
+    first_s = None if first_at is None else first_at - ready
+    wait_s = ready - start
+    s = stats(name)
+    s["requests"] += 1
+    s["errors"] += 0 if ok else 1
+    s["busy_s"] += total_s
+    s["audio_s"] += audio_s or 0.0
+    s["tokens_in"] += tokens_in or 0
+    s["tokens_out"] += tokens_out or 0
+    if gen_ms and tokens_out:
+        s["gen_ms"] += gen_ms
+        s["gen_tokens"] += tokens_out
+    if first_s is not None:
+        s["first_sum"] += first_s
+        s["first_n"] += 1
+    s["last_used"] = time.time()
+    group = group_of(name)
+    if key is not None:
+        auth.KEYS.note(key, group or "?", name, ok, tokens_in=tokens_in or 0, tokens_out=tokens_out or 0,
+                       audio_s=audio_s or 0.0)
+    RECENT.appendleft({"at": time.time(), "model": name, "group": group, "kind": kind, "ok": ok,
+                       "total_ms": round(total_s * 1000),
+                       "wait_ms": round(wait_s * 1000) if wait_s > 0.05 else None,
+                       "first_ms": None if first_s is None else round(first_s * 1000),
+                       "audio_s": None if audio_s is None else round(audio_s, 2), "size": size,
+                       "tokens_in": tokens_in, "tokens_out": tokens_out,
+                       "tok_s": round(tokens_out / gen_ms * 1000, 1) if gen_ms and tokens_out else None,
+                       "key": key.name if key is not None else None,
+                       "error": (error or "")[:300] or None})
+
+
+class WorkerError(RuntimeError):
+    """A worker answered with an error (as opposed to the client going away)."""
+
+
+async def note_failure(w: Worker, detail: str) -> None:
+    """Mark a worker broken after a failed request, so the next request restarts it: when it lost its GPU (a
+    driver reset leaves CUDA processes running but useless) or stopped answering. Ordinary errors (a bad
+    voice, say) don't count: they say nothing about the worker, and a reload can take a minute."""
+    broken = "cuda" in detail.lower() or not w.alive()
+    if not broken:
+        try:
+            broken = (await client.get(w.base + w.cfg.health, timeout=3)).status_code != 200
+        except httpx.HTTPError:
+            broken = True
+    if broken:
+        w.error = detail[:300]
+        log(f"{w.name} marked broken: {w.error}")

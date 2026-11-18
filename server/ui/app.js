@@ -1,0 +1,516 @@
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const GB = 2 ** 30;
+  const gb = (b) => b == null ? "–" : b >= GB ? (b / GB).toFixed(1) + " GB" : Math.round(b / 2 ** 20) + " MB";
+  const dur = (s) => {
+    if (s == null) return "–";
+    s = Math.round(s);
+    if (s < 60) return s + " s";
+    if (s < 3600) return Math.floor(s / 60) + " min" + (s % 60 && s < 600 ? " " + (s % 60) + " s" : "");
+    const m = Math.floor(s % 3600 / 60);
+    return Math.floor(s / 3600) + " h" + (m ? " " + m + " min" : "");
+  };
+  const ago = (t) => t ? dur(Date.now() / 1000 - t) + " ago" : "never";
+  const num = (n) => n == null ? "–" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "k" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
+  const ms = (v) => v == null ? "–" : v >= 10000 ? (v / 1000).toFixed(1) + " s" : v + " ms";
+  const time = (t) => new Date(t * 1000).toLocaleTimeString();
+  const ttlLabel = (t) => t > 0 ? dur(t) : "never";
+  const GROUP_LABEL = { stt: "Speech to text", tts: "Text to speech", llm: "LLMs", embed: "Embeddings", post: "Post processors" };
+  const GROUP_SHORT = { stt: "STT", tts: "TTS", llm: "LLM", embed: "Embed", post: "Post" };
+  const PALETTE = ["var(--sky)", "var(--sage)", "var(--lilac)", "var(--ember)", "var(--accent)", "#9fc7c0", "#d8a6b8", "#b5b98f"];
+  const TIMERS = [["", "Default"], ["900", "15 min"], ["3600", "1 h"], ["7200", "2 h"], ["28800", "8 h"], ["0", "Never"], ["custom", "Custom…"]];
+  const ICON_TRASH = '<span class="icon"><svg viewBox="0 0 16 16"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/></svg></span>';
+  const ICON_COPY = '<span class="icon"><svg viewBox="0 0 16 16"><rect x="5" y="5" width="8" height="8" rx="1.5"/><path d="M3 10.5V3.5A.5.5 0 0 1 3.5 3h7"/></svg></span>';
+
+  // ---------------------------------------------------------------- API
+  async function api(path, body, method) {
+    const r = await fetch(path, {
+      method: method || (body ? "POST" : "GET"),
+      headers: { "X-Memorize": "1", ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (r.status === 401 && !path.startsWith("/auth/")) { showAuth(); throw new Error("401"); }
+    if (!r.ok) {
+      let msg = r.statusText;
+      try { const j = await r.json(); msg = j.detail || (j.error && j.error.message) || msg; } catch {}
+      throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    }
+    return r.json();
+  }
+
+  let toastTimer = null;
+  function toast(text, bad) {
+    const t = $("toast");
+    t.textContent = text; t.className = "show" + (bad ? " bad" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.className = bad ? "bad" : ""; }, 2400);
+  }
+  const fail = (e) => { if (e.message !== "401") toast(e.message, true); };
+
+  // ---------------------------------------------------------------- login
+  async function showAuth() {
+    stopPolling();
+    $("app").hidden = true; $("tabs").hidden = true; $("meter").hidden = true; $("conn").hidden = true; $("logout").hidden = true;
+    let st = { has_password: true, can_setup: false };
+    try { st = await api("/auth/state"); } catch {}
+    const box = $("auth");
+    box.hidden = false;
+    if (st.has_password) {
+      box.innerHTML = `<form class="panel" id="login-form">
+        <div class="panel-head"><h2>Log in</h2></div>
+        <input class="input" type="password" id="login-pw" placeholder="Password" autocomplete="current-password" autofocus>
+        <div class="notice error" id="login-err" hidden></div>
+        <button class="btn btn-primary" type="submit">Log in</button></form>`;
+      $("login-form").onsubmit = async (e) => {
+        e.preventDefault();
+        try { await api("/auth/login", { password: $("login-pw").value }); start(); }
+        catch (err) { $("login-err").hidden = false; $("login-err").textContent = err.message; $("login-pw").select(); }
+      };
+      $("login-pw").focus();
+    } else if (st.can_setup) {
+      box.innerHTML = `<form class="panel" id="setup-form">
+        <div class="panel-head"><h2>Set a password</h2></div>
+        <p class="sub" style="margin:0">For this web UI. At least 8 characters.</p>
+        <input class="input" type="password" id="setup-pw" placeholder="Password" autocomplete="new-password">
+        <input class="input" type="password" id="setup-pw2" placeholder="Again" autocomplete="new-password">
+        <div class="notice error" id="setup-err" hidden></div>
+        <button class="btn btn-primary" type="submit">Set password</button></form>`;
+      $("setup-form").onsubmit = async (e) => {
+        e.preventDefault();
+        const err = $("setup-err");
+        if ($("setup-pw").value !== $("setup-pw2").value) { err.hidden = false; err.textContent = "The passwords differ."; return; }
+        try { await api("/auth/setup", { password: $("setup-pw").value }); start(); }
+        catch (x) { err.hidden = false; err.textContent = x.message; }
+      };
+      $("setup-pw").focus();
+    } else {
+      box.innerHTML = `<div class="panel"><div class="panel-head"><h2>No password yet</h2></div>
+        <div class="notice info">Set the first password on the server itself: open <code>http://localhost:1236/ui</code> there, or run <code>python server/main.py set-password</code>.</div></div>`;
+    }
+  }
+
+  $("logout").onclick = async () => { try { await api("/auth/logout", {}); } catch {} showAuth(); };
+
+  // ---------------------------------------------------------------- tabs
+  let tab = "overview";
+  function setTab(name) {
+    tab = ["overview", "models", "keys", "activity"].includes(name) ? name : "overview";
+    document.querySelectorAll("#tabs .seg-btn").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+    document.querySelectorAll("main > section").forEach((s) => { s.hidden = s.dataset.page !== tab; });
+    if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
+    if (tab === "keys") loadKeys();
+    if (last) renderAll(last);
+  }
+  $("tabs").onclick = (e) => { const b = e.target.closest(".seg-btn"); if (b) setTab(b.dataset.tab); };
+  window.addEventListener("hashchange", () => { if (!$("app").hidden && location.hash.slice(1) !== tab) setTab(location.hash.slice(1)); });
+
+  // ---------------------------------------------------------------- status
+  let last = null;
+  const timerChoice = {};   // model -> chosen timer value, kept across re-renders
+  const llmFilter = { q: "", loadedOnly: false };
+  let recentFilter = "";
+
+  function editing() {
+    const a = document.activeElement;
+    return a && $("app").contains(a) && (a.tagName === "SELECT" || (a.tagName === "INPUT" && a.type !== "checkbox"));
+  }
+
+  function renderAll(d) {
+    renderMeter(d);
+    if (editing()) return; // don't throw away a half-typed value or close an open dropdown
+    if (tab === "overview") { renderSystem(d); renderBudget(d.scheduler); renderLoaded(d); renderSets(d.scheduler); }
+    if (tab === "models") renderGroups(d);
+    if (tab === "activity") { renderRecent(d.recent); renderDecisions(d.scheduler.decisions); }
+  }
+
+  function renderMeter(d) {
+    const g = d.system.gpu || {};
+    const pct = g.total ? Math.min(100, (g.used || 0) / g.total * 100) : 0;
+    $("meter").innerHTML = `GPU ${gb(g.used)} / ${gb(g.total)} <span class="progress"><span class="progress-fill" style="width:${pct}%;display:block"></span></span>`;
+  }
+
+  function splitBar(mine, total, used) {
+    const w = (v) => total ? Math.max(0, Math.min(100, v / total * 100)) : 0;
+    return `<div class="split"><span style="width:${w(mine)}%;background:var(--sage)"></span><span style="width:${w(used - mine)}%;background:rgba(255,255,255,.22)"></span></div>`;
+  }
+
+  function renderSystem(d) {
+    const g = d.system.gpu || {}, ram = d.system.ram;
+    const loadedN = d.groups.flatMap((x) => x.models).filter((m) => isLoaded(m) && !m.shared_with).length;
+    let h = `<div class="panel"><div class="panel-head"><h2>GPU memory</h2><div class="head-right small muted">${esc(g.name || "")}</div></div>
+      <div class="big">${gb(g.used)} <span class="sub">of ${gb(g.total)}</span></div>${splitBar(g.memorize || 0, g.total, g.used || 0)}
+      <div class="facts legend"><span><i style="background:var(--sage)"></i>Memorize <b>${gb(g.memorize)}</b></span><span><i style="background:rgba(255,255,255,.3)"></i>other apps <b>${gb((g.used || 0) - (g.memorize || 0))}</b></span></div></div>`;
+    if (ram) h += `<div class="panel"><div class="panel-head"><h2>System memory</h2></div>
+      <div class="big">${gb(ram.used)} <span class="sub">of ${gb(ram.total)}</span></div>${splitBar(ram.memorize || 0, ram.total, ram.used)}
+      <div class="facts legend"><span><i style="background:var(--sage)"></i>Memorize <b>${gb(ram.memorize)}</b></span><span><i style="background:rgba(255,255,255,.3)"></i>other apps <b>${gb(ram.used - (ram.memorize || 0))}</b></span></div></div>`;
+    h += `<div class="panel"><div class="panel-head"><h2>GPU load</h2></div><div class="big">${g.util ?? "–"}%</div>
+      <div class="facts"><span><b>${g.temp ?? "–"}</b> °C</span><span><b>${g.power != null ? Math.round(g.power) : "–"}</b> W</span>${d.system.cpu != null ? `<span>CPU <b>${Math.round(d.system.cpu)}%</b></span>` : ""}<span><b>${loadedN}</b> model${loadedN === 1 ? "" : "s"} loaded</span><span>idle unload <b>${ttlLabel(d.config_ttl)}</b></span></div></div>`;
+    $("system").innerHTML = h;
+  }
+
+  function renderBudget(s) {
+    const b = s.budget, total = Math.max(b.ceiling, b.used) * 1.08;
+    const w = (v) => Math.max(0, v / total * 100);
+    let bar = b.units.filter((u) => u.vram > 64 * 2 ** 20).map((u, i) =>
+      `<span style="width:${w(u.vram)}%;background:${PALETTE[i % PALETTE.length]}">${w(u.vram) > 7 ? esc(u.name) + " " + gb(u.vram) : ""}</span>`).join("");
+    bar += `<span class="others" style="width:${w(b.others)}%">${w(b.others) > 9 ? "other apps " + gb(b.others) : ""}</span>`;
+    bar += `<i class="over" style="width:${100 - w(b.ceiling)}%"></i>`;
+    $("budget").innerHTML = bar;
+    $("budget-note").innerHTML = s.loading ? '<span class="state loading"><i></i>loading a model</span>' : `ceiling ${gb(b.ceiling)}`;
+    $("budget-facts").innerHTML = `<span><b>${gb(b.used)}</b> used</span><span><b>${gb(Math.max(0, b.free))}</b> free under the ceiling</span><span>Memorize <b>${gb(b.ours)}</b></span><span>other apps <b>${gb(b.others)}</b></span>` +
+      b.units.filter((u) => u.vram > 64 * 2 ** 20).map((u, i) => `<span class="legend"><i style="background:${PALETTE[i % PALETTE.length]}"></i>${esc(u.name)} <b>${gb(u.vram)}</b>${u.protected ? " · protected" : ""}</span>`).join("");
+  }
+
+  const isLoaded = (m) => ["loaded", "busy", "error"].includes(m.state);
+
+  function stateCell(m) {
+    let h = `<span class="state ${m.state}"><i></i>${m.state === "busy" ? `busy · ${m.inflight}` : m.state}</span>`;
+    if (m.shared_with) h += `<div class="sub">via ${esc(m.shared_with)}</div>`;
+    if (m.error) h += `<div class="err">${esc(m.error)}</div>`;
+    else if (m.load_error && m.state === "unloaded") h += `<div class="err">Load failed: ${esc(m.load_error)}</div>`;
+    return h;
+  }
+
+  function timerControl(m) {
+    const cur = timerChoice[m.name] ?? "";
+    if (cur === "custom") return `<input class="input mono minutes" data-minutes="${esc(m.name)}" placeholder="min" inputmode="numeric">`;
+    let opts = TIMERS.map(([v, label]) => `<option value="${v}" ${v === cur ? "selected" : ""}>${v === "" ? `Default · ${ttlLabel(m.default_ttl)}` : label}</option>`).join("");
+    if (cur !== "" && !TIMERS.some(([v]) => v === cur)) opts += `<option value="${cur}" selected>${ttlLabel(+cur)}</option>`;
+    return `<select class="select timer" data-timer="${esc(m.name)}" aria-label="Idle unload timer">${opts}</select>`;
+  }
+
+  function actions(m) {
+    const loaded = isLoaded(m);
+    return `<div class="actions">${timerControl(m)}${loaded
+      ? `<button class="btn" data-act="ttl" data-model="${esc(m.name)}">Set timer</button><button class="btn" data-act="unload" data-model="${esc(m.name)}">Unload</button>`
+      : `<button class="btn" data-act="load" data-model="${esc(m.name)}" ${m.state === "loading" ? "disabled" : ""}>Load</button>`}</div>`;
+  }
+
+  function idleCell(m) {
+    if (!isLoaded(m)) return m.stats.load_s ? `<span class="sub">last load ${dur(m.stats.load_s)}</span>` : "";
+    const left = m.unload_in_s == null ? "stays loaded" : `unloads in ${dur(m.unload_in_s)}`;
+    return `idle ${dur(m.idle_s)} · ${left}<div class="sub">timer ${ttlLabel(m.ttl)} · up ${dur(m.uptime_s)}${m.load_s ? ` · loaded in ${dur(m.load_s)}` : ""}</div>`;
+  }
+
+  function modelCell(m) {
+    const tags = [m.default ? "default" : "", m.base ? `variant of ${m.base}` : "", m.post ? `+${m.post}` : "", m.fallback ? `falls back to ${m.fallback}` : ""].filter(Boolean);
+    return `<span class="name">${esc(m.name)}</span>${m.aliases && m.aliases.length ? ` <span class="sub">${m.aliases.map(esc).join(", ")}</span>` : ""}
+      ${m.description ? `<div class="sub">${esc(m.description)}</div>` : ""}
+      ${tags.length || m.sets.length ? `<div class="chips" style="margin-top:3px">${tags.map((t) => `<span class="chip ghost">${esc(t)}</span>`).join("")}${m.sets.map((s) => `<span class="chip ghost">${esc(s)}</span>`).join("")}</div>` : ""}`;
+  }
+
+  function memCell(m, field) {
+    if (isLoaded(m) && !m.shared_with) return gb(m[field]);
+    if (field === "vram" && m.footprint && !m.shared_with) return `<span class="muted">${m.footprint.vram ? "~" + gb(m.footprint.vram) : "CPU"}</span>`;
+    return "–";
+  }
+
+  function groupTable(g) {
+    const speech = g.group === "stt" || g.group === "tts" || g.group === "post";
+    const llm = g.group === "llm";
+    let models = g.models;
+    if (llm) {
+      const q = llmFilter.q.toLowerCase();
+      models = models.filter((m) => (!llmFilter.loadedOnly || isLoaded(m) || m.state === "loading") && (!q || (m.name + " " + m.description).toLowerCase().includes(q)));
+    }
+    const head = `<tr><th>Model</th><th>State</th><th class="num">VRAM</th><th class="num">RAM</th><th>Idle</th><th class="num">Requests</th>` +
+      (speech ? `<th class="num">First audio</th><th class="num">RTF</th><th class="num">Audio</th>` : "") +
+      (llm ? `<th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Tok/s</th><th class="num">First token</th>` : "") + `<th></th></tr>`;
+    const rows = models.map((m) => {
+      const s = m.stats;
+      return `<tr><td class="model">${modelCell(m)}</td><td>${stateCell(m)}</td>
+        <td class="num">${memCell(m, "vram")}</td><td class="num">${memCell(m, "ram")}</td><td class="wrap">${idleCell(m)}</td>
+        <td class="num">${s.requests || 0}${s.errors ? ` <span class="err">(${s.errors})</span>` : ""}</td>` +
+        (speech ? `<td class="num">${ms(s.first_ms)}</td><td class="num">${s.rtf != null ? s.rtf.toFixed(2) + "×" : "–"}</td><td class="num">${s.audio_s ? dur(s.audio_s) : "–"}</td>` : "") +
+        (llm ? `<td class="num">${s.tokens_in ? num(s.tokens_in) : "–"}</td><td class="num">${s.tokens_out ? num(s.tokens_out) : "–"}</td><td class="num">${s.tok_s ?? "–"}</td><td class="num">${ms(s.first_ms)}</td>` : "") +
+        `<td>${actions(m)}</td></tr>`;
+    }).join("");
+    const tools = llm ? `<div class="head-right"><input class="input" id="llm-q" placeholder="Filter" value="${esc(llmFilter.q)}" style="width:180px">
+      <span class="small muted">Loaded only</span><label class="pill"><input type="checkbox" id="llm-loaded" ${llmFilter.loadedOnly ? "checked" : ""}><span class="pill-track"><span class="pill-knob"></span></span></label></div>` : "";
+    const note = { stt: "models in one slot swap; other slots stay loaded", tts: "one loaded at a time; variants share their base's worker",
+      llm: "each has its own slot: several stay loaded when they fit", embed: "the CPU variant takes over when there's no room",
+      post: "load with the TTS models that use them" }[g.group];
+    return `<div class="panel"><div class="panel-head"><h2>${GROUP_LABEL[g.group]}</h2><span class="small muted">${note}</span>${tools}</div>
+      <div class="scroll"><table>${head}${rows || `<tr><td colspan="12" class="sub">No models match.</td></tr>`}</table></div></div>`;
+  }
+
+  function renderGroups(d) {
+    const focus = document.activeElement && document.activeElement.id;
+    $("groups").innerHTML = d.groups.filter((g) => g.models.length).map(groupTable).join("");
+    if (focus === "llm-q") { const q = $("llm-q"); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+  }
+
+  function renderLoaded(d) {
+    const rows = d.groups.flatMap((g) => g.models.filter((m) => (isLoaded(m) || m.state === "loading") && !m.shared_with));
+    $("loaded").innerHTML = rows.length ? `<div class="scroll"><table><tr><th>Model</th><th>Group</th><th>State</th><th class="num">VRAM</th><th class="num">RAM</th><th>Idle</th><th></th></tr>${rows.map((m) => `
+      <tr><td><span class="name">${esc(m.name)}</span></td><td><span class="chip ghost">${GROUP_SHORT[m.group] || esc(m.group)}</span></td><td>${stateCell(m)}</td>
+      <td class="num">${gb(m.vram)}</td><td class="num">${gb(m.ram)}</td><td class="wrap">${idleCell(m)}</td><td>${actions(m)}</td></tr>`).join("")}</table></div>`
+      : `<p class="sub" style="margin:0">Nothing loaded. Models load on their first request, or with Load on the Models tab.</p>`;
+  }
+
+  function renderSets(s) {
+    $("sets").innerHTML = s.sets.map((x) => `<div class="set">
+      <div class="row"><span class="name">${esc(x.name)}</span><span class="chip st-${x.state}">${x.state}</span><span class="sub" style="margin-left:auto">priority ${x.priority}</span></div>
+      ${x.description ? `<div class="sub">${esc(x.description)}</div>` : ""}
+      <ul>${x.members.map((m) => `<li><i class="dot ${m.loaded ? "on" : ""}"></i><span>${m.loaded ? `<b>${esc(m.loaded)}</b>` : `<span class="muted">${esc(m.alternatives[0])}</span>`}${m.alternatives.length > 1 ? `<span class="sub"> · ${m.alternatives.length - 1} alternative${m.alternatives.length > 2 ? "s" : ""}</span>` : ""}${m.optional ? '<span class="sub"> · optional</span>' : ""}</span></li>`).join("")}</ul>
+      <div class="row"><span class="sub" style="flex:1">when full: ${esc(x.on_full)}${x.live ? " · live while speech runs" : ""}${x.ceiling ? ` · up to ${gb(x.ceiling)}` : ""}</span>
+        ${x.pinned ? `<button class="btn" data-set="${esc(x.name)}" data-active="0">Release</button>` : `<button class="btn" data-set="${esc(x.name)}" data-active="1">Pin</button>`}</div>
+    </div>`).join("");
+  }
+
+  function renderRecent(recent) {
+    const rows = recent.filter((r) => !recentFilter || r.group === recentFilter);
+    $("recent").innerHTML = `<tr><th>Time</th><th>Key</th><th>Model</th><th>Kind</th><th>Size</th><th class="num">Waited</th><th class="num">First</th><th class="num">Total</th><th class="num">Tok/s · audio</th><th>Result</th></tr>` +
+      (rows.length ? rows.map((r) => `<tr><td class="num">${time(r.at)}</td><td>${r.key ? esc(r.key) : '<span class="muted">–</span>'}</td><td>${esc(r.model)}</td><td class="sub">${esc(r.kind)}</td><td class="sub">${esc(r.size)}</td>
+        <td class="num">${ms(r.wait_ms)}</td><td class="num">${ms(r.first_ms)}</td><td class="num">${ms(r.total_ms)}</td><td class="num">${r.tok_s != null ? r.tok_s : r.audio_s != null ? r.audio_s + " s" : "–"}</td>
+        <td class="wrap">${r.ok ? '<span class="state loaded"><i></i>ok</span>' : `<span class="err">${esc(r.error || "failed")}</span>`}</td></tr>`).join("")
+        : `<tr><td colspan="10" class="sub">No requests since Memorize started.</td></tr>`);
+  }
+
+  function renderDecisions(list) {
+    $("decisions").innerHTML = `<tr><th>Time</th><th>Action</th><th>Model</th><th>Why</th></tr>` + (list.length
+      ? list.map((x) => `<tr><td class="num">${time(x.at)}</td><td class="a-${esc(x.action.split(" ")[0])}">${esc(x.action)}</td><td>${esc(x.model)}</td><td class="sub wrap">${esc(x.reason)}</td></tr>`).join("")
+      : `<tr><td colspan="4" class="sub">Nothing decided yet.</td></tr>`);
+  }
+
+  // model and set actions
+  document.addEventListener("click", async (e) => {
+    const act = e.target.closest("button[data-act]");
+    const set = e.target.closest("button[data-set]");
+    if (!act && !set) return;
+    try {
+      if (set) {
+        await api("/admin/sets", { name: set.dataset.set, active: set.dataset.active === "1" });
+        toast(set.dataset.active === "1" ? `Pinned ${set.dataset.set}` : `Released ${set.dataset.set}`);
+      } else {
+        const model = act.dataset.model;
+        const v = timerChoice[model] ?? "";
+        const ttl = v === "" || v === "custom" ? null : +v;
+        if (act.dataset.act === "load") { await api("/admin/load", { model, ttl }); toast(`Loading ${model}`); }
+        if (act.dataset.act === "unload") { await api("/admin/unload", { model }); toast(`Unloaded ${model}`); }
+        if (act.dataset.act === "ttl") { await api("/admin/ttl", { model, ttl }); toast(`Timer set for ${model}`); }
+      }
+    } catch (err) { fail(err); }
+    refresh();
+  });
+  document.addEventListener("change", (e) => {
+    const sel = e.target.closest("select[data-timer]");
+    if (sel) {
+      timerChoice[sel.dataset.timer] = sel.value;
+      sel.blur();
+      if (sel.value === "custom") { renderAll(last); const i = document.querySelector(`input[data-minutes="${CSS.escape(sel.dataset.timer)}"]`); if (i) i.focus(); }
+    }
+    if (e.target.id === "llm-loaded") { llmFilter.loadedOnly = e.target.checked; renderAll(last); }
+  });
+  document.addEventListener("keydown", (e) => {
+    const i = e.target.closest && e.target.closest("input[data-minutes]");
+    if (!i) return;
+    if (e.key === "Enter") {
+      const m = parseFloat(i.value);
+      timerChoice[i.dataset.minutes] = isNaN(m) ? "" : String(Math.max(0, Math.round(m * 60)));
+      i.blur(); renderAll(last);
+    } else if (e.key === "Escape") { timerChoice[i.dataset.minutes] = ""; i.blur(); renderAll(last); }
+  });
+  document.addEventListener("input", (e) => { if (e.target.id === "llm-q") { llmFilter.q = e.target.value; renderGroups(last); } });
+  $("recent-filter").onclick = (e) => {
+    const b = e.target.closest(".seg-btn"); if (!b) return;
+    recentFilter = b.dataset.f;
+    document.querySelectorAll("#recent-filter .seg-btn").forEach((x) => x.classList.toggle("on", x === b));
+    if (last) renderRecent(last.recent);
+  };
+
+  // ---------------------------------------------------------------- API keys
+  let keys = [], catalog = {}, selected = null, draft = null, newSecret = null;
+  const GROUPS = ["stt", "tts", "llm", "embed"];
+
+  async function loadKeys() {
+    try {
+      const d = await api("/admin/keys");
+      keys = d.keys; catalog = d.models;
+      if (selected && selected !== "new" && !keys.some((k) => k.id === selected)) selected = null;
+      if (!selected && keys.length) select(keys[0].id);
+      renderKeyList();
+      renderKeyStats();
+      if (!draft) renderEditor();
+    } catch (e) { fail(e); }
+  }
+
+  function accessChips(k) {
+    const on = GROUPS.filter((g) => k.access[g]);
+    return on.map((g) => `<span class="chip ghost">${GROUP_SHORT[g]}${k.access[g].includes("*") ? "" : ` · ${k.access[g].length}`}</span>`).join("") +
+      (k.admin ? '<span class="chip ghost warn">admin</span>' : "") + (on.length || k.admin ? "" : '<span class="chip ghost bad">no access</span>');
+  }
+
+  function renderKeyList() {
+    $("keylist").innerHTML = keys.length ? keys.map((k) => `<button class="keyrow ${k.id === selected ? "on" : ""} ${k.disabled ? "disabled" : ""}" data-key="${k.id}">
+      <div class="top"><span class="name">${esc(k.name)}</span>${k.disabled ? '<span class="chip ghost">disabled</span>' : ""}<span class="mono">${esc(k.prefix)}…</span></div>
+      <div class="chips">${accessChips(k)}</div>
+      <div class="sub">${k.stats.requests} request${k.stats.requests === 1 ? "" : "s"} · used ${ago(k.last_used)}</div></button>`).join("")
+      : `<p class="sub" style="margin:0">No keys yet. Clients need one: create it with New key.</p>`;
+  }
+
+  function select(id) {
+    selected = id;
+    newSecret = null;
+    const k = keys.find((x) => x.id === id);
+    draft = k ? { name: k.name, access: JSON.parse(JSON.stringify(k.access)), admin: k.admin } : null;
+    if (id === "new") draft = { name: "", access: {}, admin: false };
+    renderKeyList(); renderEditor(); renderKeyStats();
+  }
+  $("keylist").onclick = (e) => { const r = e.target.closest(".keyrow"); if (r) select(r.dataset.key); };
+  $("new-key").onclick = () => select("new");
+
+  function changed() {
+    if (selected === "new") return true;
+    const k = keys.find((x) => x.id === selected);
+    return k && draft && (k.name !== draft.name || k.admin !== draft.admin || JSON.stringify(k.access) !== JSON.stringify(draft.access));
+  }
+
+  function renderEditor() {
+    const box = $("key-editor");
+    const k = keys.find((x) => x.id === selected);
+    if (!draft || (!k && selected !== "new")) { box.innerHTML = `<div class="panel-head"><h2>Key</h2></div><p class="sub" style="margin:0">Pick a key, or create one.</p>`; return; }
+    const isNew = selected === "new";
+    const groupRow = (g) => {
+      const models = catalog[g] || [];
+      const acc = draft.access[g];
+      const all = acc && acc.includes("*");
+      let h = `<div class="opt"><span>${GROUP_LABEL[g]} <span class="sub">${models.length} model${models.length === 1 ? "" : "s"}</span></span>
+        <div class="row">${acc ? `<div class="seg"><button class="seg-btn ${all ? "on" : ""}" data-scope="${g}" data-v="all">All models</button><button class="seg-btn ${all ? "" : "on"}" data-scope="${g}" data-v="some">Selected</button></div>` : ""}
+        <label class="pill"><input type="checkbox" data-group="${g}" ${acc ? "checked" : ""}><span class="pill-track"><span class="pill-knob"></span></span></label></div></div>`;
+      if (acc && !all) h += `<div class="models chips">${models.map((m) => `<button class="chip ${acc.includes(m.name) ? "on" : ""}" data-pick="${g}" data-model="${esc(m.name)}">${esc(m.name)}</button>`).join("")}</div>`;
+      return h;
+    };
+    box.innerHTML = `<div class="panel-head"><h2>${isNew ? "New key" : "Key"}</h2>
+        <div class="head-right">${!isNew ? `<button class="btn" id="key-toggle">${k.disabled ? "Enable" : "Disable"}</button><button class="icon-btn danger" id="key-delete" aria-label="Delete key">${ICON_TRASH}</button>` : ""}</div></div>
+      ${newSecret ? `<div class="notice info" style="flex-direction:column"><span>Copy the key now; it isn't shown again.</span>
+        <div class="secret"><input class="input mono" id="secret" readonly value="${esc(newSecret)}"><button class="btn" id="copy-secret">${ICON_COPY}Copy</button></div></div>` : ""}
+      <div class="field"><label for="key-name">Name</label><input class="input" id="key-name" value="${esc(draft.name)}" placeholder="e.g. Voice assistant"></div>
+      <div class="field"><label>Access</label><div class="access">${GROUPS.map(groupRow).join("")}
+        <div class="opt"><span>Admin <span class="sub">this web UI's API, including keys</span></span>
+          <label class="pill"><input type="checkbox" id="key-admin" ${draft.admin ? "checked" : ""}><span class="pill-track"><span class="pill-knob"></span></span></label></div></div></div>
+      <div class="row"><button class="btn btn-primary" id="key-save" ${changed() ? "" : "disabled"}>${isNew ? "Create key" : "Save"}</button>
+        ${!isNew ? `<span class="sub">created ${new Date(k.created * 1000).toLocaleDateString()} · ${esc(k.prefix)}…</span>` : ""}</div>`;
+  }
+
+  function refreshSave() { const b = $("key-save"); if (b) b.disabled = !changed(); }
+
+  $("key-editor").addEventListener("input", (e) => { if (e.target.id === "key-name") { draft.name = e.target.value; refreshSave(); } });
+  $("key-editor").addEventListener("change", (e) => {
+    const g = e.target.dataset && e.target.dataset.group;
+    if (g) { if (e.target.checked) draft.access[g] = ["*"]; else delete draft.access[g]; renderEditor(); }
+    if (e.target.id === "key-admin") { draft.admin = e.target.checked; refreshSave(); }
+  });
+  let armed = null;
+  $("key-editor").addEventListener("click", async (e) => {
+    const scope = e.target.closest("[data-scope]");
+    const pick = e.target.closest("[data-pick]");
+    if (scope) { draft.access[scope.dataset.scope] = scope.dataset.v === "all" ? ["*"] : []; renderEditor(); return; }
+    if (pick) {
+      const list = draft.access[pick.dataset.pick].filter((x) => x !== "*");
+      const m = pick.dataset.model;
+      draft.access[pick.dataset.pick] = list.includes(m) ? list.filter((x) => x !== m) : [...list, m];
+      renderEditor(); return;
+    }
+    const id = e.target.closest("button") && e.target.closest("button").id;
+    try {
+      if (id === "copy-secret") { await navigator.clipboard.writeText(newSecret); toast("Copied"); }
+      if (id === "key-save") {
+        const access = Object.fromEntries(Object.entries(draft.access).filter(([, v]) => v.length));
+        if (selected === "new") {
+          const r = await api("/admin/keys", { name: draft.name, access, admin: draft.admin });
+          await loadKeys(); select(r.key.id); newSecret = r.secret; renderEditor(); toast("Key created");
+        } else {
+          await api(`/admin/keys/${selected}`, { name: draft.name, access, admin: draft.admin });
+          await loadKeys(); select(selected); toast("Key saved");
+        }
+      }
+      if (id === "key-toggle") {
+        const k = keys.find((x) => x.id === selected);
+        await api(`/admin/keys/${selected}`, { disabled: !k.disabled }); await loadKeys(); renderEditor();
+        toast(k.disabled ? "Key enabled" : "Key disabled");
+      }
+      if (id === "key-delete") {
+        const b = $("key-delete");
+        if (armed !== selected) { // two-step: the first click arms it for 2.5 s
+          armed = selected; b.classList.add("on"); b.style.color = "var(--danger)";
+          setTimeout(() => { armed = null; if ($("key-delete")) { $("key-delete").classList.remove("on"); $("key-delete").style.color = ""; } }, 2500);
+          toast("Click again to delete the key");
+          return;
+        }
+        armed = null;
+        await api(`/admin/keys/${selected}`, null, "DELETE");
+        selected = null; draft = null; await loadKeys(); toast("Key deleted");
+      }
+    } catch (err) { fail(err); }
+  });
+
+  function renderKeyStats() {
+    const box = $("key-stats");
+    const k = keys.find((x) => x.id === selected);
+    if (!k) { box.hidden = true; return; }
+    box.hidden = false;
+    const s = k.stats;
+    const days = [];
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 86400000);
+      const id = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      days.push([id, (s.days[id] || {}).requests || 0]);
+    }
+    const peak = Math.max(1, ...days.map(([, n]) => n));
+    const models = Object.entries(s.models).sort((a, b) => b[1].requests - a[1].requests);
+    box.innerHTML = `<div class="panel-head"><h2>Usage</h2><div class="head-right small muted">${k.last_used ? `last used ${ago(k.last_used)}${k.last_ip ? " from " + esc(k.last_ip) : ""}` : "not used yet"}</div></div>
+      <div class="row">
+        <div class="stat"><b>${num(s.requests)}</b><span>requests</span></div>
+        <div class="stat"><b>${num(s.errors)}</b><span>errors</span></div>
+        <div class="stat"><b>${num(s.tokens_in)}</b><span>tokens in</span></div>
+        <div class="stat"><b>${num(s.tokens_out)}</b><span>tokens out</span></div>
+        <div class="stat"><b>${s.audio_s ? dur(s.audio_s) : "–"}</b><span>audio</span></div>
+      </div>
+      <div class="field"><label>Requests, last 14 days</label><div class="days">${days.map(([id, n]) => `<div class="${n ? "" : "zero"}" style="height:${n ? Math.max(6, n / peak * 100) : 4}%"></div>`).join("")}</div></div>
+      ${models.length ? `<div class="scroll"><table><tr><th>Model</th><th>Group</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Audio</th></tr>
+        ${models.map(([name, m]) => `<tr><td>${esc(name)}</td><td><span class="chip ghost">${GROUP_SHORT[m.group] || esc(m.group)}</span></td><td class="num">${num(m.requests)}</td><td class="num">${m.errors || 0}</td>
+          <td class="num">${m.tokens_in ? num(m.tokens_in) : "–"}</td><td class="num">${m.tokens_out ? num(m.tokens_out) : "–"}</td><td class="num">${m.audio_s ? dur(m.audio_s) : "–"}</td></tr>`).join("")}</table></div>` : ""}
+      <div class="row"><button class="btn btn-ghost" id="reset-stats">Reset usage</button></div>`;
+  }
+  $("key-stats").addEventListener("click", async (e) => {
+    if (!e.target.closest("#reset-stats")) return;
+    try { await api(`/admin/keys/${selected}`, { reset_stats: true }); await loadKeys(); toast("Usage reset"); } catch (err) { fail(err); }
+  });
+
+  $("password-form").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api("/auth/password", { password: $("pw-current").value, new_password: $("pw-new").value });
+      $("pw-current").value = ""; $("pw-new").value = ""; toast("Password changed");
+    } catch (err) { fail(err); }
+  };
+
+  // ---------------------------------------------------------------- polling
+  let timer = null, keyTimer = null;
+  async function refresh() {
+    try {
+      last = await api("/admin/status");
+      renderAll(last);
+      $("conn").className = "dot";
+    } catch (e) {
+      if (e.message !== "401") $("conn").className = "dot bad";
+    }
+  }
+  function stopPolling() { clearInterval(timer); clearInterval(keyTimer); }
+  function start() {
+    $("auth").hidden = true; $("app").hidden = false; $("tabs").hidden = false; $("meter").hidden = false; $("conn").hidden = false; $("logout").hidden = false;
+    setTab(location.hash.slice(1));
+    refresh();
+    stopPolling();
+    timer = setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+    keyTimer = setInterval(() => { if (!document.hidden && tab === "keys") loadKeys(); }, 5000);
+  }
+
+  (async () => {
+    try { const st = await api("/auth/state"); if (st.logged_in) start(); else showAuth(); }
+    catch { showAuth(); }
+  })();
+})();

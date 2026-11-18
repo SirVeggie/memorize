@@ -1,4 +1,4 @@
-"""LavaSR enhancer worker for the audio gateway (Memorize).
+"""LavaSR enhancer worker for Memorize (Memorize).
 
 Upsamples TTS output to 48 kHz with LavaSR (bandwidth extension: it adds the missing high
 frequencies). LavaSR itself works from 16 kHz input, so for 24 kHz TTS output the original

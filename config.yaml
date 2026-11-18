@@ -1,36 +1,43 @@
-# Audio gateway models. Works like llama-swap: one STT and one TTS model stay loaded,
-# and a request for another model in the same category swaps to it.
+# Memorize: the models it runs, how much memory they may use, and the ports it answers on.
 #
-# Per model:
-#   cmd           command line; ${PORT} is replaced with a free local port (also in env, and set as PORT)
+# Groups: stt, tts, llm, embed (and post processors). Per model:
+#   cmd           command line (a list, or a string split like a shell would); ${PORT} is replaced with a free local
+#                 port (also in env, and set as PORT); ${name} are macros (top-level `macros:`, or the model's own)
 #   cwd           working directory, relative to this file
 #   env           extra environment variables
+#   macros        the model's own macros (they override the top-level ones)
 #   aliases       other names clients may send in "model"
 #   ttl           unload after this many idle seconds (0 = stay loaded). Default: the top-level ttl below.
-#   startTimeout  seconds to wait for the worker's /health
-#   streaming     TTS only. sentence (default): the gateway splits the text into sentences and streams each
-#                 as it is done. native: the model streams by itself, so it gets the whole text in one piece.
-#   voices        TTS only. Voice names for /tts/v1/audio/voices, served without loading the model.
-#   voicesDir     TTS only. Folder whose *.wav names are added to the voice list (read on every request).
-#   defaultVoice  TTS only. Marked as the default in the voice list.
-#                 Without voices or voicesDir, a voice query asks the worker, which loads the model.
-#   styleTags     TTS only. Tags that set a style, e.g. [whispering]. The gateway repeats the last one on
-#                 every following chunk until another style tag or [normal] (which is removed from the text).
-#   soundTags     TTS only. One-off tags like [laugh]. Not carried over; listed in /tts/v1/models.
-#   features      Capability flags for clients, passed through as is (shown in the model list).
-#   guide         Markdown file on what the model supports and how to use it well, served by
-#                 GET /{stt,tts}/v1/models/{id}. Read on every request, so edits apply without a restart.
-#   base          Makes this a variant of another model: it uses that model's worker (switching between
+#   startTimeout  seconds to wait for the worker's health check
+#   health        the worker's health check path (default /health)
+#   fallback      the model to use instead when this one doesn't fit in memory (e.g. its CPU variant)
+#   slot          models in one slot swap; models in different slots stay loaded side by side. Default: the group
+#                 (stt, tts, embed), so those swap; each LLM has its own slot (the scheduler decides what fits).
+#   base          makes this a variant of another model: it uses that model's worker (switching between
 #                 them never reloads) and inherits all of its settings except aliases; set only what differs.
-#   post          Run the audio through a post processor from the post: section (e.g. lavasr).
-#   keepWarm      TTS only. false = skip this model's keep-warm pings (see keepWarm below). Default true.
-#   splitAtStyles TTS only. Cut the text at style tags and [normal] in the middle of a chunk, for workers that
-#                 apply a style per generation (Zonos, VoxCPM2). Off for Chatterbox, which reads tags inline.
-#   freeFormStyles TTS only. Any bracketed text (up to 300 characters) is a style tag, not only styleTags.
-#   slot          Models in the same slot swap; each slot keeps its own model loaded, so models in different
-#                 slots stay loaded side by side. Default: the category (stt or tts). Variants share their base's.
-#
+#   description, features, guide   shown to clients (guide: a Markdown file, read on every request)
+# TTS only:
+#   streaming     sentence (default): Memorize splits the text into sentences and streams each as it is done.
+#                 native: the model streams by itself, so it gets the whole text in one piece.
+#   voices        voice names for /tts/v1/audio/voices, served without loading the model
+#   voicesDir     folder whose *.wav names are added to the voice list (read on every request)
+#   defaultVoice  marked as the default in the voice list. Without voices or voicesDir, a voice query asks the
+#                 worker, which loads the model.
+#   styleTags     tags that set a style, e.g. [whispering]. Memorize repeats the last one on every following chunk
+#                 until another style tag or [normal] (which is removed from the text).
+#   soundTags     one-off tags like [laugh]. Not carried over; listed in /tts/v1/models.
+#   post          run the audio through a post processor from the post: section (e.g. lavasr)
+#   keepWarm      false = skip this model's keep-warm pings (see keepWarm below). Default true.
+#   splitAtStyles cut the text at style tags and [normal] in the middle of a chunk, for workers that apply a style
+#                 per generation (Zonos, VoxCPM2). Off for Chatterbox, which reads tags inline.
+#   freeFormStyles any bracketed text (up to 300 characters) is a style tag, not only styleTags.
+# A group's `defaults:` apply to each of its models; `default:` is the model for requests that name none.
 # A request with no or an unknown "model" uses the default model's slot: its loaded model, else the default.
+
+include: [llm.yaml]   # the LLM models (converted from llama-swap by tools/import_llama_swap.py)
+
+macros:
+  llama_server: C:\llama.cpp\releases\b11574-v264\bin\llama-server.exe
 
 listen: 0.0.0.0:1236
 swapWait: 30          # seconds a swap waits for in-flight requests (live STT streams) before cutting them
@@ -56,7 +63,7 @@ keepWarm:
 post:
   lavasr:
     description: LavaSR v2 bandwidth extension to 48 kHz (~0.5 GB VRAM, ~75x real time)
-    cwd: ../post/lavasr
+    cwd: workers/post/lavasr
     cmd: [.venv/Scripts/python.exe, worker.py]
     env:
       LAVASR_DEVICE: cuda
@@ -69,18 +76,18 @@ stt:
       aliases: [moonshine, whisper-1]
       guide: guides/moonshine.md
       features: &moonshine_features {languages: [en], live_stream: true, timestamps: true}
-      cwd: ../stt/moonshine
+      cwd: workers/stt/moonshine
       cmd: [.venv/Scripts/python.exe, server.py]
       env:
         MOONSHINE_HOST: 127.0.0.1
         MOONSHINE_PORT: ${PORT}
-        MOONSHINE_API_KEY: ""     # the gateway checks the key
+        MOONSHINE_API_KEY: ""     # Memorize checks the key
         MOONSHINE_MODEL_ARCH: "5"
     moonshine-small:
       description: Moonshine small streaming (CPU, lighter)
       guide: guides/moonshine.md
       features: *moonshine_features
-      cwd: ../stt/moonshine
+      cwd: workers/stt/moonshine
       cmd: [.venv/Scripts/python.exe, server.py]
       env:
         MOONSHINE_HOST: 127.0.0.1
@@ -95,10 +102,10 @@ stt:
       guide: guides/qwen-asr.md
       features: {languages: [multilingual], live_stream: false, timestamps: false}
       startTimeout: 120
-      cwd: ../stt/qwen-asr
-      cmd: [../../audio/.venv/Scripts/python.exe, worker.py]   # the gateway's own venv: fastapi, httpx, av
+      cwd: workers/stt/qwen-asr
+      cmd: [../../../.venv/Scripts/python.exe, worker.py]   # Memorize's own venv: fastapi, httpx, av
       env:
-        QWEN_ASR_SERVER: ../../releases/b11574-v264/bin/llama-server.exe   # the llama.cpp build llama-swap uses
+        QWEN_ASR_SERVER: ${llama_server}
         QWEN_ASR_MODELS: C:\llm-models\asr
 
 tts:
@@ -118,7 +125,7 @@ tts:
         [af_alloy, af_aoede, af_bella, af_heart, af_jessica, af_kore, af_nicole, af_nova, af_river, af_sarah, af_sky,
          am_adam, am_echo, am_eric, am_fenrir, am_liam, am_michael, am_onyx, am_puck, am_santa,
          bf_alice, bf_emma, bf_isabella, bf_lily, bm_daniel, bm_fable, bm_george, bm_lewis]
-      cwd: ../tts/kokoro
+      cwd: workers/tts/kokoro
       cmd: [.venv/Scripts/python.exe, worker.py]
       env:
         KOKORO_DEVICE: cuda
@@ -135,13 +142,13 @@ tts:
       features: *kokoro_features
       defaultVoice: af_heart
       voices: *kokoro_voices
-      cwd: ../tts/kokoro
+      cwd: workers/tts/kokoro
       cmd: [.venv/Scripts/python.exe, worker.py]
       env:
         KOKORO_DEVICE: cpu
         KOKORO_DEFAULT_VOICE: af_heart
     chatterbox-nano:
-      description: Chatterbox Nano (110M, cloning from tts/chatterbox/voices/*.wav, [laugh]-style tags)
+      description: Chatterbox Nano (110M, cloning from workers/tts/chatterbox/voices/*.wav, [laugh]-style tags)
       aliases: [nano]
       streaming: sentence
       guide: guides/chatterbox-nano.md
@@ -150,11 +157,11 @@ tts:
          options: [temperature, top_p, top_k, repetition_penalty]}
       defaultVoice: default
       voices: [default]                       # the built-in voice
-      voicesDir: ../tts/chatterbox/voices     # plus one voice per <name>.wav clip
+      voicesDir: workers/tts/chatterbox/voices     # plus one voice per <name>.wav clip
       # From the Nano tokenizer (tokenizer_config.json). Resemble only documents laugh, chuckle, sigh, cough, gasp.
       styleTags: [happy, angry, sarcastic, surprised, fear, whispering, dramatic, narration, advertisement, crying]
       soundTags: [laugh, chuckle, sigh, gasp, cough, clear throat, sniff, groan, shush]
-      cwd: ../tts/chatterbox
+      cwd: workers/tts/chatterbox
       cmd: [.venv/Scripts/python.exe, worker.py]
       env:
         CHATTERBOX_DEVICE: cuda
@@ -174,10 +181,10 @@ tts:
          options: [temperature, top_p, top_k, repetition_penalty]}
       defaultVoice: default
       voices: [default]
-      voicesDir: ../tts/chatterbox/voices     # shared with chatterbox-nano
+      voicesDir: workers/tts/chatterbox/voices     # shared with chatterbox-nano
       styleTags: [happy, angry, sarcastic, surprised, fear, whispering, dramatic, narration, advertisement, crying]
       soundTags: [laugh, chuckle, sigh, gasp, cough, clear throat, sniff, groan, shush]
-      cwd: ../tts/chatterbox
+      cwd: workers/tts/chatterbox
       cmd: [.venv/Scripts/python.exe, worker.py]
       env:
         CHATTERBOX_DEVICE: cuda
@@ -188,7 +195,7 @@ tts:
       aliases: [turbo-clean]
       description: Chatterbox Turbo upsampled to 48 kHz with LavaSR (same worker as chatterbox-turbo)
     zonos3-mini: &zonos3
-      description: ZONOS3-Mini (Zyphra, 800M MoE / 100M active) on the GPU via its C++ server. 44.1 kHz, 10 English voices plus cloning from tts/zonos3/voices, emotion and delivery via style tags.
+      description: ZONOS3-Mini (Zyphra, 800M MoE / 100M active) on the GPU via its C++ server. 44.1 kHz, 10 English voices plus cloning from workers/tts/zonos3/voices, emotion and delivery via style tags.
       aliases: [zonos3, zonos]
       fallback: zonos3-mini-cpu
       streaming: sentence
@@ -198,16 +205,16 @@ tts:
          options: [language, seed, tag_strength, speaker_mode, controls, controls_cfg_scale, temperature]}
       defaultVoice: savannah
       voices: [savannah, wyatt, imogen, rupert, cillian, jett, morgana, sakura, thaddeus, willow]
-      voicesDir: ../tts/zonos3/voices     # plus one cloned voice per <name>.wav
-      # Mapped to steering controls by the worker (tts/zonos3/worker.py TAG_CONTROLS).
+      voicesDir: workers/tts/zonos3/voices     # plus one cloned voice per <name>.wav
+      # Mapped to steering controls by the worker (workers/tts/zonos3/worker.py TAG_CONTROLS).
       styleTags: [whispering, loud, fast, slow, conversational, expressive, happy, excited, angry, sad, calm, scared,
                   confused, surprised, hesitant]
       splitAtStyles: true
-      cwd: ../tts/zonos3
+      cwd: workers/tts/zonos3
       cmd: [.venv/Scripts/python.exe, worker.py]
       env:
         ZONOS_BACKEND: gpu
-        ZONOS_BUILD: build-cuda     # built by tts/zonos3/build-cuda.cmd
+        ZONOS_BUILD: build-cuda     # built by workers/tts/zonos3/build-cuda.cmd
     zonos3-mini-cpu:
       <<: *zonos3                   # same settings, own worker (a base: variant would share the GPU worker)
       aliases: [zonos-cpu]
@@ -218,7 +225,7 @@ tts:
         ZONOS_BACKEND: cpu
         ZONOS_BUILD: build-cpu
     voxcpm2:
-      description: VoxCPM2 (2B, GPU, ~8 GB). Native streaming, 48 kHz, voice design from a text description, cloning from tts/voxcpm/voices/*.wav.
+      description: VoxCPM2 (2B, GPU, ~8 GB). Native streaming, 48 kHz, voice design from a text description, cloning from workers/tts/voxcpm/voices/*.wav.
       aliases: [voxcpm, vox]
       streaming: native
       guide: guides/voxcpm2.md
@@ -226,7 +233,7 @@ tts:
         {languages: [multilingual], speed: false, voice_cloning: true, voice_design: true, voice_blending: false, tags: true,
          free_form_tags: true, phoneme_overrides: false,
          options: [cfg_value, inference_timesteps, normalize, styled_prompt, chain]}
-      # The worker turns any [tag] into a style description, "(tag)", for the text after it (tts/voxcpm/worker.py).
+      # The worker turns any [tag] into a style description, "(tag)", for the text after it (workers/tts/voxcpm/worker.py).
       # freeFormStyles: any bracketed text (up to 300 chars) is a style tag, carried over and split on like listed ones.
       # The list is what /tts/v1/models shows as examples.
       styleTags: [happy, sad, angry, excited, calm, whispering, scared, surprised, sarcastic, serious, tired, crying,
@@ -235,9 +242,9 @@ tts:
       splitAtStyles: true
       defaultVoice: default
       voices: [default]                   # no reference: the model picks a voice (describe one with "instructions")
-      voicesDir: ../tts/voxcpm/voices     # plus one cloned voice per <name>.wav (+ optional <name>.txt transcript)
+      voicesDir: workers/tts/voxcpm/voices     # plus one cloned voice per <name>.wav (+ optional <name>.txt transcript)
       startTimeout: 900                   # startup includes a torch.compile pass
-      cwd: ../tts/voxcpm
+      cwd: workers/tts/voxcpm
       cmd: [.venv/Scripts/python.exe, worker.py]
       env:
         VOXCPM_DEVICE: cuda
@@ -311,27 +318,22 @@ footprints:
   sv-embed: {vram_gb: 4.0, ram_gb: 2.5}
   sv-embed-cpu: {vram_gb: 0, ram_gb: 4.0}
 
-# Fronts: other ports the gateway answers on, in place of the servers it manages (clients keep their URLs).
+# Fronts: other ports Memorize answers on, in place of the servers it replaced (clients keep their URLs).
 fronts:
   llm:
-    listen: 0.0.0.0:1234                       # llama-swap's old port
-    upstream: http://127.0.0.1:1233            # where llama-swap listens now (serve.cmd)
-    config: ../releases/b11574-v264/swap/config.yaml   # read for its model list, API keys and file sizes
-    cwd: ..                                    # llama-swap's working directory
+    listen: 0.0.0.0:1234       # llama-swap's old port: OpenAI-compatible API for the llm group
   embed:
-    listen: 0.0.0.0:8100                       # sv-embed's port
-    model: sv-embed                            # falls back to sv-embed-cpu when there's no room
-    keyFile: ../../projects/sv-embed/.env      # its API key, checked before anything loads
-    keyVar: EMBED_API_KEY
+    listen: 0.0.0.0:8100       # sv-embed's port
+    model: sv-embed            # falls back to sv-embed-cpu when there's no room
 
-# LLM workers the gateway runs itself (llama-server), reached through the llm front by model name.
+# LLMs: llama-server workers, reached through the llm front by model name. Most are in llm.yaml; this file's
+# llm section is merged with it.
 llm:
+  default: gemma-e4b-fast      # for requests that name no model while none (or several) are loaded
   models:
     h2o-lightning-4b:
-      description: H2O Lightning 4B decision model (its own llama.cpp build; 8k context)
-      slot: decide
-      startTimeout: 300
-      cwd: ..
+      description: H2O Lightning 4B decision model (its own llama.cpp build) · 8k context · vision
+      cwd: C:\llama.cpp
       cmd: [releases/h2o-sm86-6245df8/llama-server.exe, -m, C:\llm-models\h2o\h2o-lightning-4b-Q8_0.gguf,
             --mmproj, C:\llm-models\h2o\mmproj-lightning-f16.gguf, --alias, h2o-lightning-4b, -ngl, "99",
             -c, "8192", -np, "1", --no-kv-unified, --image-max-tokens, "1024", -fa, "on",
@@ -344,11 +346,11 @@ embed:
     sv-embed:
       description: SigLIP so400m image/text embeddings (../sv-embed) on the GPU
       fallback: sv-embed-cpu
-      cwd: ../../projects/sv-embed
+      cwd: ../sv-embed
       cmd: [.venv/Scripts/python.exe, -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
-      env: {EMBED_DEVICE: cuda}
+      env: {EMBED_DEVICE: cuda, EMBED_API_KEY: ""}   # Memorize checks the key; the worker runs without one
     sv-embed-cpu:
       description: The same on the CPU (about half the speed, no VRAM)
-      cwd: ../../projects/sv-embed
+      cwd: ../sv-embed
       cmd: [.venv/Scripts/python.exe, -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
-      env: {EMBED_DEVICE: cpu}
+      env: {EMBED_DEVICE: cpu, EMBED_API_KEY: ""}

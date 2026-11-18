@@ -1,6 +1,6 @@
-"""VoxCPM2 TTS worker for the audio gateway (Memorize).
+"""VoxCPM2 TTS worker for Memorize (Memorize).
 
-Streams natively: audio is sent while a sentence is still being generated, so the gateway
+Streams natively: audio is sent while a sentence is still being generated, so Memorize
 passes the whole text in one piece (streaming: native in config.yaml).
 
 Voices: "default" (no reference), plus every .wav in ./voices as a cloned voice.
@@ -365,7 +365,7 @@ def synthesize(req: SynthRequest) -> StreamingResponse:
         raise HTTPException(400, f"styled_prompt must be one of {', '.join(STYLED_PROMPTS)}")
 
     voice = req.voice or "default"
-    # "after": the text spoken just before this request (the gateway sends it for the later sentences of a streamed
+    # "after": the text spoken just before this request (Memorize sends it for the later sentences of a streamed
     # reply), so this request starts with the right pause instead of rushing in.
     after = str(req.options.get("after") or "").strip()
 

@@ -1,13 +1,3 @@
-# This folder is also home to llama-swap and the llama.cpp releases; the repository holds only the audio server.
-/*
-!/.gitignore
-!/.gitattributes
-!/README.md
-!/audio/
-!/stt/
-!/tts/
-!/post/
-
 # Secrets and per-machine environments
 .env
 .venv/
@@ -15,16 +5,17 @@ __pycache__/
 *.pyc
 .inductor-cache/
 .uvtool/
+.scratch/
+
+# Learned footprints, pinned sets, API keys and the login (per machine)
+/state/
 
 # Voice clips are your own recordings: keep them local
-/tts/*/voices/*
-!/tts/*/voices/.gitkeep
+/workers/tts/*/voices/*
+!/workers/tts/*/voices/.gitkeep
 
 # Zonos: Zyphra's checkout and its build, the CUDA toolkit, and benchmark output (setup: README.md)
-/tts/zonos3/repo/
-/tts/zonos3/cuda/
-/tts/zonos3/out/
+/workers/tts/zonos3/repo/
+/workers/tts/zonos3/cuda/
+/workers/tts/zonos3/out/
 *.log
-
-# The gateway's learned footprints and pinned sets (per machine)
-/audio/state/

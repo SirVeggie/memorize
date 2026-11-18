@@ -1,4 +1,4 @@
-"""Kokoro-82M TTS worker for the audio gateway (Memorize).
+"""Kokoro-82M TTS worker for Memorize (Memorize).
 
 Internal API, bound to 127.0.0.1:
   GET  /health      200 once the model is loaded and warmed up

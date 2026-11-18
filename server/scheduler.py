@@ -8,7 +8,7 @@ fallback (e.g. a CPU variant) is tried, then the request waits or is refused, de
 Footprints are learned: the peak VRAM and RAM each model used while loaded, kept in state/footprints.json.
 Until a model has been seen, a seed from config.yaml or an estimate from its files is used.
 
-This module only plans and keeps the books; the gateway measures, loads and evicts.
+This module only plans and keeps the books; core.py measures, loads and evicts.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ GB = 2**30
 
 @dataclass
 class Unit:
-    """A loaded model (or llama-swap's current model) as the scheduler sees it."""
+    """A loaded model as the scheduler sees it."""
     name: str
     slot: str  # units in one slot replace each other: loading into a slot frees whatever it holds
     vram: int  # bytes, measured now
@@ -100,7 +100,7 @@ class Scheduler:
         self.last_used: dict[str, float] = {}  # monotonic, per model
         self.live_streams: dict[str, int] = collections.Counter()  # open streams per model
         self.decisions: collections.deque = collections.deque(maxlen=200)
-        self.estimate: Callable[[str], tuple[int, int] | None] = lambda name: None  # set by the gateway
+        self.estimate: Callable[[str], tuple[int, int] | None] = lambda name: None  # set by core.py
 
     # ---- persistence ------------------------------------------------------- #
     def _read(self, name: str, default: Any) -> Any:
@@ -138,7 +138,7 @@ class Scheduler:
             p["ram"] = max(p["ram"], ram)
 
     def loaded(self, model: str, load_s: float) -> None:
-        """load_s 0 = unknown (e.g. llama-swap loaded it on its own)."""
+        """load_s 0 = unknown."""
         self.peaks[model] = {"vram": 0, "ram": 0}
         if load_s > 0:
             self.learned.setdefault(model, {})["load_s"] = round(load_s, 1)
@@ -158,7 +158,7 @@ class Scheduler:
             self._write("footprints.json", self.learned)
 
     def checkpoint(self) -> None:
-        """Save the peaks of models still loaded, so a gateway restart doesn't lose them."""
+        """Save the peaks of models still loaded, so a restart doesn't lose them."""
         if any([self._commit(m, p) for m, p in self.peaks.items()]):
             self._write("footprints.json", self.learned)
 
@@ -184,6 +184,12 @@ class Scheduler:
     # ---- set activity ------------------------------------------------------- #
     def sets_of(self, model: str) -> list[SetConfig]:
         return [s for s in self.sets.values() if s.contains(model)]
+
+    def same_role(self, a: str, b: str) -> bool:
+        """a and b are alternatives for one role of a set (two voice LLMs, two big LLMs): loading one may replace the
+        other, as a client of that set asked for the switch. Members of different roles work together instead."""
+        return any(any(fnmatch.fnmatchcase(a, p) for p in alts) and any(fnmatch.fnmatchcase(b, p) for p in alts)
+                   for s in self.sets.values() for alts in s.members)
 
     def _members_used(self, s: SetConfig, within: float, now: float, only: list[str] | None = None) -> bool:
         return any(s.contains(m) and now - t < within and (only is None or any(fnmatch.fnmatchcase(m, p) for p in only))
@@ -262,17 +268,19 @@ class Scheduler:
             if u.slot == slot or u.name == model:
                 continue
             defend, protected = self.rank(u.name, now)
-            if u.inflight or protected:
+            replaces = self.same_role(model, u.name)  # e.g. another LLM for the same role: a switch, like a slot swap
+            if u.inflight or (protected and not replaces):
                 blockers.append(u)
                 continue
             shares = any(s.contains(model) for s in self.sets_of(u.name))
             if only_idle and defend != -1:
                 blockers.append(u)
-            elif defend < mine or defend == -1 or (defend == mine and not shares):
-                candidates.append((defend, -(now - self.last_used.get(u.name, 0)), self.learned.get(u.name, {}).get("load_s", 30), u))
+            elif replaces or defend < mine or defend == -1 or (defend == mine and not shares):
+                candidates.append((0 if replaces else 1, defend, -(now - self.last_used.get(u.name, 0)),
+                                   self.learned.get(u.name, {}).get("load_s", 30), u))
             else:
                 blockers.append(u)
-        for *_, u in sorted(candidates, key=lambda c: c[:3]):
+        for *_, u in sorted(candidates, key=lambda c: c[:4]):
             if fits():
                 break
             plan.evict.append(u)
@@ -282,7 +290,7 @@ class Scheduler:
             return plan
         plan.ok = False
         short = max(need_v - free_v, 0) / GB
-        who = ", ".join(sorted({f"{u.name}" for u in blockers})) or "nothing loaded by the gateway"
+        who = ", ".join(sorted({f"{u.name}" for u in blockers})) or "nothing loaded by Memorize"
         plan.reason = (f"{model} needs {need_v / GB:.1f} GB VRAM ({source}); {short:.1f} GB short even after evicting "
                        f"what may go. In use or higher priority: {who}")
         return plan
