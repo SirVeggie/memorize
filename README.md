@@ -156,6 +156,21 @@ TTS streaming: `"stream": true` sends audio while it is being made. How depends 
 Tags: `/tts/v1/models` lists each model's `tags`. A style tag like `[whispering]` stays on for the rest of the input, because Memorize repeats it on every following chunk. Another style tag replaces it, and `[normal]` turns it off (`[normal]` is removed before the text reaches the model). Sound tags like `[laugh]` are one-off and not repeated.
 Extra JSON fields go to the worker as options. Chatterbox, for example, takes `temperature`, `top_p`, `top_k` and `repetition_penalty`.
 
+### Model settings
+
+Every speech model publishes what a client may set besides the text and voice as `settings` in its model info: a
+JSON Schema object whose properties are request fields (`speed`, `instructions`, model options; for STT the upload's
+form fields and the stream's query parameters), from `settings:` in `config.yaml`. Memorize checks every request
+against it (`server/settings.py`): values are converted where unambiguous (`"0.7"` → 0.7), and an out-of-range or
+unknown setting is a 400 naming it (header `X-Memorize-Setting`; `"setting"` in a stream's error message). Standard
+OpenAI fields a model doesn't take (`speed` on Chatterbox, `language` on Moonshine) are ignored, as before.
+
+Keywords starting with `x-` are UI hints that never change what is accepted: `x-control` (slider, number, toggle,
+select, segmented, text, textarea), `x-step`, `x-ends` (labels at a slider's two ends), `x-unit`, `x-scale` (log),
+`x-group`, `x-advanced`, `x-order`, `x-hidden` (API only, not for a form) and `x-in` (`request` and/or `stream`).
+Zonos' `steering` (`{"pace": -1, "happy": 3}`) is a set of sliders the worker maps onto its raw `controls` with
+Zonos' own table; Qwen3-ASR's `language` pre-fills its answer's language header, so it's a real hint.
+
 ```bash
 curl https://memorize.example.com/tts/v1/audio/speech -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"model":"kokoro","input":"Hello there.","voice":"af_heart","response_format":"mp3","stream":true}' -o hi.mp3
