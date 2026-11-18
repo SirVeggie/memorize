@@ -91,6 +91,7 @@ stt:
       description: Qwen3-ASR 0.6B (GPU, ~2.6 GB) via llama.cpp. More accurate than Moonshine, multilingual, whole recordings only (no live stream). Own slot, so it stays loaded next to Moonshine.
       aliases: [qwen-asr, qwen3-asr]
       slot: qwen-asr
+      fallback: moonshine-medium   # CPU, when there's no VRAM for it
       guide: guides/qwen-asr.md
       features: {languages: [multilingual], live_stream: false, timestamps: false}
       startTimeout: 120
@@ -106,6 +107,7 @@ tts:
     kokoro:
       description: Kokoro-82M (GPU, CPU fallback). Voices like af_heart, am_michael, bf_emma.
       aliases: [tts-1, kokoro-82m]
+      fallback: kokoro-cpu
       streaming: sentence
       guide: guides/kokoro.md
       features: &kokoro_features
@@ -188,6 +190,7 @@ tts:
     zonos3-mini: &zonos3
       description: ZONOS3-Mini (Zyphra, 800M MoE / 100M active) on the GPU via its C++ server. 44.1 kHz, 10 English voices plus cloning from tts/zonos3/voices, emotion and delivery via style tags.
       aliases: [zonos3, zonos]
+      fallback: zonos3-mini-cpu
       streaming: sentence
       guide: guides/zonos3.md
       features:
@@ -208,6 +211,7 @@ tts:
     zonos3-mini-cpu:
       <<: *zonos3                   # same settings, own worker (a base: variant would share the GPU worker)
       aliases: [zonos-cpu]
+      fallback: null                # (the GPU entry's fallback would otherwise be inherited)
       description: ZONOS3-Mini on the CPU (no VRAM; first audio ~0.7 s, ~1.6x real time)
       keepWarm: false
       env:
@@ -240,3 +244,111 @@ tts:
         VOXCPM_OPTIMIZE: "1"              # torch.compile via triton-windows; "0" = no compile, but slower than real time
         # Compiled kernels, kept out of %TEMP% (cleaning it costs a ~5 minute recompile on the next load)
         TORCHINDUCTOR_CACHE_DIR: .inductor-cache
+# --------------------------------------------------------------------------- #
+# Memory scheduling (scheduler.py). Before a model loads, its footprint must fit under the VRAM ceiling; if not,
+# loaded models are evicted: idle ones first, then lower-priority sets. Models in use, or in a live set, are never
+# evicted. If it still doesn't fit, the set's on_full decides: fallback (the model's `fallback`, e.g. a CPU variant,
+# else refuse), wait (up to wait_s, then fallback/refuse), or refuse (503 with Retry-After).
+# --------------------------------------------------------------------------- #
+budget:
+  vram_ceiling_gb: 19.5   # past ~19.5 GB, Windows starts paging GPU memory: loads take minutes and generation stalls
+  ram_reserve_gb: 6       # keep this much system RAM available
+  margin_gb: 0.3          # added to every footprint
+  active_window: 300      # a set used in the last 5 minutes is "active": only a higher priority may evict its models
+  live_grace: 60          # a live set stays live this long after its last request (and while any stream is open)
+  default_priority: 30    # models in no set
+
+# Sets: models that work together. members: one entry per role, with alternatives separated by "|" (patterns like
+# qwen3.8-* allowed); a trailing "?" marks a role that's optional (never loaded in advance).
+# warm: requests for these models load the set's other members in the background (into free or idle room only).
+# A set can be pinned from the web UI: it then counts as active until released.
+sets:
+  realtime-voice:
+    description: Talking to an assistant - speech in, a small LLM, speech out
+    priority: 90
+    live: [qwen-asr-0.6b, moonshine-*, zonos3-*, kokoro*, voxcpm2, chatterbox-*]   # speech in or out makes it live
+    on_full: fallback
+    warm: [moonshine-medium, moonshine-small, qwen-asr-0.6b]   # speech input starts a conversation
+    members:
+      - qwen-asr-0.6b | moonshine-medium | moonshine-small
+      - lfm2.5-8b-a1b-fast | gemma-e4b-fast | qwen3.5-9b-fast | lfm2.5-8b-a1b
+      - zonos3-mini | kokoro | kokoro-clean | voxcpm2 | chatterbox-turbo | chatterbox-turbo-clean | chatterbox-nano | chatterbox-nano-clean | zonos3-mini-cpu | kokoro-cpu
+      - h2o-lightning-4b?
+  large-llm:
+    description: A big LLM using nearly the whole card
+    priority: 70
+    on_full: refuse
+    vram_ceiling_gb: 23.0   # alone on the card a 27B at ~20 GB ran fine; the 19.5 GB limit is about many processes sharing it
+    members:
+      - qwen3.8-* | qwen-neo | qwen-heretic-mtp* | qwen-fast-heretic-mtp | qwen-coder | gemma-4-x | gemma-4-mtp-x | gemma-4-fast* | gembrain-mtp | meromero-*
+  image-processing:
+    description: Image understanding and embeddings
+    priority: 50
+    on_full: fallback
+    members:
+      - gemma-12b-fast | gemma-12b-x | gemma-12b-mtp-x | gemma-12b-pp | gemma-e4b-fast | gemma-e4b | gemma-e4b-mtp
+      - sv-embed | sv-embed-cpu
+
+# Footprints to assume until a model has been measured (state/footprints.json then takes over). Measured on the 3090.
+footprints:
+  qwen-asr-0.6b: {vram_gb: 2.7, ram_gb: 1.3}
+  kokoro: {vram_gb: 1.1, ram_gb: 1.8}
+  zonos3-mini: {vram_gb: 2.5, ram_gb: 1.0}
+  voxcpm2: {vram_gb: 7.4, ram_gb: 4.0}
+  chatterbox-turbo: {vram_gb: 3.3, ram_gb: 2.5}
+  chatterbox-nano: {vram_gb: 1.5, ram_gb: 2.0}
+  lavasr: {vram_gb: 0.4, ram_gb: 1.1}
+  moonshine-medium: {vram_gb: 0, ram_gb: 1.5}
+  moonshine-small: {vram_gb: 0, ram_gb: 1.0}
+  kokoro-cpu: {vram_gb: 0, ram_gb: 1.8}
+  zonos3-mini-cpu: {vram_gb: 0, ram_gb: 2.0}
+  gemma-e4b-fast: {vram_gb: 5.0, ram_gb: 1.5}
+  lfm2.5-8b-a1b-fast: {vram_gb: 5.6, ram_gb: 1.5}
+  lfm2.5-8b-a1b: {vram_gb: 5.6, ram_gb: 1.5}
+  qwen3.5-9b-fast: {vram_gb: 7.9, ram_gb: 1.5}
+  gemma-12b-fast: {vram_gb: 10.6, ram_gb: 1.5}
+  h2o-lightning-4b: {vram_gb: 5.6, ram_gb: 1.5}
+  sv-embed: {vram_gb: 4.0, ram_gb: 2.5}
+  sv-embed-cpu: {vram_gb: 0, ram_gb: 4.0}
+
+# Fronts: other ports the gateway answers on, in place of the servers it manages (clients keep their URLs).
+fronts:
+  llm:
+    listen: 0.0.0.0:1234                       # llama-swap's old port
+    upstream: http://127.0.0.1:1233            # where llama-swap listens now (serve.cmd)
+    config: ../releases/b11574-v264/swap/config.yaml   # read for its model list, API keys and file sizes
+    cwd: ..                                    # llama-swap's working directory
+  embed:
+    listen: 0.0.0.0:8100                       # sv-embed's port
+    model: sv-embed                            # falls back to sv-embed-cpu when there's no room
+    keyFile: ../../projects/sv-embed/.env      # its API key, checked before anything loads
+    keyVar: EMBED_API_KEY
+
+# LLM workers the gateway runs itself (llama-server), reached through the llm front by model name.
+llm:
+  models:
+    h2o-lightning-4b:
+      description: H2O Lightning 4B decision model (its own llama.cpp build; 8k context)
+      slot: decide
+      startTimeout: 300
+      cwd: ..
+      cmd: [releases/h2o-sm86-6245df8/llama-server.exe, -m, C:\llm-models\h2o\h2o-lightning-4b-Q8_0.gguf,
+            --mmproj, C:\llm-models\h2o\mmproj-lightning-f16.gguf, --alias, h2o-lightning-4b, -ngl, "99",
+            -c, "8192", -np, "1", --no-kv-unified, --image-max-tokens, "1024", -fa, "on",
+            --host, 127.0.0.1, --port, "${PORT}"]
+
+# Embedding servers, reached through the embed front.
+embed:
+  default: sv-embed
+  models:
+    sv-embed:
+      description: SigLIP so400m image/text embeddings (../sv-embed) on the GPU
+      fallback: sv-embed-cpu
+      cwd: ../../projects/sv-embed
+      cmd: [.venv/Scripts/python.exe, -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
+      env: {EMBED_DEVICE: cuda}
+    sv-embed-cpu:
+      description: The same on the CPU (about half the speed, no VRAM)
+      cwd: ../../projects/sv-embed
+      cmd: [.venv/Scripts/python.exe, -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
+      env: {EMBED_DEVICE: cpu}

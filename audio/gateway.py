@@ -35,7 +35,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlencode
 
 import av
@@ -47,6 +47,8 @@ import yaml
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
+from starlette.applications import Starlette
+from starlette.routing import Route
 
 HERE = Path(__file__).resolve().parent
 
@@ -71,56 +73,11 @@ def log(msg: str) -> None:
     print(f"[gateway] {msg}", flush=True)
 
 
-# --------------------------------------------------------------------------- #
-# Windows job object: workers die with the gateway, even if it crashes.
-# --------------------------------------------------------------------------- #
-class KillOnCloseJob:
-    def __init__(self) -> None:
-        self.handle = None
-        if sys.platform != "win32":
-            return
-        import ctypes
-        from ctypes import wintypes
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
-        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-
-        class IoCounters(ctypes.Structure):
-            _fields_ = [(n, ctypes.c_ulonglong) for n in (
-                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
-
-        class Basic(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-                ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
-
-        class Extended(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", Basic), ("IoInfo", IoCounters),
-                ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
-
-        info = Extended()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        handle = k32.CreateJobObjectW(None, None)
-        if handle and k32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            self.handle = handle
-            self._k32 = k32
-        else:
-            log("could not create a job object; workers may outlive a crashed gateway")
-
-    def add(self, proc: subprocess.Popen) -> None:
-        if self.handle is not None:
-            self._k32.AssignProcessToJobObject(self.handle, int(proc._handle))  # type: ignore[attr-defined]
+import scheduler  # noqa: E402
+from machine import GPU, JOB, process_tree, psutil, ram_of  # noqa: E402
+from scheduler import Scheduler, Unit  # noqa: E402
 
 
-JOB = KillOnCloseJob()
 
 
 # --------------------------------------------------------------------------- #
@@ -178,6 +135,8 @@ class ModelConfig:
     split_at_styles: bool = False
     # TTS: any bracketed text is a style tag (not only style_tags), e.g. [warm, teasing, a little smug] for VoxCPM2.
     free_form_styles: bool = False
+    # The model to use instead when this one doesn't fit in memory (e.g. its CPU variant). See scheduler.py.
+    fallback: str | None = None
 
 
 STREAMING_MODES = ("sentence", "native")
@@ -236,6 +195,7 @@ class Worker:
         if self.proc is None:
             return
         proc, self.proc = self.proc, None
+        SCHED.unloaded(self.name)
         if proc.poll() is None:
             log(f"stopping {self.cfg.category}:{self.name}")
             proc.terminate()
@@ -303,6 +263,7 @@ class Category:
             finally:
                 self.loading = None
             self.load_error.pop(name, None)
+            SCHED.loaded(name, worker.load_s)
             stats(name)["loads"] += 1
             stats(name)["load_s"] = round(worker.load_s, 1)
             self.current = worker
@@ -322,11 +283,16 @@ class Category:
         speech = self.name.split(":")[0] in ("stt", "tts")
         if speech:
             note_activity()
+        requested = self.resolve(requested)
+        SCHED.touch(requested)
+        SCHED.touch(name)
         try:
             yield worker
         finally:
             worker.inflight -= 1
             worker.last_used = time.monotonic()
+            SCHED.touch(requested)
+            SCHED.touch(name)
             if worker.inflight == 0:
                 worker.idle.set()
             if speech:
@@ -377,13 +343,29 @@ class Group:
     def loaded(self) -> list[str]:
         return [c.current.name for c in self.slots.values() if c.current is not None]
 
-    def use(self, requested: str | None, client: httpx.AsyncClient):
+    @contextlib.asynccontextmanager
+    async def use(self, requested: str | None, client: httpx.AsyncClient):
+        """Like Category.use, but a model that isn't loaded is admitted by the scheduler first: it may evict other
+        models, run on its fallback instead, or be refused (503)."""
         name = self.resolve(requested)
-        return self.slot_of[name].use(name, client)
+        slot = self.slot_of[name]
+        fb = self.models[name].fallback
+        if (not slot.is_loaded(name) and fb in self.models and self.slot_of[fb].is_loaded(fb)
+                and time.monotonic() < FALLBACK_RETRY.get(name, 0)):
+            name, slot = fb, self.slot_of[fb]  # on the fallback; the preferred model is retried now and then
+        elif not slot.is_loaded(name) or (slot.current is not None and (slot.current.error or not slot.current.alive())):
+            name = await admit_model(self, name)
+            slot = self.slot_of[name]
+        start_warm(name)
+        async with slot.use(name, client) as w:
+            yield w
 
     async def unload(self) -> None:
         for c in self.slots.values():
             await c.unload()
+
+
+GROUPS = ("stt", "tts", "llm", "embed")  # llm: llama-server workers; embed: embedding servers (both behind fronts)
 
 
 def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict[str, Any]]:
@@ -426,10 +408,11 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
                 keep_warm=bool(m.get("keepWarm", True)),
                 split_at_styles=bool(m.get("splitAtStyles", False)),
                 free_form_styles=bool(m.get("freeFormStyles", False)),
+                fallback=m.get("fallback"),
             )
 
     categories: dict[str, Group] = {}
-    for cat in ("stt", "tts"):
+    for cat in GROUPS:
         section = raw.get(cat) or {}
         raw_models = section.get("models") or {}
         by_slot: dict[str, dict[str, ModelConfig]] = {}
@@ -457,12 +440,309 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
 CATEGORIES, POST, RAW_CONFIG = load_config(CONFIG_PATH)
 STT = CATEGORIES["stt"]
 TTS = CATEGORIES["tts"]
+LLM = CATEGORIES["llm"]
+EMBED = CATEGORIES["embed"]
 ALL_CATEGORIES = [*(c for g in CATEGORIES.values() for c in g.slots.values()), *POST.values()]
 
 
 def category_of(name: str) -> Category | None:
     """The slot (or post processor) that serves model `name`."""
     return next((c for c in ALL_CATEGORIES if name in c.models), None)
+
+
+# --------------------------------------------------------------------------- #
+# Memory scheduling (scheduler.py decides; this part measures, loads and evicts)
+# --------------------------------------------------------------------------- #
+SCHED = Scheduler(RAW_CONFIG, HERE / "state")
+LOAD_LOCK = asyncio.Lock()  # one load at a time: parallel loads were slow here, and it keeps measurements clean
+
+
+class LlamaSwap:
+    """llama-swap behind the LLM front: the gateway can't start its models one by one, but it can see which one runs,
+    measure it, make room before a request reaches it, and unload it. One model at a time (its default group)."""
+
+    SLOT = "llama-swap"
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.url = str(cfg.get("upstream", "http://127.0.0.1:1233")).rstrip("/")
+        self.config_path = (HERE / cfg["config"]).resolve() if cfg.get("config") else None
+        self.cwd = (HERE / str(cfg.get("cwd", ".."))).resolve()  # llama-swap's working directory: relative model paths
+        self.keys: list[str] = []
+        self.models: dict[str, tuple[int, int]] = {}  # name -> (vram, ram) estimated from its files
+        self.current: str | None = None
+        self.state = "stopped"
+        self.vram = 0
+        self.ram = 0
+        self.inflight: collections.Counter = collections.Counter()
+        self.pid: int | None = None
+        self._read_config()
+
+    def _read_config(self) -> None:
+        if self.config_path is None or not self.config_path.is_file():
+            return
+        raw = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
+        self.keys = [str(k) for k in raw.get("apiKeys") or []]
+        macros = {str(k): str(v) for k, v in (raw.get("macros") or {}).items()}
+        root = self.cwd
+        for name, m in (raw.get("models") or {}).items():
+            local = {**macros, **{str(k): str(v) for k, v in (m.get("macros") or {}).items()}}
+            cmd = str(m.get("cmd", ""))
+            for _ in range(6):  # macros may use other macros
+                cmd = re.sub(r"\$\{(\w+)\}", lambda x: local.get(x.group(1), x.group(0)), cmd)
+            files = re.findall(r"(--mmproj|--model-draft|-md|-m|--model)\s+\"?([^\s\"]+\.gguf)", cmd)
+            vram = 0
+            for flag, f in files:
+                p = Path(f) if Path(f).is_absolute() else root / f
+                size = p.stat().st_size if p.is_file() else 0
+                if flag == "--mmproj" and "--no-mmproj-offload" in cmd:
+                    continue
+                vram += size
+            ctx = re.search(r"(?:-c|--ctx-size)\s+(\d+)", cmd)
+            vram += int((0.6 + (int(ctx.group(1)) if ctx else 8192) / 32000 * 0.9) * scheduler.GB)  # KV cache etc.
+            self.models[name] = (vram, int(1.5 * scheduler.GB))
+
+    def knows(self, model: str) -> bool:
+        return model in self.models
+
+    def headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.keys[0]}"} if self.keys else {}
+
+    def busy(self) -> int:
+        return sum(self.inflight.values())
+
+    def tree(self) -> list[int]:
+        if self.pid is None or psutil is None or not psutil.pid_exists(self.pid):
+            self.pid = None
+            if psutil is not None:
+                for p in psutil.process_iter(["name"]):
+                    if (p.info.get("name") or "").lower().startswith("llama-swap"):
+                        self.pid = p.pid
+                        break
+        return process_tree(self.pid) if self.pid else []
+
+    async def poll(self, gpu: dict[str, Any]) -> None:
+        try:
+            r = await client.get(self.url + "/running", headers=self.headers(), timeout=3)
+            running = r.json().get("running") or []
+        except Exception:
+            running, self.state = [], "unreachable"
+        else:
+            self.state = "idle"
+        model = None
+        for item in running:
+            model = item.get("model")
+            self.state = str(item.get("state", "ready"))
+        if model != self.current:
+            if self.current:
+                SCHED.unloaded(self.current)
+                SCHED.log("unloaded", self.current, "llama-swap stopped it")
+            if model:
+                SCHED.loaded(model, 0)
+            self.current = model
+        pids = self.tree()
+        per = gpu.get("per_pid") or {}
+        self.vram = sum(per.get(p, 0) for p in pids) if model else 0
+        self.ram = (ram_of(pids[1:]) or 0) if model else 0
+        if model and self.state == "ready":
+            SCHED.observe(model, self.vram, self.ram)
+
+    async def ensure(self, model: str) -> None:
+        """Load `model` (llama-swap loads on any request to /upstream/<model>/)."""
+        t0 = time.monotonic()
+        if self.current and self.current != model:
+            SCHED.unloaded(self.current)  # llama-swap swaps it out for this one
+        r = await client.get(f"{self.url}/upstream/{model}/health", headers=self.headers(), timeout=600)
+        if r.status_code >= 400:
+            raise HTTPException(503, f"llama-swap could not load {model}: {r.text[:300]}")
+        self.current, self.state = model, "ready"
+        SCHED.loaded(model, time.monotonic() - t0)
+
+    async def unload(self) -> None:
+        if self.current:
+            SCHED.unloaded(self.current)
+        with contextlib.suppress(Exception):
+            await client.get(self.url + "/unload", headers=self.headers(), timeout=30)
+        self.current, self.state = None, "idle"
+
+
+SWAP = LlamaSwap((RAW_CONFIG.get("fronts") or {}).get("llm") or {}) if (RAW_CONFIG.get("fronts") or {}).get("llm") else None
+SCHED.estimate = lambda name: SWAP.models.get(name) if SWAP else None
+
+
+async def measure_units(fresh: bool = True) -> tuple[list[Unit], dict[str, Any]]:
+    gpu = await GPU.read(fresh=fresh)
+    per = gpu.get("per_pid") or {}
+    units = []
+    for cat in ALL_CATEGORIES:
+        w = cat.current
+        if w is None or not w.alive():
+            continue
+        pids = process_tree(w.proc.pid)
+        units.append(Unit(w.name, cat.name, sum(per.get(p, 0) for p in pids), ram_of(pids) or 0, w.inflight, cat.unload))
+    if SWAP is not None and SWAP.current:
+        units.append(Unit(SWAP.current, LlamaSwap.SLOT, SWAP.vram, SWAP.ram, SWAP.busy(), SWAP.unload))
+    return units, gpu
+
+
+def free_ram() -> int:
+    return psutil.virtual_memory().available - SCHED.ram_reserve if psutil is not None else 1 << 50
+
+
+def model_loaded(model: str) -> bool:
+    for group in CATEGORIES.values():
+        if model in group.models:
+            return group.is_loaded(model)
+    if model in POST:
+        return POST[model].is_loaded(model)
+    return SWAP is not None and SWAP.current == model
+
+
+async def evict(units: list[Unit], why: str) -> None:
+    if not units:
+        return
+    before = (await GPU.read(fresh=True)).get("used") or 0
+    for u in units:
+        SCHED.log("evicted", u.name, why)
+        log(f"evicting {u.name} ({u.vram / scheduler.GB:.1f} GB): {why}")
+        await u.evict()
+    expect = before - int(sum(u.vram for u in units) * 0.8)
+    for _ in range(20):  # freed memory shows up a moment after the processes exit
+        if ((await GPU.read(fresh=True)).get("used") or 0) <= expect:
+            break
+        await asyncio.sleep(0.5)
+
+
+Option = tuple[str, str, str, Callable[[], Awaitable[Any]]]  # (requested model, scheduled name, slot, load)
+
+
+async def admit(options: list[Option], only_idle: bool = False) -> str:
+    """Make room for the first option that can load (the requested model, then its fallbacks) and load it, one load at a
+    time. Returns the requested-model name that was loaded. Raises 503 when nothing fits (after waiting, if its set
+    says so)."""
+    first = options[0][1]
+    policy = SCHED.policy(first)
+    on_full = policy.on_full if policy else "fallback"
+    tries = options if on_full in ("fallback", "wait") else options[:1]
+    deadline = time.monotonic() + (policy.wait_s if policy is not None and on_full == "wait" else 0)
+    while True:
+        async with LOAD_LOCK:
+            units, gpu = await measure_units()
+            used_v, free_r = gpu.get("used") or 0, free_ram()
+            reasons = []
+            for requested, name, slot, load in tries:
+                if model_loaded(name) and not any(c.current is not None and c.current.name == name and c.current.error
+                                                  for c in ALL_CATEGORIES):
+                    return requested  # e.g. the fallback is already up
+                plan = SCHED.plan(name, slot, units, used_v, free_r, only_idle=only_idle)
+                if not plan.ok:
+                    reasons.append(plan.reason)
+                    continue
+                await evict(plan.evict, f"making room for {name}")
+                t0 = time.monotonic()
+                await load()
+                for u in (await measure_units())[0]:  # weights and KV cache are allocated by now
+                    if u.name == name:
+                        SCHED.observe(name, u.vram, u.ram)
+                note = f"{plan.need_vram / scheduler.GB:.1f} GB" + (f", instead of {first} (doesn't fit)" if name != first else "")
+                SCHED.log("loaded", name, f"{note}, in {time.monotonic() - t0:.0f} s")
+                return requested
+        if time.monotonic() < deadline:
+            await asyncio.sleep(3)
+            continue
+        reason = reasons[0] if reasons else f"{first} can't load"
+        SCHED.log("refused", first, reason)
+        log(f"refused {first}: {reason}")
+        raise HTTPException(503, reason, headers={"Retry-After": "30"})
+
+
+async def admit_model(container: Group | Category, model: str, fallbacks: bool = True, only_idle: bool = False) -> str:
+    """Admit a gateway model (a variant loads its base's worker), trying its fallback chain if it doesn't fit."""
+    options: list[Option] = []
+    seen = set()
+    m: str | None = model
+    while m and m not in seen and m in container.models:
+        seen.add(m)
+        slot = container.slot_of[m] if isinstance(container, Group) else container
+        wn = slot.worker_name(m)
+        options.append((m, wn, slot.name, (lambda s=slot, w=wn: s._ensure(w, client))))
+        m = container.models[m].fallback if fallbacks else None
+    chosen = await admit(options, only_idle=only_idle)
+    if chosen != model:
+        FALLBACK_RETRY[model] = time.monotonic() + 60
+    return chosen
+
+
+async def admit_swap(model: str, only_idle: bool = False) -> None:
+    await admit([(model, model, LlamaSwap.SLOT, lambda: SWAP.ensure(model))], only_idle=only_idle)
+
+
+_warming: set[str] = set()
+
+
+def start_warm(trigger: str) -> None:
+    """A request for a set's warm trigger (e.g. speech input for realtime-voice) loads the set's other members in the
+    background, but only into room that's free or held by idle models."""
+    for s, members in SCHED.warm_targets(trigger):
+        if s.name not in _warming:
+            _warming.add(s.name)
+            asyncio.create_task(warm_set(s.name, members))
+
+
+async def warm_set(set_name: str, members: list[list[str]], only_idle: bool = True) -> None:
+    try:
+        for alts in members:
+            if any(model_loaded(a) for a in alts if "*" not in a):
+                continue
+            target = next((a for a in alts if "*" not in a and (any(a in g.models for g in CATEGORIES.values())
+                                                                 or (SWAP is not None and SWAP.knows(a)))), None)
+            if target is None:
+                continue
+            try:
+                group = next((g for g in CATEGORIES.values() if target in g.models), None)
+                if group is not None:
+                    await admit_model(group, target, fallbacks=False, only_idle=only_idle)
+                else:
+                    await admit_swap(target, only_idle=only_idle)
+            except HTTPException as e:
+                SCHED.log("warm skipped", target, f"for {set_name}: {e.detail}")
+    except Exception as e:
+        log(f"warming {set_name} failed: {e!r}")
+    finally:
+        _warming.discard(set_name)
+
+
+async def monitor() -> None:
+    """Measure every loaded model every few seconds (its peak becomes its learned footprint), follow llama-swap, and
+    when something outside the gateway (a game, say) pushes use past the ceiling, unload idle models."""
+    ticks = 0
+    while True:
+        await asyncio.sleep(3)
+        ticks += 1
+        try:
+            units, gpu = await measure_units(fresh=True)
+            if SWAP is not None:
+                await SWAP.poll(gpu)
+            for u in units:
+                SCHED.observe(u.name, u.vram, u.ram)
+            if ticks % 10 == 0:
+                SCHED.checkpoint()
+            ceiling = max([SCHED.ceiling(u.name) for u in units] or [SCHED.vram_ceiling])  # a big LLM may go higher
+            over = (gpu.get("used") or 0) - ceiling
+            if over > 512 * 2**20 and not LOAD_LOCK.locked():
+                now = time.monotonic()
+                idle = sorted((u for u in units if not u.inflight and SCHED.rank(u.name, now) == (-1, False)),
+                              key=lambda u: SCHED.last_used.get(u.name, 0))
+                chosen, freed = [], 0
+                for u in idle:
+                    if freed >= over:
+                        break
+                    chosen.append(u)
+                    freed += u.vram
+                if chosen:
+                    async with LOAD_LOCK:
+                        await evict(chosen, f"GPU use is {over / scheduler.GB:.1f} GB over the ceiling")
+        except Exception as e:
+            log(f"monitor: {e!r}")
 
 
 # --------------------------------------------------------------------------- #
@@ -520,107 +800,6 @@ async def note_failure(w: Worker, detail: str) -> None:
         log(f"{w.name} marked broken: {w.error}")
 
 
-try:
-    import psutil
-except ImportError:  # the web UI then shows no RAM figures
-    psutil = None
-
-
-class GpuMemory:
-    """Dedicated GPU memory per process and in total, from Windows' performance counters (what Task Manager
-    shows; nvidia-smi can't see per-process use under WDDM), plus the card's name, size and load from nvidia-smi."""
-
-    def __init__(self) -> None:
-        self.pdh = None
-        self.info: dict[str, Any] = {}
-        self.cached: tuple[float, dict[str, Any]] = (0.0, {})
-        if sys.platform == "win32":
-            import ctypes
-            with contextlib.suppress(OSError):
-                self.pdh = ctypes.WinDLL("pdh")
-
-    def _counter(self, path: str) -> dict[str, int]:
-        import ctypes
-        from ctypes import wintypes
-
-        class Value(ctypes.Structure):
-            _fields_ = [("CStatus", wintypes.DWORD), ("largeValue", ctypes.c_longlong)]
-
-        class Item(ctypes.Structure):
-            _fields_ = [("szName", wintypes.LPWSTR), ("FmtValue", Value)]
-
-        pdh, query, counter = self.pdh, wintypes.HANDLE(), wintypes.HANDLE()
-        if pdh.PdhOpenQueryW(None, None, ctypes.byref(query)) != 0:
-            return {}
-        try:
-            if pdh.PdhAddEnglishCounterW(query, path, None, ctypes.byref(counter)) != 0:
-                return {}
-            pdh.PdhCollectQueryData(query)
-            size, count = wintypes.DWORD(0), wintypes.DWORD(0)
-            pdh.PdhGetFormattedCounterArrayW(counter, 0x400, ctypes.byref(size), ctypes.byref(count), None)
-            buf = (ctypes.c_byte * size.value)()
-            if pdh.PdhGetFormattedCounterArrayW(counter, 0x400, ctypes.byref(size), ctypes.byref(count), buf) != 0:
-                return {}
-            items = ctypes.cast(buf, ctypes.POINTER(Item))
-            return {items[i].szName: items[i].FmtValue.largeValue for i in range(count.value)}
-        finally:
-            pdh.PdhCloseQuery(query)
-
-    def _read(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"per_pid": {}, "used": None}
-        if self.pdh is not None:
-            for inst, value in self._counter(r"\GPU Process Memory(*)\Dedicated Usage").items():
-                m = re.match(r"pid_(\d+)_", inst)
-                if m:
-                    out["per_pid"][int(m.group(1))] = out["per_pid"].get(int(m.group(1)), 0) + value
-            adapters = self._counter(r"\GPU Adapter Memory(*)\Dedicated Usage")
-            out["used"] = max(adapters.values()) if adapters else None
-        with contextlib.suppress(Exception):
-            line = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,utilization.gpu,"
-                                   "temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
-                                  capture_output=True, text=True, timeout=5).stdout.splitlines()[0]
-            name, *values = [p.strip() for p in line.split(",")]
-
-            def number(text: str) -> float | None:
-                try:
-                    return float(text)
-                except ValueError:  # "[N/A]"
-                    return None
-
-            total, used, util, temp, power = (number(v) for v in values)
-            out.update(name=name, total=int(total * 2**20) if total else None, util=util, temp=temp, power=power)
-            if out["used"] is None and used is not None:
-                out["used"] = int(used * 2**20)
-        return out
-
-    async def read(self) -> dict[str, Any]:
-        at, data = self.cached
-        if time.monotonic() - at > 2:
-            data = await asyncio.to_thread(self._read)
-            self.cached = (time.monotonic(), data)
-        return data
-
-
-GPU = GpuMemory()
-
-
-def process_tree(pid: int) -> list[int]:
-    if psutil is None:
-        return [pid]
-    try:
-        return [pid, *(c.pid for c in psutil.Process(pid).children(recursive=True))]
-    except psutil.Error:
-        return [pid]
-
-
-def ram_of(pids: list[int]) -> int | None:
-    if psutil is None:
-        return None
-    total = 0
-    for pid in pids:
-        with contextlib.suppress(psutil.Error):
-            total += psutil.Process(pid).memory_info().rss
-    return total
 
 
 # --------------------------------------------------------------------------- #
@@ -1023,7 +1202,8 @@ async def preload() -> None:
 async def lifespan(_: FastAPI):
     global client
     client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10))
-    tasks = [asyncio.create_task(idle_reaper()), asyncio.create_task(preload()), asyncio.create_task(keep_warm())]
+    tasks = [asyncio.create_task(idle_reaper()), asyncio.create_task(preload()), asyncio.create_task(keep_warm()),
+             asyncio.create_task(monitor())]
     try:
         yield
     finally:
@@ -1142,7 +1322,7 @@ async def admin_status(request: Request) -> dict:
     require_key(request)
     gpu = await GPU.read()
     groups = []
-    for group in (STT, TTS):
+    for group in CATEGORIES.values():
         for slot in group.slots.values():
             groups.append({"slot": slot.name, "category": group.name,
                            "models": [model_status(slot, m, gpu) for m in slot.models.values()]})
@@ -1150,12 +1330,47 @@ async def admin_status(request: Request) -> dict:
         groups.append({"slot": cat.name, "category": "post", "models": [model_status(cat, m, gpu) for m in cat.models.values()]})
     mine = [p for c in ALL_CATEGORIES if c.current is not None and c.current.alive() for p in process_tree(c.current.proc.pid)]
     system: dict[str, Any] = {"gpu": {k: v for k, v in gpu.items() if k != "per_pid"}}
-    system["gpu"]["gateway"] = sum(gpu.get("per_pid", {}).get(p, 0) for p in mine) if gpu.get("per_pid") else None
+    system["gpu"]["gateway"] = (sum(gpu.get("per_pid", {}).get(p, 0) for p in mine)
+                                + (SWAP.vram if SWAP is not None else 0)) if gpu.get("per_pid") else None
     if psutil is not None:
         vm = psutil.virtual_memory()
         system["ram"] = {"total": vm.total, "used": vm.total - vm.available, "gateway": ram_of([os.getpid(), *mine])}
         system["cpu"] = psutil.cpu_percent(interval=None)
-    return {"system": system, "slots": groups, "recent": list(RECENT)[:40], "config_ttl": RAW_CONFIG.get("ttl", 0)}
+    return {"system": system, "slots": groups, "recent": list(RECENT)[:40], "config_ttl": RAW_CONFIG.get("ttl", 0),
+            "scheduler": await scheduler_status(gpu)}
+
+
+async def scheduler_status(gpu: dict[str, Any]) -> dict[str, Any]:
+    now = time.monotonic()
+    units, _ = await measure_units(fresh=False)
+    used = gpu.get("used") or 0
+    ours = sum(u.vram for u in units)
+    sets = []
+    for s in sorted(SCHED.sets.values(), key=lambda s: -s.priority):
+        members = []
+        for i, alts in enumerate(s.members):
+            loaded = next((a for a in alts if "*" not in a and model_loaded(a)), None)
+            if loaded is None:
+                loaded = next((u.name for u in units if any(scheduler.fnmatch.fnmatchcase(u.name, a) for a in alts)), None)
+            members.append({"alternatives": alts, "optional": i in s.optional, "loaded": loaded})
+        sets.append({"name": s.name, "priority": s.priority, "state": SCHED.set_state(s, now), "pinned": s.name in SCHED.pinned,
+                     "on_full": s.on_full, "live": s.live, "warm": s.warm, "description": s.description, "members": members})
+    swap = None
+    if SWAP is not None:
+        fp = SCHED.footprint(SWAP.current) if SWAP.current else None
+        swap = {"model": SWAP.current, "state": SWAP.state, "vram": SWAP.vram, "ram": SWAP.ram, "inflight": SWAP.busy(),
+                "idle_s": round(now - SCHED.last_used[SWAP.current]) if SWAP.current in SCHED.last_used else None,
+                "footprint": None if fp is None else {"vram": fp[0], "source": fp[2]},
+                "sets": [s.name for s in SCHED.sets_of(SWAP.current)] if SWAP.current else [],
+                "models": sorted(SWAP.models)}
+    return {
+        "budget": {"ceiling": SCHED.vram_ceiling, "used": used, "ours": ours, "others": max(0, used - ours),
+                   "free": SCHED.vram_ceiling - used, "ram_reserve": SCHED.ram_reserve,
+                   "units": [{"name": u.name, "slot": u.slot, "vram": u.vram, "ram": u.ram, "inflight": u.inflight,
+                              "rank": SCHED.rank(u.name, now)[0], "protected": SCHED.rank(u.name, now)[1]} for u in units]},
+        "sets": sets, "llama_swap": swap, "decisions": list(SCHED.decisions)[:60],
+        "loading": LOAD_LOCK.locked(),
+    }
 
 
 class AdminModel(BaseModel):
@@ -1164,7 +1379,7 @@ class AdminModel(BaseModel):
 
 
 def admin_category(model: str) -> tuple[Category, str]:
-    for group in (STT, TTS):
+    for group in CATEGORIES.values():
         name = group.lookup.get(model.lower())
         if name is not None:
             return group.slot_of[name], name
@@ -1175,17 +1390,24 @@ def admin_category(model: str) -> tuple[Category, str]:
 
 @app.post("/admin/load")
 async def admin_load(body: AdminModel, request: Request) -> dict:
-    """Start loading a model (in the background; the status shows "loading") and optionally set its idle timer."""
+    """Start loading a model (in the background; the status shows "loading") and optionally set its idle timer.
+    It goes through the scheduler like any request: it may evict others, or be refused (shown in the decision log)."""
     require_key(request)
+    if SWAP is not None and SWAP.knows(body.model):
+        async def load_swap() -> None:
+            with contextlib.suppress(HTTPException):
+                await admit_swap(body.model)
+        asyncio.create_task(load_swap())
+        return {"loading": body.model}
     cat, name = admin_category(body.model)
 
     async def load() -> None:
         try:
-            async with cat.use(name, client) as w:
-                if body.ttl is not None:
-                    w.ttl = max(0.0, body.ttl)
+            await admit_model(cat, name, fallbacks=False)
+            if body.ttl is not None and cat.current is not None:
+                cat.current.ttl = max(0.0, body.ttl)
         except Exception as e:
-            log(f"loading {name} from the web UI failed: {e}")
+            log(f"loading {name} from the web UI failed: {getattr(e, 'detail', e)}")
 
     asyncio.create_task(load())
     await asyncio.sleep(0.05)
@@ -1195,10 +1417,46 @@ async def admin_load(body: AdminModel, request: Request) -> dict:
 @app.post("/admin/unload")
 async def admin_unload(body: AdminModel, request: Request) -> dict:
     require_key(request)
+    if SWAP is not None and SWAP.current == body.model:
+        async with LOAD_LOCK:
+            await SWAP.unload()
+        SCHED.log("unloaded", body.model, "from the web UI")
+        return {"unloaded": body.model}
     cat, name = admin_category(body.model)
     if cat.is_loaded(name):
         await cat.unload()
+        SCHED.log("unloaded", cat.worker_name(name), "from the web UI")
     return {"unloaded": cat.worker_name(name)}
+
+
+class AdminSet(BaseModel):
+    name: str
+    active: bool
+
+
+@app.post("/admin/sets")
+async def admin_sets(body: AdminSet, request: Request) -> dict:
+    """Pin a set (it counts as in use, so lower priorities can't evict it, and its members load now, evicting what
+    they may) or release it (unpinned; its members unload unless another set in use needs them)."""
+    require_key(request)
+    s = SCHED.sets.get(body.name)
+    if s is None:
+        raise HTTPException(404, f"unknown set '{body.name}'")
+    SCHED.set_pinned(s.name, body.active)
+    if body.active:
+        SCHED.log("pinned", s.name, "from the web UI")
+        asyncio.create_task(warm_set(s.name, [alts for i, alts in enumerate(s.members) if i not in s.optional],
+                                     only_idle=False))
+    else:
+        SCHED.log("released", s.name, "from the web UI")
+        now = time.monotonic()
+        units, _ = await measure_units(fresh=False)
+        for u in units:
+            needed = any(o is not s and SCHED.set_state(o, now) != "idle" for o in SCHED.sets_of(u.name))
+            if s.contains(u.name) and not u.inflight and not needed:
+                async with LOAD_LOCK:
+                    await evict([u], f"{s.name} released")
+    return {"set": s.name, "pinned": body.active}
 
 
 @app.post("/admin/ttl")
@@ -1321,6 +1579,8 @@ async def stt_stream(ws: WebSocket) -> None:
             t0 = time.monotonic()
             url = f"ws://127.0.0.1:{w.port}/v1/stream" + (f"?{urlencode(params)}" if params else "")
             async with contextlib.AsyncExitStack() as done:
+                SCHED.stream_opened(w.name)  # a live conversation: its set's models are protected while it lasts
+                done.callback(SCHED.stream_closed, w.name)
                 done.callback(lambda: record(w.name, "live stream", True, t0,
                                              audio_s=sent / 2 / float(params.get("rate") or 16000)))
                 upstream = await done.enter_async_context(websockets.connect(url, max_size=None))
@@ -1398,6 +1658,8 @@ async def voices(request: Request, model: str | None = None) -> Response:
 async def post_process(name: str, source, rate: int, stack: contextlib.AsyncExitStack):
     """Run streamed int16 PCM through post processor `name` (a worker with WS /process).
     Returns the processed stream and its sample rate. The worker stays loaded next to the TTS model."""
+    if not POST[name].is_loaded(name):
+        await admit_model(POST[name], name, fallbacks=False)
     worker = await stack.enter_async_context(POST[name].use(name, client))
     ws = await stack.enter_async_context(
         websockets.connect(f"ws://127.0.0.1:{worker.port}/process?rate={rate}", max_size=None))
@@ -1716,6 +1978,11 @@ async def tts_stream(ws: WebSocket) -> None:
     turns: list[Turn] = []  # started and not yet finished, in order
     current: Turn | None = None  # the turn that receives text
     count = 0
+    live_model = None
+    with contextlib.suppress(HTTPException):
+        live_model = TTS.resolve(settings["model"])
+    if live_model:
+        SCHED.stream_opened(live_model)  # an open speech stream counts as a live conversation
 
     async def cancel_all() -> None:
         pending = [t for t in turns if t.task and not t.task.done()]
@@ -1785,11 +2052,168 @@ async def tts_stream(ws: WebSocket) -> None:
     except Exception as e:
         log(f"tts stream error: {e!r}")
     finally:
+        if live_model:
+            SCHED.stream_closed(live_model)
         open_turns = [t for t in turns if t.task and not t.task.done()]
         log(f"stream closed by the client after {count} turn(s)"
             + (f", {len(open_turns)} unfinished" if open_turns else ""))
         for t in open_turns:
             t.task.cancel()
+
+
+# --------------------------------------------------------------------------- #
+# Fronts: other ports the gateway answers on, in place of the servers it manages, so clients keep their URLs.
+#   llm    (1234) llama-swap's port: requests for the gateway's own LLM workers go to them; the rest go to llama-swap
+#          (moved to an internal port), after the scheduler made room for the requested model or refused it.
+#   embed  (8100) sv-embed's port: the embedding server runs as a gateway worker (GPU, or CPU when there's no room).
+# --------------------------------------------------------------------------- #
+FRONTS_CFG = RAW_CONFIG.get("fronts") or {}
+HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
+               "transfer-encoding", "upgrade", "host", "content-length"}
+FALLBACK_RETRY: dict[str, float] = {}  # model -> when to try it again after running on its fallback
+
+
+def front_error(status: int, message: str, headers: dict | None = None) -> JSONResponse:
+    return JSONResponse({"error": {"message": message, "type": "gateway", "code": status}}, status_code=status,
+                        headers=headers)
+
+
+def key_ok(request: Request, keys: list[str]) -> bool:
+    if not keys:
+        return True
+    token = bearer(request.headers.get("authorization")) or request.headers.get("x-api-key")
+    return token in keys
+
+
+def keys_from_env_file(path: Path, var: str) -> list[str]:
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip().startswith(var + "="):
+                value = line.split("=", 1)[1].strip().strip('"')
+                return [value] if value else []
+    except OSError:
+        pass
+    return []
+
+
+async def forward(base: str, path: str, request: Request, body: bytes, stack: contextlib.AsyncExitStack) -> Response:
+    """Stream a request to `base` and its answer back. `stack` (e.g. the worker being held) closes when the answer ends."""
+    url = base + path + (f"?{request.url.query}" if request.url.query else "")
+    headers = [(k, v) for k, v in request.headers.items() if k.lower() not in HOP_HEADERS]
+    try:
+        up = await client.send(client.build_request(request.method, url, headers=headers, content=body), stream=True)
+    except httpx.HTTPError as e:
+        await stack.aclose()
+        return front_error(502, f"upstream unreachable: {type(e).__name__}: {e}")
+    stack.push_async_callback(up.aclose)
+    out_headers = {k: v for k, v in up.headers.items() if k.lower() not in HOP_HEADERS}
+
+    async def stream():
+        try:
+            async for chunk in up.aiter_raw():
+                yield chunk
+        finally:
+            await stack.aclose()
+
+    return StreamingResponse(stream(), status_code=up.status_code, headers=out_headers)
+
+
+def upstream_path(path: str) -> str:
+    """/upstream/<model>/rest -> /rest (llama-swap's direct route, for the gateway's own LLM workers)."""
+    if not path.startswith("/upstream/"):
+        return path
+    parts = path.split("/", 3)
+    return "/" + parts[3] if len(parts) > 3 else "/"
+
+
+async def llm_models(request: Request) -> Response:
+    data: dict[str, Any] = {"object": "list", "data": []}
+    if SWAP is not None:
+        with contextlib.suppress(Exception):
+            r = await client.get(SWAP.url + "/v1/models", headers={k: v for k, v in request.headers.items()
+                                                                     if k.lower() in ("authorization", "x-api-key")})
+            if r.status_code == 401:
+                return front_error(401, "Invalid or missing API key")
+            data = r.json()
+    for name, m in LLM.models.items():
+        data.setdefault("data", []).append({"id": name, "object": "model", "owned_by": "gateway", "name": name,
+                                            "description": m.description})
+    return JSONResponse(data)
+
+
+async def llm_front(request: Request) -> Response:
+    path = request.url.path
+    if path == "/v1/models" and request.method == "GET":
+        return await llm_models(request)
+    body = await request.body()
+    model = None
+    if path.startswith("/upstream/"):
+        model = path.split("/")[2] if len(path.split("/")) > 2 else None
+    elif body and "json" in request.headers.get("content-type", ""):
+        with contextlib.suppress(Exception):
+            model = json.loads(body).get("model")
+    model = str(model) if model else None
+    keys = SWAP.keys if SWAP is not None else []
+    stack = contextlib.AsyncExitStack()
+    try:
+        if model and model.lower() in LLM.lookup:
+            if not key_ok(request, keys):
+                return front_error(401, "Invalid or missing API key")
+            w = await stack.enter_async_context(LLM.use(model, client))
+            return await forward(w.base, upstream_path(path), request, body, stack)
+        if SWAP is None:
+            return front_error(503, "no llama-swap behind this front")
+        if model and SWAP.knows(model):
+            if not key_ok(request, keys):  # before admission: an unauthenticated request mustn't evict anything
+                return front_error(401, "Invalid or missing API key")
+            if SWAP.current != model or SWAP.state != "ready":
+                await admit_swap(model)
+            SWAP.inflight[model] += 1
+            SCHED.touch(model)
+
+            def done() -> None:
+                SWAP.inflight[model] -= 1
+                SCHED.touch(model)
+            stack.callback(done)
+        return await forward(SWAP.url, path, request, body, stack)
+    except HTTPException as e:
+        await stack.aclose()
+        return front_error(e.status_code, str(e.detail), e.headers)
+    except BaseException:
+        await stack.aclose()
+        raise
+
+
+_embed_cfg = FRONTS_CFG.get("embed") or {}
+EMBED_KEYS = (keys_from_env_file((HERE / _embed_cfg["keyFile"]).resolve(), str(_embed_cfg.get("keyVar", "EMBED_API_KEY")))
+              if _embed_cfg.get("keyFile") else [])
+
+
+async def embed_front(request: Request) -> Response:
+    path = request.url.path
+    loaded = any(c.current is not None for c in EMBED.slots.values())
+    if path == "/health" and not loaded:
+        return JSONResponse({"status": "ok", "model_loaded": False, "gateway": "loads on the first request"})
+    if path != "/health" and not key_ok(request, EMBED_KEYS):
+        return front_error(401, "Invalid or missing API key")
+    body = await request.body()
+    stack = contextlib.AsyncExitStack()
+    try:
+        w = await stack.enter_async_context(EMBED.use(_embed_cfg.get("model"), client))
+        return await forward(w.base, path, request, body, stack)
+    except HTTPException as e:
+        await stack.aclose()
+        return front_error(e.status_code, str(e.detail), e.headers)
+    except BaseException:
+        await stack.aclose()
+        raise
+
+
+def front_app(handler) -> Starlette:
+    return Starlette(routes=[Route("/{path:path}", handler, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])])
+
+
+FRONT_APPS = {"llm": front_app(llm_front), "embed": front_app(embed_front)}
 
 
 class RedactToken(logging.Filter):
@@ -1805,5 +2229,17 @@ class RedactToken(logging.Filter):
 if __name__ == "__main__":
     logging.getLogger("uvicorn.error").addFilter(RedactToken())
     host, _, port = str(RAW_CONFIG.get("listen", "0.0.0.0:1236")).rpartition(":")
-    uvicorn.run(app, host=os.environ.get("AUDIO_HOST", host or "0.0.0.0"),
-                port=int(os.environ.get("AUDIO_PORT", port or 1236)), log_level="info", access_log=False)
+    servers = [uvicorn.Server(uvicorn.Config(app, host=os.environ.get("AUDIO_HOST", host or "0.0.0.0"),
+                                             port=int(os.environ.get("AUDIO_PORT", port or 1236)),
+                                             log_level="info", access_log=False))]
+    for front, cfg in FRONTS_CFG.items():
+        if front in FRONT_APPS and cfg.get("listen"):
+            fhost, _, fport = str(cfg["listen"]).rpartition(":")
+            servers.append(uvicorn.Server(uvicorn.Config(FRONT_APPS[front], host=fhost or "0.0.0.0", port=int(fport),
+                                                         lifespan="off", log_level="warning", access_log=False)))
+            log(f"front {front} on {cfg['listen']}")
+
+    async def serve_all() -> None:
+        await asyncio.gather(*(s.serve() for s in servers))
+
+    asyncio.run(serve_all())

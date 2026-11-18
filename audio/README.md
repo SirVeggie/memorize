@@ -1,6 +1,7 @@
 # Audio gateway
 
-One server for speech-to-text and text-to-speech at `memorize.example.com` (Caddy -> `localhost:1236`).
+One server for speech-to-text and text-to-speech at `memorize.example.com` (Caddy -> `localhost:1236`), which also
+decides what may use the GPU on this machine: the LLMs (in front of llama-swap), embeddings and the audio models.
 It works like llama-swap. `config.yaml` lists the models, and each one runs as its own worker process in its own venv.
 Models load on their first request (nothing is preloaded, so the VRAM stays free until then) and unload after 2 hours idle (`ttl` in `config.yaml`; a model can set its own).
 Each slot holds one model; a request for another model in the same slot stops the current one and starts the new one (see Slots below).
@@ -9,6 +10,45 @@ Web UI: `http://localhost:1236/ui` (or `https://memorize.example.com/ui`). It as
 If a request fails because a worker broke (it lost the GPU after a driver reset, or stopped answering), the worker is marked and the next request restarts it.
 
 Keeper template: `audio` (the old `moonshine` template is kept for rollback, with autoStart off).
+
+## Memory scheduling
+
+Before any model loads (an audio worker, an LLM, the embedding server), `scheduler.py` checks that its footprint fits
+under the VRAM ceiling (`budget` in `config.yaml`, 19.5 GB: past that, Windows starts paging GPU memory). If it doesn't:
+
+1. Loaded models are evicted: idle ones first, then models of lower-priority **sets**, longest idle and quickest to
+   reload first. Models with requests in flight, or in a **live** set, are never evicted.
+2. If that isn't enough, the set's `on_full` decides: `fallback` (the model's `fallback`, e.g. `zonos3-mini-cpu`,
+   `sv-embed-cpu`, `moonshine-medium` for `qwen-asr-0.6b`), `wait` (up to `wait_s`), or `refuse` (503 with `Retry-After`).
+
+Sets (`sets:` in `config.yaml`) group models that work together, with a priority: realtime-voice (90) >
+large-llm (70) > image-processing (50); models in no set get 30. A set is:
+- `live` while speech runs: a stream open on one of its `live` models, or a request to one in the last 60 s. A live
+  set's models are protected, so for example a large LLM is refused during a conversation.
+- `active` when any member was used in the last 5 minutes: only a higher priority may evict its models.
+- `pinned` from the web UI (Pin / Release): active until released, and its models load right away.
+- `idle` otherwise: its models are the first to go.
+
+`warm` lists models whose requests load the rest of the set in the background, into free or idle room only
+(speech input warms realtime-voice's LLM and TTS). A set may raise its own `vram_ceiling_gb` (large-llm: 23 GB,
+since one big model alone on the card runs fine; the 19.5 GB limit is about many processes sharing it).
+
+Footprints are learned: the peak VRAM and private RAM each model used while loaded, saved in `state/footprints.json`.
+Until a model has been measured, `footprints:` in `config.yaml` or, for llama-swap models, the size of its GGUF files plus
+its context is assumed. The web UI shows the budget, the sets, llama-swap's model and every decision the scheduler made.
+When something outside the gateway (a game) pushes the card past the ceiling, idle models are unloaded.
+
+## Fronts
+
+The gateway also answers on the ports of the servers it manages, so clients keep their URLs (`fronts:` in `config.yaml`):
+
+| Port | Front | What happens |
+|---|---|---|
+| 1234 | `llm` | llama-swap's old port (`llm.example.com`). Requests for the gateway's own LLM workers (`llm:` in `config.yaml`, now `h2o-lightning-4b`) go to them; the rest go to llama-swap, which moved to `127.0.0.1:1233`, after the scheduler made room for the requested model (or refused it). `/v1/models` lists both. The key is llama-swap's (`apiKeys` in its config), checked before anything loads. |
+| 8100 | `embed` | sv-embed (`embed.example.com`), run as a worker: `sv-embed` on the GPU, or `sv-embed-cpu` when there's no room. `/health` answers without loading it. Its own key (`EMBED_API_KEY` in its `.env`) is checked before anything loads. |
+
+llama-swap keeps working as before behind the front (its UI, `/upstream`, `/running`), but its port is internal now;
+the Keeper templates were updated (llama-swap: health on 1233; sv-embed: autostart off, since the gateway runs it).
 
 ## Endpoints
 

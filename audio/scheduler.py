@@ -1,0 +1,296 @@
+"""Decides which models may hold GPU memory (and RAM) at the same time.
+
+Models belong to named sets (realtime-voice, large-llm, ...) with priorities. Before a model loads, the scheduler
+checks whether its footprint fits in the budget; if not, it picks loaded models to evict: idle sets first, then
+lower-priority ones, never models that are in use or part of a live set. If nothing can make room, the model's
+fallback (e.g. a CPU variant) is tried, then the request waits or is refused, depending on its set.
+
+Footprints are learned: the peak VRAM and RAM each model used while loaded, kept in state/footprints.json.
+Until a model has been seen, a seed from config.yaml or an estimate from its files is used.
+
+This module only plans and keeps the books; the gateway measures, loads and evicts.
+"""
+from __future__ import annotations
+
+import collections
+import fnmatch
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+GB = 2**30
+
+
+@dataclass
+class Unit:
+    """A loaded model (or llama-swap's current model) as the scheduler sees it."""
+    name: str
+    slot: str  # units in one slot replace each other: loading into a slot frees whatever it holds
+    vram: int  # bytes, measured now
+    ram: int
+    inflight: int
+    evict: Callable[[], Awaitable[None]]
+
+
+@dataclass
+class SetConfig:
+    name: str
+    priority: int
+    members: list[list[str]]  # each member is a list of alternatives (fnmatch patterns allowed)
+    optional: set[int] = field(default_factory=set)  # member indexes marked "?": never warmed
+    on_full: str = "fallback"  # fallback | wait | refuse
+    wait_s: float = 60.0
+    # Live sets protect their models: a stream open on one of live_triggers, or a request to one in the last
+    # live_grace seconds. Triggers are patterns; None = not a live set. (A shared model like a small LLM used for
+    # images shouldn't make a voice set live; its speech models should.)
+    live: list[str] | None = None
+    warm: list[str] | None = None  # requests for these models load the set's other members in the background
+    description: str = ""
+    vram_ceiling: int | None = None  # this set's models may load up to here (e.g. one big LLM alone on the card)
+
+    def contains(self, model: str) -> bool:
+        return any(fnmatch.fnmatchcase(model, p) for alts in self.members for p in alts)
+
+
+@dataclass
+class Plan:
+    ok: bool
+    model: str
+    need_vram: int = 0
+    need_ram: int = 0
+    evict: list[Unit] = field(default_factory=list)
+    reason: str = ""
+
+
+class Scheduler:
+    def __init__(self, raw: dict[str, Any], state_dir: Path) -> None:
+        b = raw.get("budget") or {}
+        self.vram_ceiling = int(float(b.get("vram_ceiling_gb", 19.5)) * GB)
+        self.ram_reserve = int(float(b.get("ram_reserve_gb", 6)) * GB)
+        self.margin = int(float(b.get("margin_gb", 0.3)) * GB)
+        self.active_window = float(b.get("active_window", 300))
+        self.live_grace = float(b.get("live_grace", 60))
+        self.default_priority = int(b.get("default_priority", 30))
+        self.sets: dict[str, SetConfig] = {}
+        for name, s in (raw.get("sets") or {}).items():
+            members, optional = [], set()
+            for i, m in enumerate(s.get("members") or []):
+                text = str(m).strip()
+                if text.endswith("?"):
+                    optional.add(i)
+                    text = text[:-1]
+                members.append([a.strip() for a in text.split("|") if a.strip()])
+            warm, live = s.get("warm"), s.get("live")
+            self.sets[name] = SetConfig(
+                name=name, priority=int(s.get("priority", self.default_priority)), members=members, optional=optional,
+                on_full=str(s.get("on_full", "fallback")), wait_s=float(s.get("wait_s", 60)),
+                live=None if not live else (["*"] if live is True else [str(x) for x in live]),
+                warm=None if not warm else (["*"] if warm is True else [str(w) for w in warm]),
+                description=str(s.get("description", "")),
+                vram_ceiling=int(float(s["vram_ceiling_gb"]) * GB) if s.get("vram_ceiling_gb") else None)
+        self.seeds: dict[str, dict[str, float]] = {k: dict(v) for k, v in (raw.get("footprints") or {}).items()}
+        self.state_dir = state_dir
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.learned: dict[str, dict[str, float]] = self._read("footprints.json", {})
+        saved = self._read("sets.json", {})
+        self.pinned: set[str] = {n for n in saved.get("pinned", []) if n in self.sets}
+        self.peaks: dict[str, dict[str, int]] = {}  # this load's peak per loaded model
+        self.last_used: dict[str, float] = {}  # monotonic, per model
+        self.live_streams: dict[str, int] = collections.Counter()  # open streams per model
+        self.decisions: collections.deque = collections.deque(maxlen=200)
+        self.estimate: Callable[[str], tuple[int, int] | None] = lambda name: None  # set by the gateway
+
+    # ---- persistence ------------------------------------------------------- #
+    def _read(self, name: str, default: Any) -> Any:
+        try:
+            return json.loads((self.state_dir / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return default
+
+    def _write(self, name: str, data: Any) -> None:
+        tmp = self.state_dir / (name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+        tmp.replace(self.state_dir / name)
+
+    # ---- bookkeeping -------------------------------------------------------- #
+    def log(self, action: str, model: str, reason: str = "") -> None:
+        self.decisions.appendleft({"at": time.time(), "action": action, "model": model, "reason": reason})
+
+    def touch(self, model: str) -> None:
+        self.last_used[model] = time.monotonic()
+
+    def stream_opened(self, model: str) -> None:
+        self.live_streams[model] += 1
+        self.touch(model)
+
+    def stream_closed(self, model: str) -> None:
+        self.live_streams[model] = max(0, self.live_streams[model] - 1)
+        self.touch(model)
+
+    def observe(self, model: str, vram: int | None, ram: int | None) -> None:
+        """A measurement of a loaded model; its peak over the load becomes its footprint when it unloads."""
+        p = self.peaks.setdefault(model, {"vram": 0, "ram": 0})
+        if vram is not None:
+            p["vram"] = max(p["vram"], vram)
+        if ram is not None:
+            p["ram"] = max(p["ram"], ram)
+
+    def loaded(self, model: str, load_s: float) -> None:
+        """load_s 0 = unknown (e.g. llama-swap loaded it on its own)."""
+        self.peaks[model] = {"vram": 0, "ram": 0}
+        if load_s > 0:
+            self.learned.setdefault(model, {})["load_s"] = round(load_s, 1)
+            self._write("footprints.json", self.learned)
+
+    def _commit(self, model: str, p: dict[str, int]) -> bool:
+        if not p or p["vram"] + p["ram"] == 0:
+            return False
+        entry = self.learned.setdefault(model, {})
+        new = {"vram_gb": round(p["vram"] / GB, 2), "ram_gb": round(p["ram"] / GB, 2)}
+        changed = any(entry.get(k) != v for k, v in new.items())
+        entry.update(new)
+        return changed
+
+    def unloaded(self, model: str) -> None:
+        if self._commit(model, self.peaks.pop(model, None)):
+            self._write("footprints.json", self.learned)
+
+    def checkpoint(self) -> None:
+        """Save the peaks of models still loaded, so a gateway restart doesn't lose them."""
+        if any([self._commit(m, p) for m, p in self.peaks.items()]):
+            self._write("footprints.json", self.learned)
+
+    def footprint(self, model: str) -> tuple[int, int, str]:
+        """(vram, ram, source): learned from earlier loads, else the config seed, else an estimate, else 4 GB."""
+        live = self.peaks.get(model)
+        for source, d in (("learned", self.learned.get(model)), ("config", self.seeds.get(model))):
+            if d and "vram_gb" in d:
+                vram = int(float(d["vram_gb"]) * GB)
+                ram = int(float(d.get("ram_gb", 1)) * GB)
+                if live:
+                    vram, ram = max(vram, live["vram"]), max(ram, live["ram"])
+                return vram, ram, source
+        est = self.estimate(model)
+        if est:
+            return est[0], est[1], "estimate"
+        return 4 * GB, 2 * GB, "guess"
+
+    def set_pinned(self, name: str, on: bool) -> None:
+        (self.pinned.add if on else self.pinned.discard)(name)
+        self._write("sets.json", {"pinned": sorted(self.pinned)})
+
+    # ---- set activity ------------------------------------------------------- #
+    def sets_of(self, model: str) -> list[SetConfig]:
+        return [s for s in self.sets.values() if s.contains(model)]
+
+    def _members_used(self, s: SetConfig, within: float, now: float, only: list[str] | None = None) -> bool:
+        return any(s.contains(m) and now - t < within and (only is None or any(fnmatch.fnmatchcase(m, p) for p in only))
+                   for m, t in self.last_used.items())
+
+    def set_state(self, s: SetConfig, now: float | None = None) -> str:
+        """live (protected), active (only a higher priority may evict), pinned, or idle."""
+        now = time.monotonic() if now is None else now
+        if s.live and (any(n and any(fnmatch.fnmatchcase(m, p) for p in s.live) for m, n in self.live_streams.items())
+                       or self._members_used(s, self.live_grace, now, s.live)):
+            return "live"
+        if s.name in self.pinned:
+            return "pinned"
+        if self._members_used(s, self.active_window, now):
+            return "active"
+        return "idle"
+
+    def rank(self, model: str, now: float) -> tuple[int, bool]:
+        """(priority that defends this loaded model, protected). An idle model defends with -1."""
+        best, protected = -1, False
+        sets = self.sets_of(model)
+        for s in sets:
+            state = self.set_state(s, now)
+            if state == "live":
+                protected = True
+            if state != "idle":
+                best = max(best, s.priority)
+        if not sets and now - self.last_used.get(model, 0) < self.active_window:
+            best = self.default_priority
+        return best, protected
+
+    def priority(self, model: str) -> int:
+        sets = self.sets_of(model)
+        return max((s.priority for s in sets), default=self.default_priority)
+
+    def policy(self, model: str) -> SetConfig | None:
+        """The highest-priority set of `model`, whose on_full applies to it."""
+        sets = sorted(self.sets_of(model), key=lambda s: -s.priority)
+        return sets[0] if sets else None
+
+    # ---- planning ----------------------------------------------------------- #
+    def ceiling(self, model: str) -> int:
+        return max([s.vram_ceiling for s in self.sets_of(model) if s.vram_ceiling] or [self.vram_ceiling])
+
+    def plan(self, model: str, slot: str, units: list[Unit], used_vram: int, free_ram: int, only_idle: bool = False) -> Plan:
+        """Can `model` load into `slot` now, and what has to go first? used_vram is the card's use right now (everything
+        on it), free_ram the RAM available beyond the reserve. only_idle: evict only models no set is using (warm-ups)."""
+        now = time.monotonic()
+        vram, ram, source = self.footprint(model)
+        need_v, need_r = (vram + self.margin if vram > 0 else 0), ram
+        mine = self.priority(model)
+        # Whatever the slot holds is replaced by the load, so the same rules as eviction apply to it, except that
+        # swapping within a set (one TTS for another) is always allowed: a client of that set asked for it.
+        same_slot = [u for u in units if u.slot == slot and u.name != model]
+        for u in same_slot:
+            defend, protected = self.rank(u.name, now)
+            shares = any(s.contains(model) for s in self.sets_of(u.name))
+            allowed = shares or (not protected and (defend == -1 or (not only_idle and defend <= mine)))
+            if only_idle and (u.inflight or defend != -1):
+                allowed = False
+            if not allowed:
+                return Plan(False, model, need_v, need_r,
+                            reason=f"{model} would replace {u.name} in {slot}, which is in use or higher priority")
+        free_v = self.ceiling(model) - used_vram + sum(u.vram for u in same_slot)
+        free_r = free_ram + sum(u.ram for u in same_slot)
+        plan = Plan(True, model, need_v, need_r)
+
+        def fits() -> bool:  # a model that needs no VRAM (a CPU variant) fits even when the card is over the ceiling
+            return (need_v == 0 or need_v <= free_v) and need_r <= free_r
+
+        if fits():
+            return plan
+        candidates = []
+        blockers = []
+        for u in units:
+            if u.slot == slot or u.name == model:
+                continue
+            defend, protected = self.rank(u.name, now)
+            if u.inflight or protected:
+                blockers.append(u)
+                continue
+            shares = any(s.contains(model) for s in self.sets_of(u.name))
+            if only_idle and defend != -1:
+                blockers.append(u)
+            elif defend < mine or defend == -1 or (defend == mine and not shares):
+                candidates.append((defend, -(now - self.last_used.get(u.name, 0)), self.learned.get(u.name, {}).get("load_s", 30), u))
+            else:
+                blockers.append(u)
+        for *_, u in sorted(candidates, key=lambda c: c[:3]):
+            if fits():
+                break
+            plan.evict.append(u)
+            free_v += u.vram
+            free_r += u.ram
+        if fits():
+            return plan
+        plan.ok = False
+        short = max(need_v - free_v, 0) / GB
+        who = ", ".join(sorted({f"{u.name}" for u in blockers})) or "nothing loaded by the gateway"
+        plan.reason = (f"{model} needs {need_v / GB:.1f} GB VRAM ({source}); {short:.1f} GB short even after evicting "
+                       f"what may go. In use or higher priority: {who}")
+        return plan
+
+    def warm_targets(self, trigger: str) -> list[tuple[SetConfig, list[str]]]:
+        """Sets warmed by a request for `trigger`, with their non-optional members' alternatives."""
+        out = []
+        for s in self.sets.values():
+            if s.warm and any(fnmatch.fnmatchcase(trigger, w) for w in s.warm) and s.contains(trigger):
+                out.append((s, [alts for i, alts in enumerate(s.members) if i not in s.optional]))
+        return out

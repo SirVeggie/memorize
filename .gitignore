@@ -25,3 +25,6 @@ __pycache__/
 /tts/zonos3/cuda/
 /tts/zonos3/out/
 *.log
+
+# The gateway's learned footprints and pinned sets (per machine)
+/audio/state/
