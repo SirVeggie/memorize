@@ -1,0 +1,27 @@
+# This folder is also home to llama-swap and the llama.cpp releases; the repository holds only the audio server.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/audio/
+!/stt/
+!/tts/
+!/post/
+
+# Secrets and per-machine environments
+.env
+.venv/
+__pycache__/
+*.pyc
+.inductor-cache/
+.uvtool/
+
+# Voice clips are your own recordings: keep them local
+/tts/*/voices/*
+!/tts/*/voices/.gitkeep
+
+# Zonos: Zyphra's checkout and its build, the CUDA toolkit, and benchmark output (setup: README.md)
+/tts/zonos3/repo/
+/tts/zonos3/cuda/
+/tts/zonos3/out/
+*.log

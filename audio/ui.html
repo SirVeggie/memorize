@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audio gateway</title>
+<style>
+  :root {
+    --bg: #111317; --panel: #181b21; --panel2: #1e222a; --border: #2a2f39; --text: #e3e6ec; --muted: #8b93a3;
+    --accent: #6ea8ff; --ok: #3fb950; --warn: #d29922; --err: #f85149; --busy: #a371f7;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  #conn { color: var(--muted); font-size: 12px; }
+  #conn.bad { color: var(--err); }
+  main { padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .card h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; }
+  .big { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .bar { height: 8px; background: var(--panel2); border-radius: 4px; overflow: hidden; margin: 8px 0 6px; display: flex; }
+  .bar span { display: block; height: 100%; }
+  .bar .mine { background: var(--accent); }
+  .bar .other { background: #4b5263; }
+  .legend { font-size: 12px; color: var(--muted); display: flex; gap: 12px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: 0; }
+  section.slot { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 12px; overflow: hidden; }
+  section.slot > h2 { margin: 0; padding: 9px 14px; font-size: 13px; font-weight: 600; background: var(--panel2); border-bottom: 1px solid var(--border); display: flex; gap: 10px; align-items: baseline; }
+  section.slot > h2 small { color: var(--muted); font-weight: 400; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  td.model { white-space: normal; min-width: 170px; }
+  td.model .tags { display: block; margin-top: 2px; }
+  td.model .tag { margin: 0 4px 0 0; }
+  td.idle { white-space: normal; min-width: 150px; }
+  th { font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .name { font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; font-weight: 400; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .s-unloaded { color: var(--muted); background: #262a33; }
+  .s-loaded { color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }
+  .s-busy { color: var(--busy); background: color-mix(in srgb, var(--busy) 15%, transparent); }
+  .s-loading { color: var(--warn); background: color-mix(in srgb, var(--warn) 15%, transparent); }
+  .s-error { color: var(--err); background: color-mix(in srgb, var(--err) 15%, transparent); }
+  .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; margin-left: 6px; font-weight: 400; }
+  .err { color: var(--err); font-size: 12px; white-space: normal; max-width: 520px; }
+  .actions { display: flex; gap: 6px; align-items: center; }
+  button, select, input { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: color-mix(in srgb, var(--accent) 25%, var(--panel2)); border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
+  select { padding: 4px 6px; }
+  h2.section { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 22px 0 8px; }
+  .ok { color: var(--ok); } .bad { color: var(--err); }
+  #login { max-width: 420px; margin: 80px auto; }
+  #login input { width: 100%; margin: 10px 0; padding: 8px 10px; }
+  .hidden { display: none !important; }
+  @media (max-width: 700px) { main, header { padding-left: 12px; padding-right: 12px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Audio gateway</h1>
+  <span id="conn"></span>
+  <span style="flex:1"></span>
+  <button id="forget" class="hidden">Forget key</button>
+</header>
+
+<div id="login" class="card hidden">
+  <h3>API key</h3>
+  <div class="sub">The gateway's AUDIO_API_KEY (audio\.env). Kept in this browser only.</div>
+  <form id="loginForm"><input id="keyInput" type="password" autocomplete="current-password" placeholder="sk-..."><button class="primary" type="submit">Connect</button></form>
+</div>
+
+<main id="app" class="hidden">
+  <div class="cards" id="system"></div>
+  <div id="slots"></div>
+  <h2 class="section">Recent requests</h2>
+  <section class="slot"><div class="scroll"><table id="recent"></table></div></section>
+</main>
+
+<script>
+(() => {
+  const KEY = "audioGatewayKey";
+  let key = "";
+  try { key = localStorage.getItem(KEY) || ""; } catch {}
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  const gb = (b) => b == null ? "–" : b >= 2 ** 30 ? (b / 2 ** 30).toFixed(1) + " GB" : Math.round(b / 2 ** 20) + " MB";
+  const dur = (s) => {
+    if (s == null) return "–";
+    s = Math.round(s);
+    if (s < 60) return s + " s";
+    if (s < 3600) return Math.floor(s / 60) + " min" + (s % 60 && s < 600 ? " " + (s % 60) + " s" : "");
+    return Math.floor(s / 3600) + " h" + (Math.floor(s % 3600 / 60) ? " " + Math.floor(s % 3600 / 60) + " min" : "");
+  };
+  const ttlLabel = (t) => t > 0 ? dur(t) : "never";
+  const TIMERS = [[null, "Default"], [900, "15 min"], [3600, "1 h"], [7200, "2 h"], [28800, "8 h"], [0, "Never"], ["custom", "Custom…"]];
+
+  async function api(path, body) {
+    const r = await fetch(path, {
+      method: body ? "POST" : "GET",
+      headers: { Authorization: "Bearer " + key, ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (r.status === 401) { showLogin("That key was refused."); throw new Error("401"); }
+    if (!r.ok) throw new Error((await r.text()).slice(0, 300));
+    return r.json();
+  }
+
+  function showLogin(msg) {
+    $("app").classList.add("hidden"); $("forget").classList.add("hidden"); $("login").classList.remove("hidden");
+    $("conn").textContent = msg || ""; $("conn").className = msg ? "bad" : "";
+  }
+  $("loginForm").onsubmit = (e) => {
+    e.preventDefault();
+    key = $("keyInput").value.trim();
+    try { localStorage.setItem(KEY, key); } catch {}
+    start();
+  };
+  $("forget").onclick = () => { try { localStorage.removeItem(KEY); } catch {} key = ""; showLogin(); };
+
+  // Per-row timer choices survive re-renders.
+  const choice = {};
+  let busyAction = false;
+
+  function timerSelect(m) {
+    const cur = choice[m.name] ?? "";
+    let opts = TIMERS.map(([v, label]) => {
+      const val = v === null ? "" : String(v);
+      const text = v === null ? `Default (${ttlLabel(m.default_ttl)})` : label;
+      return `<option value="${val}" ${val === String(cur) ? "selected" : ""}>${text}</option>`;
+    }).join("");
+    if (cur !== "" && !TIMERS.some(([v]) => String(v) === String(cur)))
+      opts += `<option value="${cur}" selected>${ttlLabel(+cur)}</option>`;
+    return `<select data-timer="${esc(m.name)}" title="Idle unload timer">${opts}</select>`;
+  }
+
+  function stateCell(m) {
+    let label = m.state;
+    if (m.state === "loaded" && m.shared_with) label = "loaded";
+    let h = `<span class="badge s-${m.state}">${label}</span>`;
+    if (m.shared_with) h += `<div class="sub">via ${esc(m.shared_with)}</div>`;
+    if (m.error) h += `<div class="err">${esc(m.error)}</div>`;
+    else if (m.load_error && m.state === "unloaded") h += `<div class="err">Load failed: ${esc(m.load_error)}</div>`;
+    return h;
+  }
+
+  function row(m) {
+    const st = m.stats || {};
+    const loaded = ["loaded", "busy", "error"].includes(m.state);
+    const idle = loaded ? (m.unload_in_s == null ? `idle ${dur(m.idle_s)} · stays` : `idle ${dur(m.idle_s)} · unloads in ${dur(m.unload_in_s)}`) : "";
+    const audio = st.audio_s ? dur(st.audio_s) : "–";
+    return `<tr>
+      <td class="model"><span class="name">${esc(m.name)}</span>
+        ${m.aliases && m.aliases.length ? `<div class="sub">${m.aliases.map(esc).join(", ")}</div>` : ""}
+        ${m.default || m.base || m.post ? `<span class="tags">${m.default ? '<span class="tag">default</span>' : ""}${m.base ? `<span class="tag">variant of ${esc(m.base)}</span>` : ""}${m.post ? `<span class="tag">+${esc(m.post)}</span>` : ""}</span>` : ""}</td>
+      <td>${stateCell(m)}</td>
+      <td class="num">${loaded && !m.shared_with ? gb(m.vram) : "–"}</td>
+      <td class="num">${loaded && !m.shared_with ? gb(m.ram) : "–"}</td>
+      <td class="idle">${loaded ? `${esc(idle)}<div class="sub">timer ${ttlLabel(m.ttl)} · up ${dur(m.uptime_s)}${m.load_s ? ` · loaded in ${dur(m.load_s)}` : ""}</div>` : (st.load_s ? `<span class="sub">last load ${dur(st.load_s)}</span>` : "")}</td>
+      <td class="num">${st.requests || 0}${st.errors ? ` <span class="bad">(${st.errors} err)</span>` : ""}</td>
+      <td class="num">${st.first_ms != null ? st.first_ms + " ms" : "–"}</td>
+      <td class="num">${st.rtf != null ? st.rtf.toFixed(2) + "×" : "–"}</td>
+      <td class="num">${audio}</td>
+      <td><div class="actions">
+        ${timerSelect(m)}
+        ${loaded
+          ? `<button data-act="ttl" data-model="${esc(m.name)}" title="Apply the timer to the loaded model">Set timer</button><button data-act="unload" data-model="${esc(m.name)}">Unload</button>`
+          : `<button class="primary" data-act="load" data-model="${esc(m.name)}" ${m.state === "loading" ? "disabled" : ""}>Load</button>`}
+      </div></td>
+    </tr>`;
+  }
+
+  function render(d) {
+    const g = d.system.gpu || {}, ram = d.system.ram;
+    const pct = (a, b) => b ? Math.max(0, Math.min(100, a / b * 100)) : 0;
+    let sys = `<div class="card"><h3>GPU memory${g.name ? " · " + esc(g.name) : ""}</h3>
+      <div class="big">${gb(g.used)} <span class="sub">of ${gb(g.total)}</span></div>
+      <div class="bar"><span class="mine" style="width:${pct(g.gateway || 0, g.total)}%"></span><span class="other" style="width:${pct((g.used || 0) - (g.gateway || 0), g.total)}%"></span></div>
+      <div class="legend"><span><i style="background:var(--accent)"></i>audio gateway ${gb(g.gateway)}</span><span><i style="background:#4b5263"></i>everything else ${gb((g.used || 0) - (g.gateway || 0))}</span></div></div>`;
+    if (ram) sys += `<div class="card"><h3>System memory</h3>
+      <div class="big">${gb(ram.used)} <span class="sub">of ${gb(ram.total)}</span></div>
+      <div class="bar"><span class="mine" style="width:${pct(ram.gateway || 0, ram.total)}%"></span><span class="other" style="width:${pct(ram.used - (ram.gateway || 0), ram.total)}%"></span></div>
+      <div class="legend"><span><i style="background:var(--accent)"></i>audio gateway ${gb(ram.gateway)}</span><span><i style="background:#4b5263"></i>everything else ${gb(ram.used - (ram.gateway || 0))}</span></div></div>`;
+    const loadedN = d.slots.flatMap((s) => s.models).filter((m) => ["loaded", "busy", "error"].includes(m.state) && !m.shared_with).length;
+    sys += `<div class="card"><h3>GPU load</h3><div class="big">${g.util ?? "–"}%</div>
+      <div class="legend" style="margin-top:8px"><span>${g.temp ?? "–"} °C</span><span>${g.power != null ? Math.round(g.power) + " W" : "–"}</span>${d.system.cpu != null ? `<span>CPU ${Math.round(d.system.cpu)}%</span>` : ""}<span>${loadedN} model${loadedN === 1 ? "" : "s"} loaded</span><span>default timer ${ttlLabel(d.config_ttl)}</span></div></div>`;
+    $("system").innerHTML = sys;
+
+    const head = `<tr><th>Model</th><th>State</th><th class="num">VRAM</th><th class="num">RAM</th><th>Idle</th><th class="num">Requests</th><th class="num">First audio</th><th class="num" title="Processing time ÷ audio length">RTF</th><th class="num">Audio</th><th></th></tr>`;
+    $("slots").innerHTML = d.slots.map((s) => {
+      const title = s.category === "post" ? "Post processor" : s.slot.includes(":") ? `${s.category.toUpperCase()} · slot ${s.slot.split(":")[1]}` : s.category.toUpperCase();
+      const note = s.category === "post" ? "loads with the TTS models that use it" : "models in this slot swap; other slots stay loaded";
+      return `<section class="slot"><h2>${esc(title)} <small>${note}</small></h2><div class="scroll"><table>${head}${s.models.map(row).join("")}</table></div></section>`;
+    }).join("");
+
+    const ms = (v) => v == null ? "–" : v >= 10000 ? (v / 1000).toFixed(1) + " s" : v + " ms";
+    $("recent").innerHTML = `<tr><th>Time</th><th>Model</th><th>Kind</th><th>Size</th><th class="num" title="Waiting for the model to load">Waited</th><th class="num">First audio</th><th class="num">Total</th><th class="num">Audio</th><th>Result</th></tr>` +
+      (d.recent.length ? d.recent.map((r) => `<tr>
+        <td>${new Date(r.at * 1000).toLocaleTimeString()}</td><td>${esc(r.model)}</td><td>${esc(r.kind)}</td><td class="sub">${esc(r.size)}</td>
+        <td class="num">${ms(r.wait_ms)}</td><td class="num">${ms(r.first_ms)}</td><td class="num">${ms(r.total_ms)}</td><td class="num">${r.audio_s != null ? r.audio_s + " s" : "–"}</td>
+        <td>${r.ok ? '<span class="ok">ok</span>' : `<span class="err">${esc(r.error || "failed")}</span>`}</td></tr>`).join("")
+        : `<tr><td colspan="9" class="sub">No requests since the gateway started.</td></tr>`);
+  }
+
+  async function act(kind, model) {
+    const sel = document.querySelector(`select[data-timer="${CSS.escape(model)}"]`);
+    let v = sel ? sel.value : "";
+    const ttl = v === "" ? null : +v;
+    busyAction = true;
+    try {
+      if (kind === "load") await api("/admin/load", { model, ttl });
+      if (kind === "unload") await api("/admin/unload", { model });
+      if (kind === "ttl") await api("/admin/ttl", { model, ttl });
+    } catch (e) { if (e.message !== "401") alert(e.message); }
+    busyAction = false;
+    refresh();
+  }
+
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-act]");
+    if (b) act(b.dataset.act, b.dataset.model);
+  });
+  document.addEventListener("change", (e) => {
+    const s = e.target.closest("select[data-timer]");
+    if (!s) return;
+    if (s.value === "custom") {
+      const mins = prompt("Unload after how many idle minutes? (0 = never)", "30");
+      if (mins === null || isNaN(+mins)) { s.value = choice[s.dataset.timer] ?? ""; return; }
+      choice[s.dataset.timer] = String(Math.max(0, Math.round(+mins * 60)));
+      refresh();
+    } else choice[s.dataset.timer] = s.value;
+  });
+
+  let timer = null, lastOk = 0;
+  async function refresh() {
+    if (document.activeElement && document.activeElement.tagName === "SELECT") return; // don't close an open dropdown
+    try {
+      const d = await api("/admin/status");
+      render(d);
+      lastOk = Date.now();
+      $("conn").textContent = "live"; $("conn").className = "";
+    } catch (e) {
+      if (e.message === "401") return;
+      $("conn").textContent = "can't reach the gateway"; $("conn").className = "bad";
+    }
+  }
+  function start() {
+    $("login").classList.add("hidden"); $("app").classList.remove("hidden"); $("forget").classList.remove("hidden");
+    refresh();
+    clearInterval(timer);
+    timer = setInterval(() => { if (!document.hidden && !busyAction) refresh(); }, 2000);
+  }
+  if (key) start(); else showLogin();
+})();
+</script>
+</body>
+</html>

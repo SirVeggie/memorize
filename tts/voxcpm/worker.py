@@ -1,0 +1,393 @@
+"""VoxCPM2 TTS worker for the audio gateway (Memorize).
+
+Streams natively: audio is sent while a sentence is still being generated, so the gateway
+passes the whole text in one piece (streaming: native in config.yaml).
+
+Voices: "default" (no reference), plus every .wav in ./voices as a cloned voice.
+A .txt file next to a .wav with its exact transcript enables VoxCPM's higher-fidelity cloning.
+"instructions" (a voice/style description, e.g. "warm, calm female voice") is prepended as
+"(description)", which is how VoxCPM2 does voice design and style control.
+
+Internal API, bound to 127.0.0.1:
+  GET  /health      200 once the model is loaded and warmed up
+  GET  /voices      {"voices": [...], "default": "default"}
+  POST /synthesize  {"chunks": [...], "voice", "speed", "instructions", "options": {...}}
+                    -> raw mono int16 PCM, streamed as it is generated; rate in X-Sample-Rate
+                    options go to generate_streaming() when it accepts them (cfg_value, inference_timesteps, normalize).
+"""
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from voxcpm import VoxCPM
+
+MODEL_ID = os.environ.get("VOXCPM_MODEL", "openbmb/VoxCPM2")
+DEVICE = os.environ.get("VOXCPM_DEVICE", "cuda")
+if DEVICE.startswith("cuda") and not torch.cuda.is_available():
+    print("[voxcpm] CUDA not available, using CPU", flush=True)
+    DEVICE = "cpu"
+# torch.compile (needs Triton; this venv has triton-windows). Without it, generation on a 3090 is
+# slower than real time (RTF ~1.6); with it, RTF ~0.66. The first compile takes a few minutes.
+OPTIMIZE = os.environ.get("VOXCPM_OPTIMIZE", "1") == "1"
+VOICES_DIR = Path(os.environ.get("VOXCPM_VOICES", Path(__file__).with_name("voices")))
+
+started = time.monotonic()
+model = VoxCPM.from_pretrained(MODEL_ID, load_denoiser=False, optimize=OPTIMIZE, device=DEVICE)
+SAMPLE_RATE = int(model.tts_model.sample_rate)
+# generate/generate_streaming only declare *args/**kwargs, so list the tuning options they accept.
+GEN_PARAMS = {"cfg_value", "inference_timesteps", "normalize", "min_len", "max_len",
+              "retry_badcase", "retry_badcase_max_times", "retry_badcase_ratio_threshold"}
+lock = threading.Lock()
+
+
+def voice_files() -> dict[str, Path]:
+    return {p.stem: p for p in sorted(VOICES_DIR.glob("*.wav"))} if VOICES_DIR.exists() else {}
+
+
+_warned: set[str] = set()
+
+
+def transcript_of(path: Path) -> str | None:
+    """The clip's transcript, if it has one that ends a sentence. With a transcript VoxCPM continues the clip, so a
+    clip that stops mid-sentence makes every take start by finishing that sentence (stray words or sounds)."""
+    transcript = path.with_suffix(".txt")
+    if not transcript.exists():
+        return None
+    text = transcript.read_text(encoding="utf-8").strip()
+    if text.rstrip("\"'”’)").endswith((".", "!", "?", "…")):
+        return text
+    if path.name not in _warned:
+        _warned.add(path.name)
+        print(f"[voxcpm] {transcript.name} doesn't end a sentence; cut {path.name} after a full sentence and match "
+              f"the transcript. Using the clip without it.", flush=True)
+    return None
+
+
+_caches: dict[tuple, dict] = {}
+
+
+def voice_cache(name: str) -> dict | None:
+    """The encoded prompt for a voice (VoxCPM2's prompt cache), built once per clip and transcript version.
+    Clip + transcript: "ref_continuation" (closest clone); clip alone: "reference"; no clip: None."""
+    path = voice_files().get(name)
+    if path is None:
+        return None
+    transcript = transcript_of(path)
+    txt = path.with_suffix(".txt")
+    key = (str(path), path.stat().st_mtime, transcript, txt.stat().st_mtime if txt.exists() else 0)
+    if key not in _caches:
+        for old in [k for k in _caches if k[0] == key[0]]:
+            del _caches[old]
+        with lock, torch.inference_mode():
+            _caches[key] = model.tts_model.build_prompt_cache(
+                reference_wav_path=str(path),
+                **({"prompt_wav_path": str(path), "prompt_text": transcript} if transcript else {}))
+    return _caches[key]
+
+
+# [tag] -> a style description in parentheses (VoxCPM2's way to set the delivery), from the tag to the next tag.
+# Any words work, e.g. [whispering], [sad], [warm, teasing, a little smug]. [normal] goes back to the request's own
+# instructions. Kokoro's pronunciation links like [word](/ipa/) are left alone.
+TAG = re.compile(r"\[([^\[\]()]{1,300})\](?!\()")
+
+
+def styled_segments(text: str, base_style: str) -> list[tuple[str, str]]:
+    """(style, text) pieces of a chunk, split where a tag changes the style."""
+    out: list[tuple[str, str]] = []
+    style = base_style
+    pos = 0
+    for m in TAG.finditer(text):
+        before = " ".join(text[pos:m.start()].split())
+        if before:
+            out.append((style, before))
+        tag = " ".join(m.group(1).split()).lower()
+        style = base_style if tag == "normal" else (f"{base_style}, {tag}" if base_style else tag)
+        pos = m.end()
+    rest = " ".join(text[pos:].split())
+    if rest:
+        out.append((style, rest))
+    return out
+
+
+STYLED_PROMPTS = ("clip", "previous", "full", "context")
+
+
+def piece_prompt(base: dict | None, prev: tuple[str, torch.Tensor] | None, style: str, text: str,
+                 chain: bool, styled_prompt: str) -> tuple[dict | None, str]:
+    """The prompt cache and target text for one piece of a reply.
+
+    chain: continue from the previous piece's audio (VoxCPM2's merge_prompt_cache), so the voice and intonation
+      carry on across pieces instead of restarting from the clip.
+    A style must lead the whole text the model sees (prompt text + target): VoxCPM2 reads a description only at the
+    very start of its text, and speaks it when it sits in the middle. How a styled piece is prompted (styled_prompt):
+      clip      the clip as reference only, style before the target text. The style works fully; no continuation,
+                so the voice shifts most at a tag.
+      context   (default) the clip and the previous piece both as reference audio, no continuation. The style
+                mostly works; the recent audio halves the shift.
+      previous  the clip as reference, continuing from the previous piece, style before that piece's text. The
+                smoothest, but measured: any continuation sets the delivery, so the style hardly shows.
+      full      the clip + transcript (+ previous piece), style before it all. The style is mostly ignored.
+    """
+    reference = {"ref_audio_feat": base["ref_audio_feat"], "mode": "reference"} \
+        if base is not None and "ref_audio_feat" in base else None
+    if not style:
+        cache = base
+        if chain and prev is not None:
+            cache = model.tts_model.merge_prompt_cache(base, prev[0], prev[1])
+        return cache, text
+    if styled_prompt == "full":
+        cache = model.tts_model.merge_prompt_cache(base, prev[0], prev[1]) if chain and prev is not None else base
+    elif styled_prompt == "previous" and chain and prev is not None:
+        cache = model.tts_model.merge_prompt_cache(reference, prev[0], prev[1])
+    elif styled_prompt == "context" and chain and prev is not None and reference is not None:
+        # The clip and the previous piece both as reference audio ("this is the voice"), no continuation: the
+        # style works as in clip mode, and the recent audio anchors the voice.
+        return {"ref_audio_feat": torch.cat([reference["ref_audio_feat"], prev[1]], dim=0), "mode": "reference"}, \
+            f"({style}){text}"
+    else:
+        return reference, f"({style}){text}"
+    if cache is not None and cache.get("mode") in ("continuation", "ref_continuation"):
+        return {**cache, "prompt_text": f"({style})" + cache["prompt_text"]}, text
+    return cache, f"({style}){text}"
+
+
+# Leading silence: takes often open with 0.2-1.4 s of near silence (more with a slow-paced clip). It is cut while
+# streaming, so speech is heard sooner: the first piece of a reply keeps LEAD_FIRST s before the voice starts; later
+# pieces get a measured pause instead (see join_pause). Silence is anything below SILENCE_DB.
+SILENCE_DB = float(os.environ.get("VOXCPM_SILENCE_DB", "-45"))
+LEAD_FIRST = 0.05
+_silence = 10 ** (SILENCE_DB / 20)
+
+# Joins between pieces (at a tag change, or between the requests of a streamed reply): both sides are trimmed and a
+# pause of the voice's own length is put in, so the pacing doesn't jump. The model's sentence pauses differ a lot
+# per voice (it copies the clip's pacing: ~1.1 s for a slow clip), so they are learned from its own output.
+DEFAULT_PAUSE = 0.7
+MIN_SENTENCE_PAUSE = 0.25  # shorter silences inside a piece are word or comma gaps, not sentence pauses
+_voice_pause: dict[str, float] = {}
+
+
+def sentence_pause(voice: str) -> float:
+    return _voice_pause.get(voice, DEFAULT_PAUSE)
+
+
+def learn_pause(voice: str, pauses: list[float]) -> None:
+    long = [p for p in pauses if p >= MIN_SENTENCE_PAUSE]
+    if long:
+        m = min(float(np.median(long)), 1.6)
+        _voice_pause[voice] = m if voice not in _voice_pause else 0.7 * _voice_pause[voice] + 0.3 * m
+
+
+def join_pause(before: str, voice: str) -> float:
+    """The pause after `before` (the text that was just spoken), from its last punctuation."""
+    t = before.rstrip().rstrip("\"'”’)]")
+    if t.endswith((".", "!", "?", "…")):
+        return sentence_pause(voice)
+    if t.endswith((",", ";", ":", "—", "–", "-")):
+        return 0.45 * sentence_pause(voice)
+    return 0.12  # a tag in the middle of a clause
+
+
+def silence(seconds: float) -> bytes:
+    return np.zeros(int(seconds * SAMPLE_RATE), dtype="<i2").tobytes()
+DUMP_DIR = os.environ.get("VOXCPM_DUMP_DIR")  # testing: write every piece as a numbered wav here
+
+
+# Stalls: now and then (more often with tags) a generation turns into silence partway and doesn't recover. Silence
+# after the voice is held back until speech resumes (generation runs ahead of playback, so this costs nothing
+# audible); MAX_SILENCE seconds of it, or of silence before the voice ever starts, ends the piece there.
+MAX_SILENCE = float(os.environ.get("VOXCPM_MAX_SILENCE", "3.0"))
+TAIL_KEEP = 0.3  # trailing silence kept at the end of a reply
+
+
+def is_loud(x: np.ndarray, hop: int) -> bool:
+    n = len(x) // hop
+    if n == 0:
+        return bool(np.sqrt(np.mean(x ** 2)) > _silence)
+    return bool((np.sqrt(np.mean(x[: n * hop].reshape(n, hop) ** 2, axis=1)) > _silence).any())
+
+
+def pauses_in(x: np.ndarray) -> list[float]:
+    """Lengths of the silences between speech in x, in seconds (10 ms frames)."""
+    hop = SAMPLE_RATE // 100
+    n = len(x) // hop
+    if not n:
+        return []
+    loud = np.sqrt(np.mean(x[: n * hop].reshape(n, hop) ** 2, axis=1)) > _silence
+    out, run, started = [], 0, False
+    for v in loud:
+        if v:
+            if started and run:
+                out.append(run / 100)
+            run, started = 0, True
+        else:
+            run += 1
+    return out
+
+
+def generate(text: str, cache: dict | None, options: dict, lead: float | None, out: list,
+             tail: float = TAIL_KEEP, pauses: list | None = None):
+    """Streams one piece as int16 PCM, trimming its leading silence (lead: seconds to keep, None = all) and its
+    trailing silence (tail: seconds to keep), and cutting it off if it stalls into silence. Appends the piece's
+    generated audio features to `out` (for chaining the next piece) and its inner pauses to `pauses`.
+    Returns True if the piece stalled and was cut."""
+    kwargs = {k: v for k, v in options.items() if k in GEN_PARAMS and k != "normalize"}
+    text = re.sub(r"\s+", " ", text)
+    if options.get("normalize"):
+        if model.text_normalizer is None:
+            from voxcpm.utils.text_normalize import TextNormalizer
+
+            model.text_normalizer = TextNormalizer()
+        text = model.text_normalizer.normalize(text)
+    hop = SAMPLE_RATE // 100  # 10 ms frames for the silence check
+    max_gap = int(MAX_SILENCE * SAMPLE_RATE)
+    held = np.zeros(0, dtype=np.float32)  # audio before the voice starts
+    gap: list[np.ndarray] = []  # silence after the voice, held until speech resumes
+    gap_len = spoken = 0
+    stalled = False
+    pcm: list[np.ndarray] = []
+
+    def emit(x: np.ndarray) -> bytes:
+        pcm.append(x)
+        return (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()
+
+    with lock, torch.inference_mode():
+        result = model.tts_model._generate_with_prompt_cache(target_text=text, prompt_cache=cache, streaming=True,
+                                                             **{"retry_badcase": False, **kwargs})
+        try:
+            for wav, _, feats in result:
+                out.append(feats[-1].squeeze(0).float().cpu())  # this step's features (1, patch, dim)
+                chunk = wav.squeeze(0).numpy().astype(np.float32).reshape(-1)
+                if not chunk.size:
+                    continue
+                if held is not None:  # the voice hasn't started yet
+                    held = np.concatenate([held, chunk])
+                    n = len(held) // hop
+                    loud = np.nonzero(np.sqrt(np.mean(held[: n * hop].reshape(n, hop) ** 2, axis=1)) > _silence)[0]
+                    if not len(loud):
+                        if len(held) > max_gap:
+                            stalled = True
+                            break
+                        continue  # still silent: hold it back
+                    keep = int((lead if lead is not None else len(held) / SAMPLE_RATE) * SAMPLE_RATE)
+                    chunk, held = held[max(0, loud[0] * hop - keep):], None
+                elif not is_loud(chunk, hop):
+                    gap.append(chunk)
+                    gap_len += len(chunk)
+                    if gap_len > max_gap:
+                        stalled = True
+                        break
+                    continue
+                if gap:  # speech resumed: the silence was a pause
+                    chunk = np.concatenate([*gap, chunk])
+                    gap, gap_len = [], 0
+                spoken += len(chunk)
+                yield emit(chunk)
+        finally:
+            result.close()
+    if stalled:
+        print(f"[voxcpm] stalled into silence after {spoken / SAMPLE_RATE:.1f}s of audio; cut the piece: "
+              f"{text[:80]!r}", flush=True)
+    elif gap and tail > 0:  # trailing silence: keep a short pause
+        yield emit(np.concatenate(gap)[: int(tail * SAMPLE_RATE)])
+    if pcm:
+        whole = np.concatenate(pcm)
+        if pauses is not None and not stalled:
+            pauses.extend(pauses_in(whole))
+        if DUMP_DIR:
+            dump(whole, text)
+    return stalled
+
+
+def dump(x: np.ndarray, text: str) -> None:
+    import wave
+
+    d = Path(DUMP_DIR)
+    d.mkdir(parents=True, exist_ok=True)
+    n = len(list(d.glob("*.wav")))
+    with wave.open(str(d / f"{n:03d}.wav"), "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(SAMPLE_RATE)
+        w.writeframes((np.clip(x, -1, 1) * 32767).astype("<i2").tobytes())
+    (d / f"{n:03d}.txt").write_text(text, encoding="utf-8")
+
+
+def flag(options: dict, name: str, default: bool) -> bool:
+    value = options.get(name, default)
+    return value if isinstance(value, bool) else str(value).lower() in ("1", "true", "yes", "on")
+
+
+for _ in generate("Ready when you are.", None, {}, LEAD_FIRST, []):
+    pass
+print(f"[voxcpm] loaded on {DEVICE} in {time.monotonic() - started:.1f}s, {SAMPLE_RATE} Hz, "
+      f"optimize={OPTIMIZE}, {len(voice_files())} cloned voices", flush=True)
+
+app = FastAPI(title="VoxCPM worker")
+
+
+class SynthRequest(BaseModel):
+    chunks: list[str]
+    voice: str | None = None
+    speed: float = 1.0  # not supported; ignored (describe the pace in instructions instead)
+    instructions: str | None = None
+    options: dict = {}
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok", "model": MODEL_ID, "device": DEVICE, "sample_rate": SAMPLE_RATE}
+
+
+@app.get("/voices")
+def voices() -> dict:
+    return {"voices": ["default", *voice_files()], "default": "default"}
+
+
+@app.post("/synthesize")
+def synthesize(req: SynthRequest) -> StreamingResponse:
+    base = voice_cache(req.voice or "default")  # unknown names use the default voice
+    style = (req.instructions or "").strip().strip("()")
+    segments = [s for chunk in req.chunks for s in styled_segments(chunk, style)]
+    # Options: chain (default on) continues each piece from the previous one; styled_prompt picks how styled pieces
+    # are prompted (see piece_prompt).
+    chain = flag(req.options, "chain", True)
+    styled_prompt = str(req.options.get("styled_prompt", "context"))
+    if styled_prompt not in STYLED_PROMPTS:
+        raise HTTPException(400, f"styled_prompt must be one of {', '.join(STYLED_PROMPTS)}")
+
+    voice = req.voice or "default"
+    # "after": the text spoken just before this request (the gateway sends it for the later sentences of a streamed
+    # reply), so this request starts with the right pause instead of rushing in.
+    after = str(req.options.get("after") or "").strip()
+
+    def body():
+        prev = None
+        if after:
+            yield silence(join_pause(after, voice))
+        for i, (seg_style, seg) in enumerate(segments):
+            last = i == len(segments) - 1
+            cache, target = piece_prompt(base, prev, seg_style, seg, chain, styled_prompt)
+            feats: list = []
+            pauses: list = []
+            stalled = yield from generate(target, cache, req.options, LEAD_FIRST if i == 0 and not after else 0.0,
+                                          feats, TAIL_KEEP if last else 0.0, pauses)
+            learn_pause(voice, pauses)
+            # A stalled piece ends in silence (and may have skipped words): don't continue the next piece from it.
+            prev = (seg, torch.cat(feats, dim=0)) if feats and not stalled else None
+            if not last:  # a join at a tag change: the voice's own pause for what was just said
+                yield silence(join_pause(seg, voice))
+
+    return StreamingResponse(body(), media_type="application/octet-stream", headers={"X-Sample-Rate": str(SAMPLE_RATE)})
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "1243")), log_level="warning")

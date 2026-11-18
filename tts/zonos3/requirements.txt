@@ -1,0 +1,8 @@
+# The adapter only: inference runs in Zyphra's C++ server (repo/servers/ggml, built by build-cuda.cmd / build-cpu.cmd).
+# Python 3.12.
+fastapi==0.163.1
+uvicorn==0.54.0
+httpx==0.28.1
+numpy==2.5.5
+pydantic==2.14.3
+imageio-ffmpeg==0.8.1
