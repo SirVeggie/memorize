@@ -96,6 +96,9 @@ class Scheduler:
         self.learned: dict[str, dict[str, float]] = self._read("footprints.json", {})
         saved = self._read("sets.json", {})
         self.pinned: set[str] = {n for n in saved.get("pinned", []) if n in self.sets}
+        # "<set>/<member index>" -> the alternative clients asked for last, which warming then loads
+        self.preferred: dict[str, str] = dict(saved.get("preferred") or {})
+        self.preferred_dirty = False
         self.peaks: dict[str, dict[str, int]] = {}  # this load's peak per loaded model
         self.last_used: dict[str, float] = {}  # monotonic, per model
         self.live_streams: dict[str, int] = collections.Counter()  # open streams per model
@@ -158,9 +161,11 @@ class Scheduler:
             self._write("footprints.json", self.learned)
 
     def checkpoint(self) -> None:
-        """Save the peaks of models still loaded, so a restart doesn't lose them."""
+        """Save the peaks of models still loaded, so a restart doesn't lose them, and changed set preferences."""
         if any([self._commit(m, p) for m, p in self.peaks.items()]):
             self._write("footprints.json", self.learned)
+        if self.preferred_dirty:
+            self._save_sets()
 
     def footprint(self, model: str) -> tuple[int, int, str]:
         """(vram, ram, source): learned from earlier loads, else the config seed, else an estimate, else 4 GB."""
@@ -179,7 +184,19 @@ class Scheduler:
 
     def set_pinned(self, name: str, on: bool) -> None:
         (self.pinned.add if on else self.pinned.discard)(name)
-        self._write("sets.json", {"pinned": sorted(self.pinned)})
+        self._save_sets()
+
+    def _save_sets(self) -> None:
+        self._write("sets.json", {"pinned": sorted(self.pinned), "preferred": self.preferred})
+        self.preferred_dirty = False
+
+    def requested(self, model: str) -> None:
+        """A client asked for `model`: it becomes the alternative its set roles warm next time."""
+        for s in self.sets.values():
+            for i, alts in enumerate(s.members):
+                if any(fnmatch.fnmatchcase(model, a) for a in alts) and self.preferred.get(f"{s.name}/{i}") != model:
+                    self.preferred[f"{s.name}/{i}"] = model
+                    self.preferred_dirty = True
 
     # ---- set activity ------------------------------------------------------- #
     def sets_of(self, model: str) -> list[SetConfig]:
@@ -295,10 +312,17 @@ class Scheduler:
                        f"what may go. In use or higher priority: {who}")
         return plan
 
-    def warm_targets(self, trigger: str) -> list[tuple[SetConfig, list[str]]]:
-        """Sets warmed by a request for `trigger`, with their non-optional members' alternatives."""
+    def warm_targets(self, trigger: str) -> list[tuple[SetConfig, list[list[str]]]]:
+        """Sets warmed by a request for `trigger`, with their non-optional members' alternatives: the one clients
+        asked for last first, else in config order."""
         out = []
         for s in self.sets.values():
             if s.warm and any(fnmatch.fnmatchcase(trigger, w) for w in s.warm) and s.contains(trigger):
-                out.append((s, [alts for i, alts in enumerate(s.members) if i not in s.optional]))
+                members = []
+                for i, alts in enumerate(s.members):
+                    if i in s.optional:
+                        continue
+                    last = self.preferred.get(f"{s.name}/{i}")
+                    members.append([last, *alts] if last else alts)
+                out.append((s, members))
         return out

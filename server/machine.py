@@ -1,10 +1,13 @@
-"""What depends on the operating system: making worker processes die with Memorize, process trees,
-and per-process GPU and RAM use. Windows today; a Linux port replaces this module's internals only."""
+"""What depends on the operating system: making worker processes die with Memorize, stopping them, process trees,
+and per-process GPU and RAM use. Windows: a job object and the GPU performance counters. Linux: process groups with a
+parent-death signal, and NVML."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -67,24 +70,61 @@ class KillOnCloseJob:
 JOB = KillOnCloseJob()
 
 
+def _die_with_parent() -> None:  # runs in the child before exec (Linux)
+    import ctypes
+    ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+
+
+def spawn(cmd: list[str], cwd: Any, env: dict[str, str]) -> subprocess.Popen:
+    """Start a worker that dies with Memorize, even if Memorize crashes. On Linux it leads its own process group, so
+    stop() reaches its children too; the death signal covers the worker itself (its children go with stop())."""
+    if sys.platform == "win32":
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env)
+        JOB.add(proc)
+        return proc
+    return subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True, preexec_fn=_die_with_parent)
+
+
+def stop(proc: subprocess.Popen, force: bool = False) -> None:
+    """Ask a worker to exit (force: kill it), with its children on Linux."""
+    if sys.platform == "win32":
+        (proc.kill if force else proc.terminate)()
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+
+
 try:
     import psutil
 except ImportError:  # the web UI then shows no RAM figures
     psutil = None
 
+try:
+    import pynvml
+except ImportError:  # nvidia-smi then gives the card's figures, and Linux has no per-process GPU use
+    pynvml = None
+
 
 class GpuMemory:
-    """Dedicated GPU memory per process and in total, from Windows' performance counters (what Task Manager
-    shows; nvidia-smi can't see per-process use under WDDM), plus the card's name, size and load from nvidia-smi."""
+    """GPU memory per process and in total, and the card's name, size and load. Windows: memory from the performance
+    counters (what Task Manager shows; NVML can't see per-process use under WDDM). Linux: all of it from NVML. The card's
+    figures come from NVML, else nvidia-smi."""
 
     def __init__(self) -> None:
         self.pdh = None
+        self.nvml = None
         self.info: dict[str, Any] = {}
         self.cached: tuple[float, dict[str, Any]] = (0.0, {})
         if sys.platform == "win32":
             import ctypes
             with contextlib.suppress(OSError):
                 self.pdh = ctypes.WinDLL("pdh")
+        if pynvml is not None:
+            try:
+                pynvml.nvmlInit()
+                self.nvml = pynvml.nvmlDeviceGetHandleByIndex(0)
+            except pynvml.NVMLError as e:
+                log(f"NVML unavailable ({e}); using nvidia-smi")
 
     def _counter(self, path: str) -> dict[str, int]:
         import ctypes
@@ -122,6 +162,9 @@ class GpuMemory:
                     out["per_pid"][int(m.group(1))] = out["per_pid"].get(int(m.group(1)), 0) + value
             adapters = self._counter(r"\GPU Adapter Memory(*)\Dedicated Usage")
             out["used"] = max(adapters.values()) if adapters else None
+        if self.nvml is not None:
+            with contextlib.suppress(pynvml.NVMLError):
+                return self._read_nvml(out)
         with contextlib.suppress(Exception):
             line = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,utilization.gpu,"
                                    "temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
@@ -138,6 +181,24 @@ class GpuMemory:
             out.update(name=name, total=int(total * 2**20) if total else None, util=util, temp=temp, power=power)
             if out["used"] is None and used is not None:
                 out["used"] = int(used * 2**20)
+        return out
+
+    def _read_nvml(self, out: dict[str, Any]) -> dict[str, Any]:
+        h = self.nvml
+        mem = pynvml.nvmlDeviceGetMemoryInfo(h)
+        name = pynvml.nvmlDeviceGetName(h)
+        out.update(name=name.decode() if isinstance(name, bytes) else name, total=mem.total,
+                   util=float(pynvml.nvmlDeviceGetUtilizationRates(h).gpu),
+                   temp=float(pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU)),
+                   power=pynvml.nvmlDeviceGetPowerUsage(h) / 1000)
+        if self.pdh is None:  # Linux: NVML sees each process (on Windows it reports None per process)
+            out["used"] = mem.used
+            for get in (pynvml.nvmlDeviceGetComputeRunningProcesses, pynvml.nvmlDeviceGetGraphicsRunningProcesses):
+                for p in get(h):
+                    if p.usedGpuMemory:
+                        out["per_pid"][p.pid] = max(out["per_pid"].get(p.pid, 0), p.usedGpuMemory)
+        elif out["used"] is None:
+            out["used"] = mem.used
         return out
 
     async def read(self, fresh: bool = False) -> dict[str, Any]:
@@ -167,6 +228,7 @@ def ram_of(pids: list[int]) -> int | None:
     for pid in pids:
         with contextlib.suppress(psutil.Error):
             info = psutil.Process(pid).memory_info()
-            # Private memory: the working set also counts memory-mapped model files, which the OS can drop any time.
-            total += getattr(info, "private", info.rss)
+            # Private memory: the working set (RSS) also counts memory-mapped model files, which the OS can drop any
+            # time. Windows reports it; on Linux, RSS minus shared (file-backed) pages comes close.
+            total += info.private if hasattr(info, "private") else info.rss - getattr(info, "shared", 0)
     return total

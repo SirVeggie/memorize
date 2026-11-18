@@ -47,8 +47,9 @@ CONFIG_PATH = Path(os.environ.get("MEMORIZE_CONFIG", ROOT / "config.yaml"))
 
 import auth  # noqa: E402
 import scheduler  # noqa: E402
-from cmdline import apply_macros, split_cmd  # noqa: E402
-from machine import GPU, JOB, process_tree, psutil, ram_of  # noqa: E402
+from cmdline import BUILTIN, apply_macros, macro_value, split_cmd  # noqa: E402
+import machine  # noqa: E402
+from machine import GPU, process_tree, psutil, ram_of  # noqa: E402
 from scheduler import Scheduler, Unit  # noqa: E402
 
 client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10))  # to the workers
@@ -148,8 +149,7 @@ class Worker:
             cmd[0] = str((cfg.cwd / exe).resolve())
         log(f"starting {cfg.category}:{self.name} on port {self.port}")
         started = time.monotonic()
-        self.proc = subprocess.Popen(cmd, cwd=cfg.cwd, env=env)
-        JOB.add(self.proc)
+        self.proc = machine.spawn(cmd, cfg.cwd, env)
         deadline = started + cfg.start_timeout
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
@@ -172,11 +172,11 @@ class Worker:
         SCHED.unloaded(self.name)
         if proc.poll() is None:
             log(f"stopping {self.cfg.category}:{self.name}")
-            proc.terminate()
+            machine.stop(proc)
             try:
                 await asyncio.to_thread(proc.wait, 10)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                machine.stop(proc, force=True)
                 await asyncio.to_thread(proc.wait)
 
 
@@ -324,6 +324,7 @@ class Group:
         """Like Category.use, but a model that isn't loaded is admitted by the scheduler first: it may evict other
         models, run on its fallback instead, or be refused (503)."""
         name = self.resolve(requested)
+        SCHED.requested(name)  # what the client wanted, even when it runs on the fallback
         slot = self.slot_of[name]
         fb = self.models[name].fallback
         if (not slot.is_loaded(name) and fb in self.models and self.slot_of[fb].is_loaded(fb)
@@ -373,10 +374,10 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
     base = path.parent
     swap_wait = float(raw.get("swapWait", 30))
     post_names = set((raw.get("post") or {}).keys())
-    global_macros = {str(k): str(v) for k, v in (raw.get("macros") or {}).items()}
+    global_macros = {**BUILTIN, **{str(k): macro_value(str(k), v) for k, v in (raw.get("macros") or {}).items()}}
 
     def build(cat: str, name: str, m: dict) -> ModelConfig:
-        macros = {**global_macros, **{str(k): str(v) for k, v in (m.get("macros") or {}).items()}}
+        macros = {**global_macros, **{str(k): macro_value(str(k), v) for k, v in (m.get("macros") or {}).items()}}
         cmd = m["cmd"]
         cmd = split_cmd(apply_macros(cmd, macros)) if isinstance(cmd, str) else [apply_macros(str(c), macros) for c in cmd]
         streaming = str(m.get("streaming", "sentence")).lower()

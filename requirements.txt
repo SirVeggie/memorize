@@ -12,6 +12,7 @@ httptools==0.9.0
 httpx==0.28.1
 idna==3.20
 numpy==2.2.6
+nvidia-ml-py==13.615.71
 opentelemetry-api==1.45.2
 psutil==7.2.2
 pydantic==2.14.2

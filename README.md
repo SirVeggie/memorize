@@ -192,19 +192,24 @@ Unknown voice names (such as OpenAI's `alloy`) fall back to the model's default 
 
 ## Setup
 
-Memorize's own venv is `.venv` (Python 3.10, `requirements.txt`); Qwen3-ASR's worker uses it too. Each other worker
-has its own venv, made from the `requirements.txt` next to it (Python 3.10; Zonos' adapter 3.12):
+Memorize runs on Windows and Linux. Memorize's own venv is `.venv` (Python 3.10, `requirements.txt`); Qwen3-ASR's
+worker uses it too. Each other worker has its own venv, made from the `requirements.txt` next to it (Python 3.10;
+Zonos' adapter 3.12). `tools/setup.py` makes them all with [uv](https://docs.astral.sh/uv/) (and clones Zonos' repo):
 
-```powershell
-cd workers\tts\kokoro
-py -3.10 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
+```bash
+python tools/setup.py              # every venv; or name some: kokoro zonos3. --fresh rebuilds, --dry-run prints
+./serve.sh                         # serve.cmd on Windows
 ```
 
-- `workers\stt\moonshine\.env`: Moonshine's settings (see `workers/stt/moonshine/server.py`).
-- Qwen3-ASR: a llama.cpp release with `llama-server.exe` (macro `llama_server` in `config.yaml`) and the GGUF model and mmproj.
-- ZONOS3-Mini: clone https://github.com/Zyphra/ZONOS3-Mini into `workers/tts/zonos3/repo` (then
-  `pip install -e repo/model` in its venv) and build its C++ server with `build-cuda.cmd` (or `build-cpu.cmd`).
+- **Per-machine paths** are the macros at the top of `config.yaml`, each with a `windows:` and a `linux:` value: the
+  GGUF folder (`models`), llama.cpp (`llama_cpp`, `llama_server`) and the h2o fork's build (`h2o_server`).
+  `${python}` in a command is the worker's own venv Python on either system.
+- **Linux workers** run in their own process group and get SIGKILL if Memorize dies; GPU memory comes from NVML
+  (`nvidia-ml-py`). On Windows they're in a job object, and GPU memory comes from the performance counters.
+- `workers/stt/moonshine/.env`: Moonshine's settings (see `workers/stt/moonshine/server.py`).
+- Kokoro needs `espeak-ng` on Linux (`pacman -S espeak-ng`).
+- ZONOS3-Mini: build its C++ server in `workers/tts/zonos3/repo` with `build-cuda.sh` / `build-cpu.sh`
+  (`.cmd` on Windows).
 - Voice clips for cloning go in `workers/tts/<model>/voices/` (not in git).
 
 ## Adding a model

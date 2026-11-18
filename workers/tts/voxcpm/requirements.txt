@@ -138,7 +138,8 @@ torchaudio==2.6.0+cu124
 torchcodec==0.16.0
 tqdm==4.70.1
 transformers==5.20.2
-triton-windows==3.2.0.post21
+triton-windows==3.2.0.post21; sys_platform == "win32"
+triton==3.2.0; sys_platform == "linux"
 truststore==0.10.5
 typeguard==4.6.0
 typer==0.27.3

@@ -121,6 +121,15 @@ def kill_with_me(proc: subprocess.Popen) -> None:
         globals()["_job"] = job  # keep the handle open for this process's lifetime
 
 
+def die_with_me() -> dict:
+    """Popen arguments that make the engine die with this worker on Linux (Windows: kill_with_me once started)."""
+    if sys.platform == "win32":
+        return {}
+    import ctypes
+    import signal
+    return {"preexec_fn": lambda: ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL)}  # PR_SET_PDEATHSIG
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -140,13 +149,14 @@ def ffmpeg_exe() -> str | None:
 started = time.monotonic()
 ENGINE_PORT = free_port()
 ENGINE = f"http://127.0.0.1:{ENGINE_PORT}"
-engine_env = {**os.environ, "PATH": f"{BUILD / 'bin'};{os.environ.get('PATH', '')}"}
+engine_env = {**os.environ, "PATH": f"{BUILD / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
+              "LD_LIBRARY_PATH": f"{BUILD / 'bin'}{os.pathsep}{os.environ.get('LD_LIBRARY_PATH', '')}"}
 if "ZONOS3_FFMPEG" not in engine_env and (ffmpeg := ffmpeg_exe()):
     engine_env["ZONOS3_FFMPEG"] = ffmpeg
 engine = subprocess.Popen(
-    [str(BUILD / "zonos3-server.exe"), str(BACKBONE), f"--{BACKEND}", "--host", "127.0.0.1",
+    [str(BUILD / ("zonos3-server.exe" if sys.platform == "win32" else "zonos3-server")), str(BACKBONE), f"--{BACKEND}", "--host", "127.0.0.1",
      "--port", str(ENGINE_PORT), "--tts-default-voices-dir", str(DEFAULT_VOICES)],
-    cwd=GGML, env=engine_env)
+    cwd=GGML, env=engine_env, **die_with_me())
 kill_with_me(engine)
 # One engine session for everything: voices registered from clips live in it.
 client = httpx.Client(timeout=httpx.Timeout(None, connect=5), headers={"X-TTS-Session-ID": "audio-gateway"})

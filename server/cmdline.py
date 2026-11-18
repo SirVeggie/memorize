@@ -1,10 +1,26 @@
 """Command lines in the config: llama-swap style ${name} macros, and splitting a command string into words."""
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import sys
 
 MACRO = re.compile(r"\$\{([\w.-]+)\}")
+PLATFORM = "windows" if sys.platform == "win32" else "linux"
+# Always defined: ${python} is a worker's own venv Python, relative to its cwd.
+BUILTIN = {"python": ".venv/Scripts/python.exe" if PLATFORM == "windows" else ".venv/bin/python"}
+
+
+def macro_value(name: str, value: object) -> str:
+    """A macro from the config: text, or {windows: ..., linux: ...} for what differs per machine (paths).
+    A value starting with ~ is in the home folder."""
+    if isinstance(value, dict):
+        if PLATFORM not in value:
+            raise ValueError(f"macro {name} has no value for {PLATFORM}")
+        value = value[PLATFORM]
+    text = str(value)
+    return os.path.expanduser(text) if text.startswith("~") else text
 
 
 def apply_macros(text: str, macros: dict[str, str]) -> str:

@@ -74,6 +74,15 @@ def kill_with_me(proc: subprocess.Popen) -> None:
         globals()["_job"] = job  # keep the handle open for this process's lifetime
 
 
+def die_with_me() -> dict:
+    """Popen arguments that make the engine die with this worker on Linux (Windows: kill_with_me once started)."""
+    if sys.platform == "win32":
+        return {}
+    import ctypes
+    import signal
+    return {"preexec_fn": lambda: ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL)}  # PR_SET_PDEATHSIG
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -86,7 +95,7 @@ ENGINE = f"http://127.0.0.1:{ENGINE_PORT}"
 engine = subprocess.Popen(
     [str(LLAMA_SERVER), "-m", str(MODEL), "--mmproj", str(MMPROJ), "-ngl", "99", "-c", str(CTX), "-np", "1",
      "-fa", "on", "--jinja", "--alias", "qwen-asr-0.6b", "--host", "127.0.0.1", "--port", str(ENGINE_PORT)],
-    cwd=LLAMA_SERVER.parent)
+    cwd=LLAMA_SERVER.parent, **die_with_me())
 kill_with_me(engine)
 client = httpx.Client(timeout=httpx.Timeout(600, connect=5))
 while True:

@@ -2,7 +2,9 @@
 #
 # Groups: stt, tts, llm, embed (and post processors). Per model:
 #   cmd           command line (a list, or a string split like a shell would); ${PORT} is replaced with a free local
-#                 port (also in env, and set as PORT); ${name} are macros (top-level `macros:`, or the model's own)
+#                 port (also in env, and set as PORT); ${name} are macros (top-level `macros:`, or the model's own).
+#                 ${python} is always defined: the worker's own venv Python (.venv/Scripts/python.exe on
+#                 Windows, .venv/bin/python on Linux), relative to its cwd.
 #   cwd           working directory, relative to this file
 #   env           extra environment variables
 #   macros        the model's own macros (they override the top-level ones)
@@ -36,8 +38,14 @@
 
 include: [llm.yaml]   # the LLM models (converted from llama-swap by tools/import_llama_swap.py)
 
+# What differs per machine. A macro may be {windows: ..., linux: ...}; ~ is the home folder. Use / in paths.
 macros:
-  llama_server: C:\llama.cpp\releases\b11574-v264\bin\llama-server.exe
+  models: {windows: C:/llm-models, linux: ~/llm-models}   # the GGUF files
+  llama_cpp: {windows: C:/llama.cpp, linux: ~/llama.cpp}
+  llama_server: {windows: "${llama_cpp}/releases/b11574-v264/bin/llama-server.exe",
+                 linux: "${llama_cpp}/build/bin/llama-server"}
+  h2o_server: {windows: "${llama_cpp}/releases/h2o-sm86-6245df8/llama-server.exe",   # the h2o fork
+               linux: "${llama_cpp}/h2o/build/bin/llama-server"}
 
 listen: 0.0.0.0:1236
 swapWait: 30          # seconds a swap waits for in-flight requests (live STT streams) before cutting them
@@ -64,7 +72,7 @@ post:
   lavasr:
     description: LavaSR v2 bandwidth extension to 48 kHz (~0.5 GB VRAM, ~75x real time)
     cwd: workers/post/lavasr
-    cmd: [.venv/Scripts/python.exe, worker.py]
+    cmd: ["${python}", worker.py]
     env:
       LAVASR_DEVICE: cuda
 
@@ -77,7 +85,7 @@ stt:
       guide: guides/moonshine.md
       features: &moonshine_features {languages: [en], live_stream: true, timestamps: true}
       cwd: workers/stt/moonshine
-      cmd: [.venv/Scripts/python.exe, server.py]
+      cmd: ["${python}", server.py]
       env:
         MOONSHINE_HOST: 127.0.0.1
         MOONSHINE_PORT: ${PORT}
@@ -88,7 +96,7 @@ stt:
       guide: guides/moonshine.md
       features: *moonshine_features
       cwd: workers/stt/moonshine
-      cmd: [.venv/Scripts/python.exe, server.py]
+      cmd: ["${python}", server.py]
       env:
         MOONSHINE_HOST: 127.0.0.1
         MOONSHINE_PORT: ${PORT}
@@ -103,10 +111,10 @@ stt:
       features: {languages: [multilingual], live_stream: false, timestamps: false}
       startTimeout: 120
       cwd: workers/stt/qwen-asr
-      cmd: [../../../.venv/Scripts/python.exe, worker.py]   # Memorize's own venv: fastapi, httpx, av
+      cmd: ["../../../${python}", worker.py]   # Memorize's own venv: fastapi, httpx, av
       env:
         QWEN_ASR_SERVER: ${llama_server}
-        QWEN_ASR_MODELS: C:\llm-models\asr
+        QWEN_ASR_MODELS: ${models}/asr
 
 tts:
   default: kokoro
@@ -126,7 +134,7 @@ tts:
          am_adam, am_echo, am_eric, am_fenrir, am_liam, am_michael, am_onyx, am_puck, am_santa,
          bf_alice, bf_emma, bf_isabella, bf_lily, bm_daniel, bm_fable, bm_george, bm_lewis]
       cwd: workers/tts/kokoro
-      cmd: [.venv/Scripts/python.exe, worker.py]
+      cmd: ["${python}", worker.py]
       env:
         KOKORO_DEVICE: cuda
         KOKORO_DEFAULT_VOICE: af_heart
@@ -143,7 +151,7 @@ tts:
       defaultVoice: af_heart
       voices: *kokoro_voices
       cwd: workers/tts/kokoro
-      cmd: [.venv/Scripts/python.exe, worker.py]
+      cmd: ["${python}", worker.py]
       env:
         KOKORO_DEVICE: cpu
         KOKORO_DEFAULT_VOICE: af_heart
@@ -162,7 +170,7 @@ tts:
       styleTags: [happy, angry, sarcastic, surprised, fear, whispering, dramatic, narration, advertisement, crying]
       soundTags: [laugh, chuckle, sigh, gasp, cough, clear throat, sniff, groan, shush]
       cwd: workers/tts/chatterbox
-      cmd: [.venv/Scripts/python.exe, worker.py]
+      cmd: ["${python}", worker.py]
       env:
         CHATTERBOX_DEVICE: cuda
         CHATTERBOX_VARIANT: nano
@@ -185,7 +193,7 @@ tts:
       styleTags: [happy, angry, sarcastic, surprised, fear, whispering, dramatic, narration, advertisement, crying]
       soundTags: [laugh, chuckle, sigh, gasp, cough, clear throat, sniff, groan, shush]
       cwd: workers/tts/chatterbox
-      cmd: [.venv/Scripts/python.exe, worker.py]
+      cmd: ["${python}", worker.py]
       env:
         CHATTERBOX_DEVICE: cuda
         CHATTERBOX_VARIANT: turbo
@@ -211,7 +219,7 @@ tts:
                   confused, surprised, hesitant]
       splitAtStyles: true
       cwd: workers/tts/zonos3
-      cmd: [.venv/Scripts/python.exe, worker.py]
+      cmd: ["${python}", worker.py]
       env:
         ZONOS_BACKEND: gpu
         ZONOS_BUILD: build-cuda     # built by workers/tts/zonos3/build-cuda.cmd
@@ -245,7 +253,7 @@ tts:
       voicesDir: workers/tts/voxcpm/voices     # plus one cloned voice per <name>.wav (+ optional <name>.txt transcript)
       startTimeout: 900                   # startup includes a torch.compile pass
       cwd: workers/tts/voxcpm
-      cmd: [.venv/Scripts/python.exe, worker.py]
+      cmd: ["${python}", worker.py]
       env:
         VOXCPM_DEVICE: cuda
         VOXCPM_OPTIMIZE: "1"              # torch.compile via triton-windows; "0" = no compile, but slower than real time
@@ -333,9 +341,9 @@ llm:
   models:
     h2o-lightning-4b:
       description: H2O Lightning 4B decision model (its own llama.cpp build) · 8k context · vision
-      cwd: C:\llama.cpp
-      cmd: [releases/h2o-sm86-6245df8/llama-server.exe, -m, C:\llm-models\h2o\h2o-lightning-4b-Q8_0.gguf,
-            --mmproj, C:\llm-models\h2o\mmproj-lightning-f16.gguf, --alias, h2o-lightning-4b, -ngl, "99",
+      cwd: ${llama_cpp}
+      cmd: ["${h2o_server}", -m, "${models}/h2o/h2o-lightning-4b-Q8_0.gguf",
+            --mmproj, "${models}/h2o/mmproj-lightning-f16.gguf", --alias, h2o-lightning-4b, -ngl, "99",
             -c, "8192", -np, "1", --no-kv-unified, --image-max-tokens, "1024", -fa, "on",
             --host, 127.0.0.1, --port, "${PORT}"]
 
@@ -347,10 +355,10 @@ embed:
       description: SigLIP so400m image/text embeddings (../sv-embed) on the GPU
       fallback: sv-embed-cpu
       cwd: ../sv-embed
-      cmd: [.venv/Scripts/python.exe, -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
+      cmd: ["${python}", -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
       env: {EMBED_DEVICE: cuda, EMBED_API_KEY: ""}   # Memorize checks the key; the worker runs without one
     sv-embed-cpu:
       description: The same on the CPU (about half the speed, no VRAM)
       cwd: ../sv-embed
-      cmd: [.venv/Scripts/python.exe, -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
+      cmd: ["${python}", -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
       env: {EMBED_DEVICE: cpu, EMBED_API_KEY: ""}
