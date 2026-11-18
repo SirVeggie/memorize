@@ -145,8 +145,19 @@ def model_entry(group: str, name: str) -> dict:
     """An LLM or embedding model as /v1/models lists it. `type` isn't OpenAI's: it says which API serves the model."""
     container = LLM if group == "llm" else EMBED
     m = container.models[name]
-    return {"id": name, "object": "model", "owned_by": "memorize", "created": int(time.time()), "type": group,
-            "name": name, "description": m.description, "aliases": m.aliases, "loaded": container.is_loaded(name)}
+    entry = {"id": name, "object": "model", "owned_by": "memorize", "created": int(time.time()), "type": group,
+             "name": name, "description": m.description, "aliases": m.aliases, "loaded": container.is_loaded(name)}
+    if group == "llm" and (ctx := context_of(m.cmd)):
+        entry["context_length"] = ctx  # what llama-server is started with (-c), so clients needn't load it for /props
+    return entry
+
+
+def context_of(cmd: list[str]) -> int | None:
+    for i, arg in enumerate(cmd[:-1]):
+        if arg in ("-c", "--ctx-size"):
+            with contextlib.suppress(ValueError):
+                return int(cmd[i + 1]) or None
+    return None
 
 
 def embed_model_list(key: auth.Key) -> dict:

@@ -469,6 +469,7 @@ async def transcriptions(request: Request) -> Response:
 
 @router.websocket("/stt/v1/stream")
 @router.websocket("/v1/audio/transcriptions/stream")
+@router.websocket("/stt/v1/audio/transcriptions/stream")  # next to the POST, under either base
 async def stt_stream(ws: WebSocket) -> None:
     try:
         name = STT.resolve(ws.query_params.get("model"))
@@ -875,6 +876,7 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
 
 @router.websocket("/tts/v1/stream")
 @router.websocket("/v1/audio/speech/stream")
+@router.websocket("/tts/v1/audio/speech/stream")
 async def tts_stream(ws: WebSocket) -> None:
     try:
         key = auth.check(auth.token_of(ws, query=True), "tts", None, auth.client_ip(ws))
