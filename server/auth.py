@@ -342,6 +342,28 @@ class Principal:
             return False
         return self.key.allows("tts") if group == "post" else bool(group) and self.key.allows(group, model)
 
+    def excess(self, access: dict[str, list[str]], admin: dict[str, str]) -> list[str]:
+        """What in `access` and `admin` goes beyond this caller's own (empty when it may grant them). A key may only
+        give out models and admin levels it has itself: a model pattern it has as is, or one model name its patterns
+        match. The web UI may grant anything."""
+        if self.key is None:
+            return []
+        out = []
+        for group, patterns in access.items():
+            own = self.key.access.get(group) or []
+            for p in patterns:
+                one_model = not any(c in p for c in "*?[")
+                if not ("*" in own or p in own or (one_model and any(fnmatch.fnmatchcase(p, o) for o in own))):
+                    out.append(f"{group}: {'all models' if p == '*' else p}")
+        out += [f"{area} admin: {level}" for area, level in admin.items() if not at_least(area, self.level(area), level)]
+        return out
+
+    def check_grant(self, access: dict[str, list[str]], admin: dict[str, str], problem: str) -> None:
+        """403 with `problem` (e.g. "the new key would have more access than this key") and what goes beyond."""
+        excess = self.excess(access, admin)
+        if excess:
+            raise HTTPException(403, f"{problem}: {'; '.join(excess)}")
+
 
 def require_admin(request: Request, area: str, need: str) -> Principal:
     """The web UI (a logged-in session) or an API key whose admin level in `area` is at least `need`.

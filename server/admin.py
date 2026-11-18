@@ -323,6 +323,13 @@ class KeyChange(BaseModel):
     reset_stats: bool | None = None
 
 
+def may_manage(p: auth.Principal, key_id: str) -> auth.Key:
+    """A key may change or delete only keys with no more access than its own (so not, say, the one it was made by)."""
+    key = auth.KEYS.get(key_id)
+    p.check_grant(key.access, key.admin, f"'{key.name}' has more access than this key")
+    return key
+
+
 @router.get("/admin/keys")
 def admin_keys(request: Request) -> dict:
     """Keys and their usage (key control "read" or more), with the model catalog and the admin levels for the editor."""
@@ -335,22 +342,31 @@ def admin_keys(request: Request) -> dict:
 
 @router.post("/admin/keys")
 def admin_key_create(body: NewKey, request: Request) -> dict:
-    who = auth.require_admin(request, "keys", "write").who
+    p = auth.require_admin(request, "keys", "write")
+    p.check_grant(auth.KEYS.clean_access(body.access), auth.clean_admin(body.admin),
+                  "the new key would have more access than this key")
     secret, key = auth.KEYS.create(body.name, body.access, body.admin)
-    log(f"API key '{key.name}' created from the {who}")
+    log(f"API key '{key.name}' created from the {p.who}")
     return {"secret": secret, "key": key.public()}
 
 
 @router.post("/admin/keys/{key_id}")
 def admin_key_update(key_id: str, body: KeyChange, request: Request) -> dict:
-    auth.require_admin(request, "keys", "write")
+    p = auth.require_admin(request, "keys", "write")
+    may_manage(p, key_id)
+    if body.access is not None or body.admin is not None:
+        key = auth.KEYS.get(key_id)
+        p.check_grant(key.access if body.access is None else auth.KEYS.clean_access(body.access),
+                      key.admin if body.admin is None else auth.clean_admin(body.admin),
+                      "the key would have more access than this key")
     return {"key": auth.KEYS.update(key_id, body.model_dump(exclude_none=True)).public()}
 
 
 @router.delete("/admin/keys/{key_id}")
 def admin_key_delete(key_id: str, request: Request) -> dict:
-    who = auth.require_admin(request, "keys", "read").who  # read + delete
-    name = auth.KEYS.get(key_id).name
+    p = auth.require_admin(request, "keys", "read")  # read + delete
+    name = may_manage(p, key_id).name
+    who = p.who
     auth.KEYS.delete(key_id)
     log(f"API key '{name}' deleted from the {who}")
     return {"deleted": key_id}

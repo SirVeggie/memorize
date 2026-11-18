@@ -128,8 +128,9 @@ models the key may use (post processors count with any TTS access).
 | `keys` | none / read / write | read: `GET /admin/keys`, `DELETE /admin/keys/{id}`. write: also `POST /admin/keys {"name", "access", "admin"}`, `POST /admin/keys/{id}` (changes, or `"reset_stats": true`) and changing the password. |
 
 `access` maps groups to model lists: `{"llm": ["*"], "tts": ["kokoro"]}`; `admin` maps areas to levels:
-`{"stats": "included", "models": "none", "keys": "read"}` (`true` = all of it). A key with keys write can create a key
-with any access, so give it only to keys you'd trust with the web UI.
+`{"stats": "included", "models": "none", "keys": "read"}` (`true` = all of it). A key can only give out what it has
+itself: a key it creates or changes gets no models and no admin levels beyond its own, and it can't change or delete a
+key that has more access than it does. The web UI can do anything.
 
 Picking a model: the `model` field (form, JSON, or `?model=` on the WebSocket). A missing or unknown name uses the
 loaded model, else the group's default. Each response names the model that answered in `X-Model`.
