@@ -97,7 +97,7 @@
       $("setup-pw").focus();
     } else {
       box.innerHTML = `<div class="panel"><div class="panel-head"><h2>No password yet</h2></div>
-        <div class="notice info">Set the first password on the server itself: open <code>http://localhost:1236/ui</code> there, or run <code>python server/main.py set-password</code>.</div></div>`;
+        <div class="notice info">Set the first password on the server itself: open <code>http://localhost:6366/ui</code> there, or run <code>python server/main.py set-password</code>.</div></div>`;
     }
   }
 

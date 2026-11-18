@@ -68,7 +68,7 @@ def auth_setup(body: Password, request: Request) -> Response:
     if auth.LOGIN.has_password:
         raise HTTPException(409, "a password is set already; log in and change it there")
     if not auth.is_local_direct(request):
-        raise HTTPException(403, "set the first password on the server itself (http://localhost:1236/ui)")
+        raise HTTPException(403, "set the first password on the server itself (http://localhost:6366/ui)")
     auth.LOGIN.set_password(body.password)
     log("web UI password set")
     return logged_in(request)

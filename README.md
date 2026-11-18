@@ -4,15 +4,12 @@ One server for the local AI models on this machine: speech to text, text to spee
 each model as its own worker process when a request needs it, unloads it when idle, and decides what may hold GPU
 memory at the same time, so that loading too much never cripples the machine.
 
-| Port | What | Public name (Caddy) |
-|---|---|---|
-| 1236 | Everything: one base per type (`/stt/v1`, `/tts/v1`, `/llm/v1`, `/embed/v1`), all of them under `/v1`, and the web UI (`/ui`) | `memorize.example.com` |
-| 1234 | The LLM API alone, at `/v1` (llama-swap's old port) | `llm.example.com` |
-| 8100 | The embedding API alone, at `/v1` (sv-embed's port) | `embed.example.com` |
+Everything is on one port, 6366 (MEMO on a phone keypad; `listen` in `config.yaml`): one base per type (`/stt/v1`, `/tts/v1`, `/llm/v1`,
+`/embed/v1`), all of them under `/v1`, and the web UI at `/ui`.
 
 ### One base per type, or `/v1` for all
 
-Like OpenAI's API, `/v1` on 1236 tells the kinds apart by the path: `/v1/chat/completions` (and every other LLM
+Like OpenAI's API, `/v1` tells the kinds apart by the path: `/v1/chat/completions` (and every other LLM
 path) goes to the LLMs, `/v1/embeddings` to the embedding server, `/v1/audio/transcriptions` to STT and
 `/v1/audio/speech` and `/v1/audio/voices` to TTS. The streaming WebSockets are `/v1/audio/transcriptions/stream` and
 `/v1/audio/speech/stream`. `GET /v1/models` lists every model the key may use, each with a `type` (`llm`, `embed`,
@@ -33,9 +30,9 @@ Keeper template: `audio` (named memorize). Start by hand with `serve.cmd`.
 ## Layout
 
 - `server/`: Memorize itself. `main.py` (entry), `core.py` (config, workers, admission), `scheduler.py` (memory
-  decisions), `speech.py` (STT/TTS API), `fronts.py` (LLM and embedding ports), `auth.py` and `admin.py` (keys,
+  decisions), `speech.py` (STT/TTS API), `fronts.py` (the LLM and embedding APIs), `auth.py` and `admin.py` (keys,
   login, web UI API), `machine.py` (what's Windows-specific), `ui/` (the web UI).
-- `config.yaml`: models, memory budget, sets and ports. `llm.yaml`: the LLM models (included from `config.yaml`).
+- `config.yaml`: models, memory budget, sets and the port. `llm.yaml`: the LLM models (included from `config.yaml`).
 - `workers/`: the speech workers, each with its own venv: `stt/` (Moonshine on the CPU, Qwen3-ASR through
   llama.cpp's `llama-server`), `tts/` (Kokoro, Chatterbox, VoxCPM2, ZONOS3-Mini), `post/` (LavaSR upsampling).
 - `guides/`: Markdown guides for each speech model, served by `/stt|tts/v1/models/{id}`.
@@ -48,7 +45,7 @@ written (job objects, `.cmd` launchers, Windows paths in the config).
 
 ## Web UI and access
 
-`http://localhost:1236/ui` (or `https://memorize.example.com/ui`). Log in with the password; the first one can only be
+`http://localhost:6366/ui` (or `https://memorize.example.com/ui`). Log in with the password; the first one can only be
 set on this machine itself (open the page on localhost, or run `.venv\Scripts\python.exe server\main.py set-password`).
 Five wrong passwords from one address lock it out for 10 minutes. Sessions last 30 days.
 
@@ -92,7 +89,7 @@ Footprints are learned: the peak VRAM and private RAM each model used while load
 Until a model has been measured, `footprints:` in `config.yaml` or, for LLMs, the size of its GGUF files plus its
 context is assumed. When something outside Memorize (a game) pushes the card past the ceiling, idle models are unloaded.
 
-## LLMs (`/llm/v1`, or port 1234)
+## LLMs (`/llm/v1`)
 
 Each LLM in `llm.yaml` (and `llm:` in `config.yaml`) is a `llama-server` that Memorize starts on a free local port.
 Unlike llama-swap, each LLM has its own slot: several stay loaded side by side when they fit, and the scheduler
@@ -112,11 +109,11 @@ and `type`),
 `GET /running` and `GET /unload` (llama-swap's), `GET /health`. Token counts and speed come from each answer's
 `usage` and `timings` (streamed or not) and show in the web UI, per model and per key.
 
-## Embeddings (`/embed/v1`, or port 8100)
+## Embeddings (`/embed/v1`)
 
 sv-embed runs as a worker: `sv-embed` on the GPU, or `sv-embed-cpu` when there's no room. Every path goes through to
 it: OpenAI's `POST /v1/embeddings` (text), its own `POST /embed` (text and images) and llama.cpp's `POST /embedding`
-(under `/embed` on 1236: `/embed/v1/embeddings`, `/embed/embed`, `/embed/embedding`). `GET /v1/models` lists the
+(so `/embed/v1/embeddings`, `/embed/embed`, `/embed/embedding`). `GET /v1/models` lists the
 embedding models. `/health` answers without loading it. The worker runs without its own key (`EMBED_API_KEY` is set empty); Memorize checks the client's.
 
 ## Speech endpoints (`/stt/v1`, `/tts/v1`)

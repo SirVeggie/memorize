@@ -47,7 +47,7 @@ macros:
   h2o_server: {windows: "${llama_cpp}/releases/h2o-sm86-6245df8/llama-server.exe",   # the h2o fork
                linux: "${llama_cpp}/h2o/build/bin/llama-server"}
 
-listen: 0.0.0.0:1236
+listen: 0.0.0.0:6366   # MEMO on a phone keypad
 swapWait: 30          # seconds a swap waits for in-flight requests (live STT streams) before cutting them
 startTimeout: 300
 ttl: 7200            # default idle unload in seconds for every model (2 hours); a model's own ttl overrides it
@@ -327,14 +327,7 @@ footprints:
   sv-embed-cpu: {vram_gb: 0, ram_gb: 4.0}
 
 # Fronts: other ports Memorize answers on, in place of the servers it replaced (clients keep their URLs).
-fronts:
-  llm:
-    listen: 0.0.0.0:1234       # llama-swap's old port: OpenAI-compatible API for the llm group
-  embed:
-    listen: 0.0.0.0:8100       # sv-embed's port
-    model: sv-embed            # falls back to sv-embed-cpu when there's no room
-
-# LLMs: llama-server workers, reached through the llm front by model name. Most are in llm.yaml; this file's
+# LLMs: llama-server workers, reached at /llm/v1 (or /v1) by model name. Most are in llm.yaml; this file's
 # llm section is merged with it.
 llm:
   default: gemma-e4b-fast      # for requests that name no model while none (or several) are loaded
@@ -347,7 +340,7 @@ llm:
             -c, "8192", -np, "1", --no-kv-unified, --image-max-tokens, "1024", -fa, "on",
             --host, 127.0.0.1, --port, "${PORT}"]
 
-# Embedding servers, reached through the embed front.
+# Embedding servers, reached at /embed/v1 (or /v1/embeddings).
 embed:
   default: sv-embed
   models:

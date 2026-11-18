@@ -1,11 +1,9 @@
-"""Fronts: the other ports Memorize answers on, in place of the servers it replaced, so clients keep their URLs.
+"""The LLM and embedding APIs, mounted under /llm and /embed (and reached through /v1, see main.py).
 
-Each is also on the main port under /llm and /embed (and through /v1, see main.py).
-
-  llm    (1234, llama-swap's old port) OpenAI-compatible API for the llama-server workers in the llm group. The model
-         comes from the JSON body's "model", a form field, ?model=, or the path /upstream/<model>/...; without one, the
-         loaded LLM (if exactly one is loaded), else llm.default. Also llama-swap's /running and /unload.
-  embed  (8100, sv-embed's port) the embedding server, as a worker (GPU, or its CPU variant when there's no room).
+  llm    OpenAI-compatible API for the llama-server workers in the llm group. The model comes from the JSON body's
+         "model", a form field, ?model=, or the path /upstream/<model>/...; without one, the loaded LLM (if exactly one
+         is loaded), else llm.default. Also llama-swap's /running and /unload.
+  embed  the embedding server, as a worker (GPU, or its CPU variant when there's no room): embed.default.
 
 Both check the client's API key (llm or embed access) before anything loads.
 """
@@ -23,9 +21,8 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 import auth
-from core import EMBED, LLM, RAW_CONFIG, client, record
+from core import EMBED, LLM, client, record
 
-FRONTS_CFG = RAW_CONFIG.get("fronts") or {}
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
                "transfer-encoding", "upgrade", "host", "content-length",
                "authorization", "x-api-key"}  # the client's key is Memorize's; workers run without one
@@ -157,7 +154,7 @@ def embed_model_list(key: auth.Key) -> dict:
 
 
 def route_path(request: Request) -> str:
-    """The path below where the front is mounted: /v1/chat/completions on 1234 and under /llm alike."""
+    """The path below where the front is mounted: /v1/chat/completions for /llm/v1/chat/completions."""
     return "/" + request.path_params.get("path", "")
 
 
@@ -226,9 +223,6 @@ async def llm_front(request: Request, path: str | None = None) -> Response:
         raise
 
 
-_embed_cfg = FRONTS_CFG.get("embed") or {}
-
-
 async def embed_front(request: Request, path: str | None = None) -> Response:
     path = path or route_path(request)
     if path in ("/v1/models", "/models") and request.method == "GET":
@@ -239,7 +233,7 @@ async def embed_front(request: Request, path: str | None = None) -> Response:
     loaded = bool(EMBED.loaded())
     if path == "/health" and not loaded:
         return JSONResponse({"status": "ok", "model_loaded": False, "memorize": "loads on the first request"})
-    name = EMBED.resolve(_embed_cfg.get("model"))
+    name = EMBED.resolve(None)
     try:
         key = auth.require(request, "embed", name) if path != "/health" else None
     except HTTPException as e:

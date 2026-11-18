@@ -4,7 +4,7 @@
 param(
   [Parameter(Mandatory)][string]$Path,
   [string]$Prompt,
-  [string]$Url = 'http://127.0.0.1:1236/stt/v1/audio/transcriptions',
+  [string]$Url = 'http://127.0.0.1:6366/stt/v1/audio/transcriptions',
   [string]$ApiKey = $env:MEMORIZE_KEY
 )
 $form = @{ file = Get-Item (Resolve-Path $Path); model = 'qwen-asr'; response_format = 'verbose_json' }

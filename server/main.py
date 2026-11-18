@@ -1,11 +1,8 @@
 """Memorize: one server for the local AI models on this machine (speech to text, text to speech, LLMs, embeddings).
 
 It starts each model on demand, unloads it when idle, and decides what may hold GPU memory at the same time
-(core.py, scheduler.py). Ports (config.yaml):
-  listen        (1236) everything: /stt/v1, /tts/v1 (speech.py), /llm/v1, /embed/v1 (fronts.py), all of them under
-                /v1 too, and the web UI at /ui with its API (admin.py)
-  fronts.llm    (1234) the LLM API alone (llama-swap's old port)
-  fronts.embed  (8100) the embedding API alone (sv-embed's old port)
+(core.py, scheduler.py). One port (`listen` in config.yaml, 6366): /stt/v1, /tts/v1 (speech.py), /llm/v1, /embed/v1
+(fronts.py), all of them under /v1 too, and the web UI at /ui with its API (admin.py).
 
 Run:  python server/main.py
       python server/main.py set-password     set the web UI password
@@ -161,23 +158,13 @@ def set_password() -> None:
 
 def serve() -> None:
     logging.getLogger("uvicorn.error").addFilter(RedactToken())
-    host, _, port = str(RAW_CONFIG.get("listen", "0.0.0.0:1236")).rpartition(":")
-    servers = [uvicorn.Server(uvicorn.Config(app, host=os.environ.get("MEMORIZE_HOST", host or "0.0.0.0"),
-                                             port=int(os.environ.get("MEMORIZE_PORT", port or 1236)),
-                                             log_level="info", access_log=False))]
-    for front, cfg in fronts.FRONTS_CFG.items():
-        if front in fronts.FRONT_APPS and cfg.get("listen"):
-            fhost, _, fport = str(cfg["listen"]).rpartition(":")
-            servers.append(uvicorn.Server(uvicorn.Config(fronts.FRONT_APPS[front], host=fhost or "0.0.0.0", port=int(fport),
-                                                         lifespan="off", log_level="warning", access_log=False)))
-            log(f"front {front} on {cfg['listen']}")
+    host, _, port = str(RAW_CONFIG.get("listen", "0.0.0.0:6366")).rpartition(":")
+    server = uvicorn.Server(uvicorn.Config(app, host=os.environ.get("MEMORIZE_HOST", host or "0.0.0.0"),
+                                          port=int(os.environ.get("MEMORIZE_PORT", port or 6366)),
+                                          log_level="info", access_log=False))
     if not auth.LOGIN.has_password:
-        log(f"no web UI password yet: open http://localhost:{port or 1236}/ui on this machine to set one")
-
-    async def serve_all() -> None:
-        await asyncio.gather(*(s.serve() for s in servers))
-
-    asyncio.run(serve_all())
+        log(f"no web UI password yet: open http://localhost:{port or 6366}/ui on this machine to set one")
+    asyncio.run(server.serve())
 
 
 if __name__ == "__main__":
