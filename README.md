@@ -39,9 +39,8 @@ Keeper template: `audio` (named memorize). Start by hand with `serve.cmd`.
 - `tools/import_llama_swap.py`: converts a llama-swap config into `llm.yaml`.
 - `state/` (not in git): learned footprints, pinned sets, API keys and the login.
 
-The LLMs run llama.cpp's `llama-server` from `C:\llama.cpp\releases\...` with models in
-`C:\llm-models`; the embedding server is `../sv-embed` (its own venv). Windows-only as
-written (job objects, `.cmd` launchers, Windows paths in the config).
+The LLMs run llama.cpp's `llama-server` with models in `C:\llm-models` (the per-machine macros at the top of
+`config.yaml`); the embedding server is `../sv-embed` (its own venv). Runs on Windows and Linux.
 
 ## Web UI and access
 
