@@ -45,15 +45,20 @@ class Password(BaseModel):
     new_password: str | None = None
 
 
-def session_cookie(response: Response, request: Request, token: str) -> None:
+def logged_in(request: Request) -> Response:
+    """A new session, as a cookie and in the body (the page sends it back in X-Memorize-Session, for browsers that
+    drop the cookie)."""
+    token = auth.LOGIN.open_session(request)
+    response = JSONResponse({"ok": True, "session": token})
     secure = request.headers.get("x-forwarded-proto") == "https" or request.url.scheme == "https"
-    response.set_cookie(auth.COOKIE, token, max_age=auth.SESSION_DAYS * 86400, httponly=True, samesite="strict",
+    response.set_cookie(auth.COOKIE, token, max_age=auth.SESSION_DAYS * 86400, httponly=True, samesite="lax",
                         secure=secure, path="/")
+    return response
 
 
 @router.get("/auth/state")
 def auth_state(request: Request) -> dict:
-    return {"logged_in": auth.LOGIN.valid(request.cookies.get(auth.COOKIE)), "has_password": auth.LOGIN.has_password,
+    return {"logged_in": auth.LOGIN.valid(auth.session_of(request)), "has_password": auth.LOGIN.has_password,
             "can_setup": not auth.LOGIN.has_password and auth.is_local_direct(request)}
 
 
@@ -66,9 +71,7 @@ def auth_setup(body: Password, request: Request) -> Response:
         raise HTTPException(403, "set the first password on the server itself (http://localhost:1236/ui)")
     auth.LOGIN.set_password(body.password)
     log("web UI password set")
-    response = JSONResponse({"ok": True})
-    session_cookie(response, request, auth.LOGIN.open_session(request))
-    return response
+    return logged_in(request)
 
 
 @router.post("/auth/login")
@@ -81,13 +84,12 @@ async def auth_login(body: Password, request: Request) -> Response:
         log(f"wrong web UI password from {ip}")
         await asyncio.sleep(1)
         raise HTTPException(401, "wrong password")
-    response = JSONResponse({"ok": True})
-    session_cookie(response, request, auth.LOGIN.open_session(request))
-    return response
+    return logged_in(request)
 
 
 @router.post("/auth/logout")
 def auth_logout(request: Request) -> Response:
+    auth.LOGIN.close_session(request.headers.get(auth.SESSION_HEADER))
     auth.LOGIN.close_session(request.cookies.get(auth.COOKIE))
     response = JSONResponse({"ok": True})
     response.delete_cookie(auth.COOKIE, path="/")
@@ -100,9 +102,7 @@ def auth_password(body: Password, request: Request) -> Response:
     if not auth.LOGIN.verify(body.password):
         raise HTTPException(401, "the current password is wrong")
     auth.LOGIN.set_password(body.new_password or "")  # logs out every session, then this one logs back in
-    response = JSONResponse({"ok": True})
-    session_cookie(response, request, auth.LOGIN.open_session(request))
-    return response
+    return logged_in(request)
 
 
 # ---- status ----------------------------------------------------------------- #

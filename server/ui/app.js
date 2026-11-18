@@ -25,13 +25,23 @@
   const ICON_COPY = '<span class="icon"><svg viewBox="0 0 16 16"><rect x="5" y="5" width="8" height="8" rx="1.5"/><path d="M3 10.5V3.5A.5.5 0 0 1 3.5 3h7"/></svg></span>';
 
   // ---------------------------------------------------------------- API
+  // The session goes along as a header as well as the cookie: browsers drop the cookie in some places (the page
+  // shown inside another app, strict privacy settings), and storage may be unavailable too, so memory is the fallback.
+  const SESSION_KEY = "memorize.session";
+  let session = "";
+  try { session = localStorage.getItem(SESSION_KEY) || ""; } catch {}
+  function keepSession(token) {
+    session = token || "";
+    try { if (session) localStorage.setItem(SESSION_KEY, session); else localStorage.removeItem(SESSION_KEY); } catch {}
+  }
+
   async function api(path, body, method) {
     const r = await fetch(path, {
       method: method || (body ? "POST" : "GET"),
-      headers: { "X-Memorize": "1", ...(body ? { "Content-Type": "application/json" } : {}) },
+      headers: { "X-Memorize": "1", ...(session ? { "X-Memorize-Session": session } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (r.status === 401 && !path.startsWith("/auth/")) { showAuth(); throw new Error("401"); }
+    if (r.status === 401 && !path.startsWith("/auth/")) { keepSession(""); showAuth(); throw new Error("401"); }
     if (!r.ok) {
       let msg = r.statusText;
       try { const j = await r.json(); msg = j.detail || (j.error && j.error.message) || msg; } catch {}
@@ -65,7 +75,7 @@
         <button class="btn btn-primary" type="submit">Log in</button></form>`;
       $("login-form").onsubmit = async (e) => {
         e.preventDefault();
-        try { await api("/auth/login", { password: $("login-pw").value }); start(); }
+        try { keepSession((await api("/auth/login", { password: $("login-pw").value })).session); start(); }
         catch (err) { $("login-err").hidden = false; $("login-err").textContent = err.message; $("login-pw").select(); }
       };
       $("login-pw").focus();
@@ -81,7 +91,7 @@
         e.preventDefault();
         const err = $("setup-err");
         if ($("setup-pw").value !== $("setup-pw2").value) { err.hidden = false; err.textContent = "The passwords differ."; return; }
-        try { await api("/auth/setup", { password: $("setup-pw").value }); start(); }
+        try { keepSession((await api("/auth/setup", { password: $("setup-pw").value })).session); start(); }
         catch (x) { err.hidden = false; err.textContent = x.message; }
       };
       $("setup-pw").focus();
@@ -91,7 +101,7 @@
     }
   }
 
-  $("logout").onclick = async () => { try { await api("/auth/logout", {}); } catch {} showAuth(); };
+  $("logout").onclick = async () => { try { await api("/auth/logout", {}); } catch {} keepSession(""); showAuth(); };
 
   // ---------------------------------------------------------------- tabs
   let tab = "overview";
@@ -483,7 +493,7 @@
   $("password-form").onsubmit = async (e) => {
     e.preventDefault();
     try {
-      await api("/auth/password", { password: $("pw-current").value, new_password: $("pw-new").value });
+      keepSession((await api("/auth/password", { password: $("pw-current").value, new_password: $("pw-new").value })).session);
       $("pw-current").value = ""; $("pw-new").value = ""; toast("Password changed");
     } catch (err) { fail(err); }
   };

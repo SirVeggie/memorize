@@ -284,6 +284,15 @@ class Login:
 LOGIN = Login(STATE / "login.json")
 
 
+SESSION_HEADER = "x-memorize-session"
+
+
+def session_of(request: Request) -> str | None:
+    """The web UI's session: its X-Memorize-Session header (the page keeps the token itself, which also works where
+    the browser drops the cookie, e.g. the UI shown inside another app), else the cookie."""
+    return request.headers.get(SESSION_HEADER) or request.cookies.get(COOKIE)
+
+
 def require_admin(request: Request) -> str:
     """The web UI (a logged-in session) or an API key with admin access. Returns who it is, for the log.
     Changes made with the session cookie must carry the X-Memorize header, which other sites can't send (CSRF)."""
@@ -294,6 +303,8 @@ def require_admin(request: Request) -> str:
             raise HTTPException(401 if key is None else 403, "this key has no admin access")
         key.last_used, key.last_ip = time.time(), client_ip(request)
         return f"key {key.name}"
+    if LOGIN.valid(request.headers.get(SESSION_HEADER)):  # a header other sites can't set: no CSRF check needed
+        return "web UI"
     if LOGIN.valid(request.cookies.get(COOKIE)):
         if request.method not in ("GET", "HEAD") and request.headers.get("x-memorize") != "1":
             raise HTTPException(403, "missing X-Memorize header")
