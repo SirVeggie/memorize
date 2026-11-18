@@ -245,6 +245,17 @@ def require(request: Request, group: str, model: str | None = None) -> Key:
     return check(token_of(request), group, model, client_ip(request))
 
 
+def require_any(request: Request) -> Key:
+    """The key, if it may use at least one group (for /v1/models, which spans them)."""
+    for group in GROUPS:
+        try:
+            return require(request, group)
+        except HTTPException as e:
+            if e.status_code != 403:
+                raise
+    raise HTTPException(403, "this key may not use any models")
+
+
 # --------------------------------------------------------------------------- #
 # Web UI login
 # --------------------------------------------------------------------------- #

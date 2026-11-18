@@ -378,6 +378,7 @@ def model_entry(cat: Category, m: ModelConfig) -> dict:
         "description": m.description,
         "default": m.name == cat.default,
         "loaded": cat.is_loaded(m.name),
+        "type": cat.name,  # not OpenAI's: which API serves the model (stt, tts)
         "features": m.features,
         "has_guide": m.guide is not None and m.guide.is_file(),
         # models in one slot swap; other slots stay loaded alongside
@@ -431,6 +432,7 @@ def tts_model(model_id: str, request: Request) -> dict:
 
 # ---- STT ------------------------------------------------------------------ #
 @router.post("/stt/v1/audio/transcriptions")
+@router.post("/v1/audio/transcriptions")
 async def transcriptions(request: Request) -> Response:
     auth.require(request, "stt")  # before reading the upload
     body = await request.body()
@@ -466,6 +468,7 @@ async def transcriptions(request: Request) -> Response:
 
 
 @router.websocket("/stt/v1/stream")
+@router.websocket("/v1/audio/transcriptions/stream")
 async def stt_stream(ws: WebSocket) -> None:
     try:
         name = STT.resolve(ws.query_params.get("model"))
@@ -534,6 +537,7 @@ class SpeechRequest(BaseModel):
 
 
 @router.get("/tts/v1/audio/voices")
+@router.get("/v1/audio/voices")
 async def voices(request: Request, model: str | None = None) -> Response:
     """Voices of a model, from config.yaml, so asking does not load the model.
     No model = the loaded model (else the default). An unknown model name is a 404."""
@@ -594,6 +598,7 @@ async def post_process(name: str, source, rate: int, stack: contextlib.AsyncExit
 
 
 @router.post("/tts/v1/audio/speech")
+@router.post("/v1/audio/speech")
 async def speech(req: SpeechRequest, request: Request) -> Response:
     auth.require(request, "tts")
     fmt = req.response_format.lower()
@@ -869,6 +874,7 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
 
 
 @router.websocket("/tts/v1/stream")
+@router.websocket("/v1/audio/speech/stream")
 async def tts_stream(ws: WebSocket) -> None:
     try:
         key = auth.check(auth.token_of(ws, query=True), "tts", None, auth.client_ip(ws))

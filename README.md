@@ -6,9 +6,22 @@ memory at the same time, so that loading too much never cripples the machine.
 
 | Port | What | Public name (Caddy) |
 |---|---|---|
-| 1236 | Speech API (`/stt/v1/...`, `/tts/v1/...`) and the web UI (`/ui`) | `memorize.example.com` |
-| 1234 | OpenAI-compatible LLM API (llama-swap's old port) | `llm.example.com` |
-| 8100 | Embeddings (sv-embed's port) | `embed.example.com` |
+| 1236 | Everything: one base per type (`/stt/v1`, `/tts/v1`, `/llm/v1`, `/embed/v1`), all of them under `/v1`, and the web UI (`/ui`) | `memorize.example.com` |
+| 1234 | The LLM API alone, at `/v1` (llama-swap's old port) | `llm.example.com` |
+| 8100 | The embedding API alone, at `/v1` (sv-embed's port) | `embed.example.com` |
+
+### One base per type, or `/v1` for all
+
+Like OpenAI's API, `/v1` on 1236 tells the kinds apart by the path: `/v1/chat/completions` (and every other LLM
+path) goes to the LLMs, `/v1/embeddings` to the embedding server, `/v1/audio/transcriptions` to STT and
+`/v1/audio/speech` and `/v1/audio/voices` to TTS. The streaming WebSockets are `/v1/audio/transcriptions/stream` and
+`/v1/audio/speech/stream`. `GET /v1/models` lists every model the key may use, each with a `type` (`llm`, `embed`,
+`stt`, `tts`; not an OpenAI field), and `?type=stt,tts` narrows it.
+
+Clients that fill a model menu from `/v1/models` (Open WebUI, say) would show every kind there, so give such a client
+a per-type base (`/llm/v1`, `/tts/v1`, ...), whose lists hold only that type (also with `type`), or a key that may only
+use that type: every model list holds only what the key may use. An LLM's own embeddings (llama-server's
+`/v1/embeddings`) are at `/llm/v1/embeddings`; `/v1/embeddings` is the embedding server's.
 
 Models load on their first request (nothing is preloaded, so the VRAM stays free until then) and unload after
 `ttl` seconds idle (`config.yaml`: 2 hours; the LLMs 4 hours, from `llm.yaml`). A model can set its own.
@@ -79,13 +92,13 @@ Footprints are learned: the peak VRAM and private RAM each model used while load
 Until a model has been measured, `footprints:` in `config.yaml` or, for LLMs, the size of its GGUF files plus its
 context is assumed. When something outside Memorize (a game) pushes the card past the ceiling, idle models are unloaded.
 
-## LLMs (port 1234)
+## LLMs (`/llm/v1`, or port 1234)
 
 Each LLM in `llm.yaml` (and `llm:` in `config.yaml`) is a `llama-server` that Memorize starts on a free local port.
 Unlike llama-swap, each LLM has its own slot: several stay loaded side by side when they fit, and the scheduler
 decides. The config reads like llama-swap's: `${name}` macros (top-level `macros:` or a model's own, also nested),
-a `cmd` string, `ttl`, `aliases`, `env`; `${PORT}` is the model's port. `llm.defaults` applies to every LLM
-(`cwd: C:\llama.cpp`, so `releases\...` paths resolve there). To re-import from a llama-swap config:
+a `cmd` string, `ttl`, `aliases`, `env`; `${PORT}` is the model's port. `llm.defaults` applies to every LLM.
+To re-import from a llama-swap config (then put `${llama_server}` and `${models}` back in, see Setup):
 
 ```powershell
 .venv\Scripts\python.exe tools\import_llama_swap.py C:\llama.cpp\releases\b11574-v264\swap\config.yaml --cwd C:\llama.cpp
@@ -94,16 +107,21 @@ a `cmd` string, `ttl`, `aliases`, `env`; `${PORT}` is the model's port. `llm.def
 Endpoints: everything llama-server offers (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`,
 `/completion`, `/apply-template`, `/tokenize`, ...). The model comes from the JSON body's `model`, a form field,
 `?model=`, or the path `/upstream/<model>/<path>` (llama-swap's direct route). Without one, the loaded LLM is used if
-exactly one is loaded, else `llm.default`. Also: `GET /v1/models` (the models the key may use, with `loaded`),
+exactly one is loaded, else `llm.default`. Also: `GET /v1/models` (the models the key may use, with `loaded`
+and `type`),
 `GET /running` and `GET /unload` (llama-swap's), `GET /health`. Token counts and speed come from each answer's
 `usage` and `timings` (streamed or not) and show in the web UI, per model and per key.
 
-## Embeddings (port 8100)
+## Embeddings (`/embed/v1`, or port 8100)
 
-sv-embed runs as a worker: `sv-embed` on the GPU, or `sv-embed-cpu` when there's no room. `/health` answers
-without loading it. The worker runs without its own key (`EMBED_API_KEY` is set empty); Memorize checks the client's.
+sv-embed runs as a worker: `sv-embed` on the GPU, or `sv-embed-cpu` when there's no room. Every path goes through to
+it: OpenAI's `POST /v1/embeddings` (text), its own `POST /embed` (text and images) and llama.cpp's `POST /embedding`
+(under `/embed` on 1236: `/embed/v1/embeddings`, `/embed/embed`, `/embed/embedding`). `GET /v1/models` lists the
+embedding models. `/health` answers without loading it. The worker runs without its own key (`EMBED_API_KEY` is set empty); Memorize checks the client's.
 
-## Speech endpoints (port 1236)
+## Speech endpoints (`/stt/v1`, `/tts/v1`)
+
+Each is under `/v1` too, see above.
 
 | Method | Path | Notes |
 |---|---|---|

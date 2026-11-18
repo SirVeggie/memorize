@@ -1,5 +1,7 @@
 """Fronts: the other ports Memorize answers on, in place of the servers it replaced, so clients keep their URLs.
 
+Each is also on the main port under /llm and /embed (and through /v1, see main.py).
+
   llm    (1234, llama-swap's old port) OpenAI-compatible API for the llama-server workers in the llm group. The model
          comes from the JSON body's "model", a form field, ?model=, or the path /upstream/<model>/...; without one, the
          loaded LLM (if exactly one is loaded), else llm.default. Also llama-swap's /running and /unload.
@@ -135,13 +137,28 @@ def upstream_path(path: str) -> str:
 
 
 def model_list(key: auth.Key) -> dict:
-    created = int(time.time())
     data = []
     for name, m in LLM.models.items():
         if key.allows("llm", name):
-            data.append({"id": name, "object": "model", "owned_by": "memorize", "created": created, "name": name,
-                         "description": m.description, "aliases": m.aliases, "loaded": LLM.is_loaded(name)})
+            data.append(model_entry("llm", name))
     return {"object": "list", "data": data}
+
+
+def model_entry(group: str, name: str) -> dict:
+    """An LLM or embedding model as /v1/models lists it. `type` isn't OpenAI's: it says which API serves the model."""
+    container = LLM if group == "llm" else EMBED
+    m = container.models[name]
+    return {"id": name, "object": "model", "owned_by": "memorize", "created": int(time.time()), "type": group,
+            "name": name, "description": m.description, "aliases": m.aliases, "loaded": container.is_loaded(name)}
+
+
+def embed_model_list(key: auth.Key) -> dict:
+    return {"object": "list", "data": [model_entry("embed", n) for n in EMBED.models if key.allows("embed", n)]}
+
+
+def route_path(request: Request) -> str:
+    """The path below where the front is mounted: /v1/chat/completions on 1234 and under /llm alike."""
+    return "/" + request.path_params.get("path", "")
 
 
 async def requested_model(request: Request, path: str, body: bytes) -> str | None:
@@ -162,8 +179,8 @@ async def requested_model(request: Request, path: str, body: bytes) -> str | Non
     return None
 
 
-async def llm_front(request: Request) -> Response:
-    path = request.url.path
+async def llm_front(request: Request, path: str | None = None) -> Response:
+    path = path or route_path(request)
     method = request.method
     try:
         if path == "/health":
@@ -212,8 +229,13 @@ async def llm_front(request: Request) -> Response:
 _embed_cfg = FRONTS_CFG.get("embed") or {}
 
 
-async def embed_front(request: Request) -> Response:
-    path = request.url.path
+async def embed_front(request: Request, path: str | None = None) -> Response:
+    path = path or route_path(request)
+    if path in ("/v1/models", "/models") and request.method == "GET":
+        try:
+            return JSONResponse(embed_model_list(auth.require(request, "embed")))
+        except HTTPException as e:
+            return front_error(e.status_code, str(e.detail), e.headers)
     loaded = bool(EMBED.loaded())
     if path == "/health" and not loaded:
         return JSONResponse({"status": "ok", "model_loaded": False, "memorize": "loads on the first request"})
