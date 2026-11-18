@@ -99,6 +99,9 @@ class ModelConfig:
     # read on every request so it can be edited without a restart.
     features: dict[str, Any] = field(default_factory=dict)
     guide: Path | None = None
+    # What a client may set besides text and voice: a JSON Schema object with UI hints (settings.py). Published in
+    # the model info and checked on every request; None = options pass unchecked.
+    settings: dict[str, Any] | None = None
     # Variants: `base` names another model whose worker this one shares (no reload when switching
     # between them); everything not set on the variant comes from the base. `post` names a post
     # processor from the config's `post:` section that the audio is run through (e.g. lavasr).
@@ -404,6 +407,7 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
                 sound_tags=[str(t).strip("[] ").lower() for t in (m.get("soundTags") or [])],
                 features=dict(m.get("features") or {}),
                 guide=(base / m["guide"]).resolve() if m.get("guide") else None,
+                settings=m.get("settings") or None,
                 base=m.get("base"),
                 post=m.get("post"),
                 keep_warm=bool(m.get("keepWarm", True)),

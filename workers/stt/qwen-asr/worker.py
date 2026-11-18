@@ -157,22 +157,33 @@ def pieces(x: np.ndarray) -> list[tuple[int, int]]:
 HEADER = re.compile(r"^\s*language\s+([^<\n]*?)\s*<asr_text>", re.IGNORECASE)
 
 
-def transcribe(x: np.ndarray, prompt: str | None) -> tuple[str, str | None]:
-    """Text and detected language of one piece."""
+# The languages Qwen3-ASR transcribes (its model card), by ISO 639 code, with the name its answer starts with
+# ("language English<asr_text>..."). A language hint starts the answer with that header, so the model goes on in it.
+LANGUAGES = {"en": "English", "zh": "Chinese", "yue": "Cantonese", "ar": "Arabic", "de": "German", "fr": "French",
+             "es": "Spanish", "pt": "Portuguese", "id": "Indonesian", "it": "Italian", "ko": "Korean", "ru": "Russian",
+             "th": "Thai", "vi": "Vietnamese", "ja": "Japanese", "tr": "Turkish", "hi": "Hindi", "ms": "Malay",
+             "nl": "Dutch", "sv": "Swedish", "da": "Danish", "fi": "Finnish", "pl": "Polish", "cs": "Czech",
+             "fil": "Filipino", "fa": "Persian", "el": "Greek", "hu": "Hungarian", "mk": "Macedonian", "ro": "Romanian"}
+
+
+def transcribe(x: np.ndarray, prompt: str | None, language: str | None = None) -> tuple[str, str | None]:
+    """Text and detected language of one piece. `language`: a name from LANGUAGES to transcribe in."""
     messages = []
     if prompt:  # context for names and terms
         messages.append({"role": "system", "content": prompt})
     messages.append({"role": "user", "content": [
         {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav_bytes(x)).decode(), "format": "wav"}}]})
+    if language:  # llama-server continues a final assistant message
+        messages.append({"role": "assistant", "content": f"language {language}<asr_text>"})
     with lock:
         r = client.post(f"{ENGINE}/v1/chat/completions", json={"messages": messages, "temperature": 0})
     if r.status_code != 200:
         raise HTTPException(502, f"qwen-asr: {r.text[:300]}")
     text = r.json()["choices"][0]["message"]["content"] or ""
     m = HEADER.match(text)
-    language = m.group(1).strip() if m else None
+    detected = m.group(1).strip() if m else language
     text = text[m.end():] if m else text.replace("<asr_text>", "")
-    return text.strip(), (language if language and language.lower() != "none" else None)
+    return text.strip(), (detected if detected and detected.lower() != "none" else None)
 
 
 # Warm up (first request otherwise pays for the CUDA graph setup)
@@ -195,6 +206,9 @@ def transcriptions(file: UploadFile = File(...), model: str = Form("qwen-asr-0.6
                    prompt: str | None = Form(None), temperature: float | None = Form(None)):
     if response_format not in ("json", "text", "verbose_json"):
         raise HTTPException(400, "response_format must be json, text or verbose_json")
+    code = (language or "").strip().lower().replace("_", "-").split("-")[0]
+    if code and code not in LANGUAGES:
+        raise HTTPException(400, f"language must be one of {', '.join(LANGUAGES)} (or empty to detect it)")
     try:
         x = decode_audio(file.file.read())
     except Exception as e:  # noqa: BLE001
@@ -202,7 +216,7 @@ def transcriptions(file: UploadFile = File(...), model: str = Form("qwen-asr-0.6
     t0 = time.monotonic()
     segments, texts, detected = [], [], None
     for i, (a, b) in enumerate(pieces(x)):
-        text, lang = transcribe(x[a:b], prompt)
+        text, lang = transcribe(x[a:b], prompt, LANGUAGES.get(code))
         detected = detected or lang
         if text:
             texts.append(text)

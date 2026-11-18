@@ -33,6 +33,11 @@
 #   splitAtStyles cut the text at style tags and [normal] in the middle of a chunk, for workers that apply a style
 #                 per generation (Zonos, VoxCPM2). Off for Chatterbox, which reads tags inline.
 #   freeFormStyles any bracketed text (up to 300 characters) is a style tag, not only styleTags.
+#   settings      what a client may set besides text and voice: a JSON Schema object whose properties are request
+#                 fields (speed, instructions, model options; for STT form fields and stream query parameters), with
+#                 x- hints for UIs (x-control, x-step, x-ends, x-unit, x-scale, x-group, x-advanced, x-order,
+#                 x-hidden, x-in). Published in /models; Memorize checks requests
+#                 against it (settings.py). Without it, model options pass through unchecked.
 # A group's `defaults:` apply to each of its models; `default:` is the model for requests that name none.
 # A request with no or an unknown "model" uses the default model's slot: its loaded model, else the default.
 
@@ -84,6 +89,12 @@ stt:
       aliases: [moonshine, whisper-1]
       guide: guides/moonshine.md
       features: &moonshine_features {languages: [en], live_stream: true, timestamps: true}
+      settings: &moonshine_settings
+        type: object
+        properties:
+          rate: {type: integer, title: Input sample rate, default: 16000, minimum: 8000, maximum: 48000, x-unit: Hz,
+                 description: "The sample rate of the PCM16 mono audio a live stream sends (a query parameter).",
+                 x-control: number, x-in: [stream], x-hidden: true}
       cwd: workers/stt/moonshine
       cmd: ["${python}", server.py]
       env:
@@ -95,6 +106,7 @@ stt:
       description: Moonshine small streaming (CPU, lighter)
       guide: guides/moonshine.md
       features: *moonshine_features
+      settings: *moonshine_settings
       cwd: workers/stt/moonshine
       cmd: ["${python}", server.py]
       env:
@@ -109,6 +121,52 @@ stt:
       fallback: moonshine-medium   # CPU, when there's no VRAM for it
       guide: guides/qwen-asr.md
       features: {languages: [multilingual], live_stream: false, timestamps: false}
+      settings:
+        type: object
+        properties:
+          language:
+            type: [string, "null"]
+            title: Language
+            default: null
+            description: "The language spoken. Empty detects it; set it when detection picks the wrong one (short or accented clips)."
+            x-control: select
+            x-in: [request]
+            x-order: 1
+            oneOf:
+              - {const: null, title: Detect automatically}
+              - {const: en, title: English}
+              - {const: zh, title: Chinese}
+              - {const: yue, title: Cantonese}
+              - {const: ar, title: Arabic}
+              - {const: de, title: German}
+              - {const: fr, title: French}
+              - {const: es, title: Spanish}
+              - {const: pt, title: Portuguese}
+              - {const: id, title: Indonesian}
+              - {const: it, title: Italian}
+              - {const: ko, title: Korean}
+              - {const: ru, title: Russian}
+              - {const: th, title: Thai}
+              - {const: vi, title: Vietnamese}
+              - {const: ja, title: Japanese}
+              - {const: tr, title: Turkish}
+              - {const: hi, title: Hindi}
+              - {const: ms, title: Malay}
+              - {const: nl, title: Dutch}
+              - {const: sv, title: Swedish}
+              - {const: da, title: Danish}
+              - {const: fi, title: Finnish}
+              - {const: pl, title: Polish}
+              - {const: cs, title: Czech}
+              - {const: fil, title: Filipino}
+              - {const: fa, title: Persian}
+              - {const: el, title: Greek}
+              - {const: hu, title: Hungarian}
+              - {const: mk, title: Macedonian}
+              - {const: ro, title: Romanian}
+          prompt: {type: string, title: Context, default: "", maxLength: 2000,
+                   description: "Names, terms and spellings that come up, so they're written right.",
+                   x-control: textarea, x-in: [request], x-order: 2}
       startTimeout: 120
       cwd: workers/stt/qwen-asr
       cmd: ["../../../${python}", worker.py]   # Memorize's own venv: fastapi, httpx, av
@@ -127,6 +185,11 @@ tts:
       guide: guides/kokoro.md
       features: &kokoro_features
         {languages: [en], speed: true, voice_cloning: false, voice_blending: true, tags: false, phoneme_overrides: true, options: []}
+      settings: &kokoro_settings
+        type: object
+        properties:
+          speed: {type: number, title: Speed, default: 1.0, minimum: 0.5, maximum: 2.0, x-step: 0.05,
+                  x-control: slider, x-unit: "×", x-ends: [Slower, Faster], x-group: Voice, x-order: 1}
       defaultVoice: af_heart
       # English only (a = US, b = UK; f/m = female/male). The worker also allows only these languages.
       voices: &kokoro_voices
@@ -148,6 +211,7 @@ tts:
       streaming: sentence
       guide: guides/kokoro.md
       features: *kokoro_features
+      settings: *kokoro_settings
       defaultVoice: af_heart
       voices: *kokoro_voices
       cwd: workers/tts/kokoro
@@ -163,6 +227,21 @@ tts:
       features:
         {languages: [en], speed: false, voice_cloning: true, voice_blending: false, tags: true, phoneme_overrides: false,
          options: [temperature, top_p, top_k, repetition_penalty]}
+      settings: &chatterbox_settings
+        type: object
+        properties:
+          temperature: {type: number, title: Temperature, default: 0.8, minimum: 0.05, maximum: 2.0, x-step: 0.05,
+                        description: "How much the delivery varies from take to take.",
+                        x-control: slider, x-ends: [Steady, Varied], x-group: Sampling, x-order: 1}
+          top_p: {type: number, title: Top P, default: 0.95, minimum: 0.05, maximum: 1.0, x-step: 0.01,
+                  description: "Samples only from the most likely tokens that together reach this probability.",
+                  x-control: slider, x-group: Sampling, x-advanced: true, x-order: 2}
+          top_k: {type: integer, title: Top K, default: 1000, minimum: 1, maximum: 2000,
+                  description: "Samples only from this many of the most likely tokens.",
+                  x-control: number, x-group: Sampling, x-advanced: true, x-order: 3}
+          repetition_penalty: {type: number, title: Repetition penalty, default: 1.2, minimum: 1.0, maximum: 2.0, x-step: 0.05,
+                               description: "Discourages repeating sounds; too high can garble words.",
+                               x-control: slider, x-group: Sampling, x-advanced: true, x-order: 4}
       defaultVoice: default
       voices: [default]                       # the built-in voice
       voicesDir: workers/tts/chatterbox/voices     # plus one voice per <name>.wav clip
@@ -187,6 +266,7 @@ tts:
       features:
         {languages: [en], speed: false, voice_cloning: true, voice_blending: false, tags: true, phoneme_overrides: false,
          options: [temperature, top_p, top_k, repetition_penalty]}
+      settings: *chatterbox_settings
       defaultVoice: default
       voices: [default]
       voicesDir: workers/tts/chatterbox/voices     # shared with chatterbox-nano
@@ -210,7 +290,142 @@ tts:
       guide: guides/zonos3.md
       features:
         {languages: [multilingual], speed: true, voice_cloning: true, voice_blending: false, tags: true, phoneme_overrides: false,
-         options: [language, seed, tag_strength, speaker_mode, controls, controls_cfg_scale, temperature]}
+         options: [language, seed, tag_strength, speaker_mode, controls, temperature]}
+      settings:
+        type: object
+        properties:
+          speed: {type: number, title: Speed, default: 1.0, minimum: 0.5, maximum: 2.0, x-step: 0.05,
+                  x-control: slider, x-unit: "×", x-ends: [Slower, Faster], x-group: Voice, x-order: 1}
+          language:
+            type: string
+            title: Language
+            default: en_us
+            description: "The language of the text (its pronunciation and number reading)."
+            x-control: select
+            x-group: Voice
+            x-order: 2
+            oneOf:
+                  - {const: en_us, title: US English}
+                  - {const: en_gb, title: UK English}
+                  - {const: fr_fr, title: French}
+                  - {const: de, title: German}
+                  - {const: es, title: Spanish}
+                  - {const: it, title: Italian}
+                  - {const: pt_br, title: Portuguese}
+                  - {const: ja, title: Japanese}
+                  - {const: cmn, title: Mandarin}
+                  - {const: ko, title: Korean}
+                  - {const: ar, title: Arabic}
+                  - {const: bn, title: Bengali}
+                  - {const: bg, title: Bulgarian}
+                  - {const: cs, title: Czech}
+                  - {const: da, title: Danish}
+                  - {const: nl, title: Dutch}
+                  - {const: fi, title: Finnish}
+                  - {const: ka, title: Georgian}
+                  - {const: el, title: Greek}
+                  - {const: gu, title: Gujarati}
+                  - {const: he, title: Hebrew}
+                  - {const: hi, title: Hindi}
+                  - {const: hu, title: Hungarian}
+                  - {const: id, title: Indonesian}
+                  - {const: kn, title: Kannada}
+                  - {const: ms, title: Malay}
+                  - {const: ml, title: Malayalam}
+                  - {const: mr, title: Marathi}
+                  - {const: "no", title: Norwegian}
+                  - {const: or, title: Odia}
+                  - {const: pl, title: Polish}
+                  - {const: pa, title: Punjabi}
+                  - {const: ro, title: Romanian}
+                  - {const: ru, title: Russian}
+                  - {const: sk, title: Slovak}
+                  - {const: sv, title: Swedish}
+                  - {const: tl, title: Tagalog}
+                  - {const: ta, title: Tamil}
+                  - {const: te, title: Telugu}
+                  - {const: th, title: Thai}
+                  - {const: tr, title: Turkish}
+                  - {const: uk, title: Ukrainian}
+                  - {const: ur, title: Urdu}
+                  - {const: vi, title: Vietnamese}
+          steering:
+            type: object
+            title: Steering
+            description: "Delivery and mood, with every voice. Style tags like [happy] add their own on top."
+            x-group: Steering
+            x-order: 3
+            properties:
+              projection: {type: number, title: "Projection", default: 0, minimum: -3, maximum: 4, x-step: 0.5,
+                          description: "Safe range −1.5 to 2. Whisper ×2 halves voicing; loud ×2 is about +7 dB.",
+                          x-control: slider, x-ends: [Whisper, Loud], x-group: Delivery, x-order: 1}
+              pace: {type: number, title: "Pace", default: 0, minimum: -3, maximum: 3, x-step: 0.5,
+                    description: "Safe range ±2. −1 is about ×1.45 longer, +2 ×0.63; fast is also louder and higher. Adds to speed.",
+                    x-control: slider, x-ends: [Slower, Faster], x-group: Delivery, x-order: 2}
+              chatty: {type: number, title: "Read ↔ chatty", default: 0, minimum: -5, maximum: 5, x-step: 0.5,
+                      description: "Safe range ±4. +4 sounds spontaneous (more hesitation, less enunciated); −4 careful reading.",
+                      x-control: slider, x-ends: [Read, Chatty], x-group: Delivery, x-order: 3}
+              hesitant: {type: number, title: "Hesitation", default: 0, minimum: -8, maximum: 20, x-step: 0.5,
+                        description: "Safe range −8 to 8. +8 adds pauses and blocks; +16 drops words.",
+                        x-control: slider, x-ends: [Fluent, Hesitant], x-group: Delivery, x-order: 4}
+              lively: {type: number, title: "Liveliness", default: 0, minimum: -16, maximum: 16, x-step: 0.5,
+                      description: "Safe range ±8. +8 widens the pitch range, higher and slower.",
+                      x-control: slider, x-ends: [Flat, Lively], x-group: Delivery, x-order: 5}
+              valence: {type: number, title: "Valence", default: 0, minimum: -6, maximum: 6, x-step: 0.5,
+                       description: "Safe range ±4.",
+                       x-control: slider, x-ends: [Negative, Positive], x-group: Mood, x-order: 6}
+              arousal: {type: number, title: "Arousal", default: 0, minimum: -6, maximum: 6, x-step: 0.5,
+                       description: "Safe range ±4.",
+                       x-control: slider, x-ends: [Calm, Excited], x-group: Mood, x-order: 7}
+              angry: {type: number, title: "Angry", default: 0, minimum: 0, maximum: 6, x-step: 0.5,
+                     description: "Safe up to 4.",
+                     x-control: slider, x-ends: [None, Strong], x-group: Mood, x-order: 8}
+              happy: {type: number, title: "Happy", default: 0, minimum: 0, maximum: 6, x-step: 0.5,
+                     description: "Safe up to 4.",
+                     x-control: slider, x-ends: [None, Strong], x-group: Mood, x-order: 9}
+              sad: {type: number, title: "Sad", default: 0, minimum: 0, maximum: 8, x-step: 0.5,
+                   description: "Safe up to 6.",
+                   x-control: slider, x-ends: [None, Strong], x-group: Mood, x-order: 10}
+              calm: {type: number, title: "Calm", default: 0, minimum: 0, maximum: 8, x-step: 0.5,
+                    description: "Safe up to 6.",
+                    x-control: slider, x-ends: [None, Strong], x-group: Mood, x-order: 11}
+              scared: {type: number, title: "Scared", default: 0, minimum: 0, maximum: 14, x-step: 0.5,
+                      description: "Safe up to 12.",
+                      x-control: slider, x-ends: [None, Strong], x-group: Mood, x-order: 12}
+              confused: {type: number, title: "Confused", default: 0, minimum: 0, maximum: 4, x-step: 0.5,
+                        description: "Safe up to 3.",
+                        x-control: slider, x-ends: [None, Strong], x-group: Mood, x-order: 13}
+          tag_strength: {type: number, title: Tag strength, default: 1.0, minimum: 0, maximum: 3, x-step: 0.1,
+                         description: "Scales how strongly style tags like [happy] steer the voice.",
+                         x-control: slider, x-ends: [Off, Strong], x-group: Steering, x-order: 4}
+          speaker_mode:
+            type: [string, "null"]
+            title: Speaker mode
+            default: null
+            description: "Built-in voices only (cloned clips always use the embedding). Reference codes sound closest to the voice; the embedding lets steering and tags act more strongly."
+            x-control: segmented
+            x-group: Voice
+            x-advanced: true
+            x-order: 5
+            oneOf:
+              - {const: null, title: Default}
+              - {const: reference, title: Reference codes}
+              - {const: embedding, title: Embedding}
+          seed: {type: [integer, "null"], title: Seed, default: null, minimum: 0, maximum: 4294967295,
+                 description: "The same seed, text and settings give the same audio. Empty: a new take each time.",
+                 x-control: number, x-group: Sampling, x-advanced: true, x-order: 6}
+          temperature: {type: number, title: Temperature, default: 0.75, minimum: 0.1, maximum: 1.5, x-step: 0.05,
+                        x-control: slider, x-ends: [Steady, Varied], x-group: Sampling, x-advanced: true, x-order: 7}
+          top_p: {type: number, title: Top P, default: 0.69, minimum: 0.05, maximum: 1.0, x-step: 0.01,
+                  x-control: slider, x-group: Sampling, x-advanced: true, x-order: 8}
+          repetition_penalty: {type: number, title: Repetition penalty, default: 2.4, minimum: 1.0, maximum: 4.0, x-step: 0.1,
+                               x-control: slider, x-group: Sampling, x-advanced: true, x-order: 9}
+          text_normalization: {type: boolean, title: Read numbers and abbreviations, default: true,
+                               description: "Spells out numbers, dates and abbreviations before speaking.",
+                               x-control: toggle, x-group: Voice, x-advanced: true, x-order: 10}
+          controls: {type: object, title: Raw controls, additionalProperties: {type: number},
+                     description: "Zonos steering doses by direction, e.g. {\"delivery.tempo\": 2} (GET /v2/controls of the engine). For scripts; steering covers the useful ones.",
+                     x-hidden: true}
       defaultVoice: savannah
       voices: [savannah, wyatt, imogen, rupert, cillian, jett, morgana, sakura, thaddeus, willow]
       voicesDir: workers/tts/zonos3/voices     # plus one cloned voice per <name>.wav
@@ -241,6 +456,38 @@ tts:
         {languages: [multilingual], speed: false, voice_cloning: true, voice_design: true, voice_blending: false, tags: true,
          free_form_tags: true, phoneme_overrides: false,
          options: [cfg_value, inference_timesteps, normalize, styled_prompt, chain]}
+      settings:
+        type: object
+        properties:
+          instructions: {type: string, title: Voice description, default: "", maxLength: 300,
+                         description: "Describe a voice to design one (e.g. a warm, low female voice, slightly husky), or a delivery for a cloned voice.",
+                         x-control: textarea, x-group: Voice, x-order: 1}
+          cfg_value: {type: number, title: Guidance, default: 2.0, minimum: 1.0, maximum: 3.0, x-step: 0.1,
+                      description: "How closely it follows the text and voice prompt; higher is stricter but can sound forced.",
+                      x-control: slider, x-ends: [Looser, Stricter], x-group: Quality, x-order: 2}
+          inference_timesteps: {type: integer, title: Quality steps, default: 10, minimum: 4, maximum: 30,
+                                description: "More steps sound finer and take longer.",
+                                x-control: slider, x-ends: [Faster, Finer], x-group: Quality, x-order: 3}
+          normalize: {type: boolean, title: Read numbers and abbreviations, default: false,
+                      description: "Spells out numbers, dates and abbreviations before speaking.",
+                      x-control: toggle, x-group: Quality, x-order: 4}
+          chain: {type: boolean, title: Continuous voice, default: true,
+                  description: "Each sentence continues from the previous one, so the voice and intonation carry on.",
+                  x-control: toggle, x-group: Style tags, x-advanced: true, x-order: 5}
+          styled_prompt:
+            type: string
+            title: Style tag prompting
+            default: context
+            description: "How a sentence with a style tag like [happy] is prompted: a trade-off between how much the style shows and how smoothly the voice carries on."
+            x-control: select
+            x-group: Style tags
+            x-advanced: true
+            x-order: 6
+            oneOf:
+              - {const: clip, title: "Clip only (strongest style, voice shifts most)"}
+              - {const: context, title: "Clip and previous sentence (balanced)"}
+              - {const: previous, title: "Continue from previous (smoothest, style barely shows)"}
+              - {const: full, title: "Full transcript (style mostly ignored)"}
       # The worker turns any [tag] into a style description, "(tag)", for the text after it (workers/tts/voxcpm/worker.py).
       # freeFormStyles: any bracketed text (up to 300 chars) is a style tag, carried over and split on like listed ones.
       # The list is what /tts/v1/models shows as examples.

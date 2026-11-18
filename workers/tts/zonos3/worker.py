@@ -73,6 +73,52 @@ TAG_CONTROLS: dict[str, dict[str, float]] = {
 }
 TAG = re.compile(r"\[([A-Za-z][A-Za-z ]*)\](?!\()")
 
+# Steering sliders (option "steering", e.g. {"pace": 1, "happy": 3}; Memorize publishes them in the model's settings)
+# -> controls. From Zonos' own UI table (repo/studio/src/fixtures/controls.json "ui"): a slider's negative side uses
+# its first set of directions and the positive side its second, each times the slider's distance from 0. Only
+# hidden-space sets, which work with every voice.
+STEERING: dict[str, tuple[dict[str, float], dict[str, float]]] = {
+    "projection": ({"delivery.whisper": 1}, {"delivery.loud": 1}),
+    "pace": ({"delivery.tempo": -1}, {"delivery.tempo": 1}),
+    "chatty": ({"delivery.conversational": -1}, {"delivery.conversational": 1}),
+    "hesitant": ({"disfluency.disfluent": -1}, {"disfluency.disfluent": 1}),
+    "lively": ({"expressive.expressive": -1}, {"expressive.expressive": 1}),
+    "valence": ({"mood.valence": -1}, {"mood.valence": 1}),
+    "arousal": ({"mood.arousal": -1}, {"mood.arousal": 1}),
+    "angry": ({}, {"emotions.angry": 1}),
+    "happy": ({}, {"emotions.happy": 1}),
+    "sad": ({}, {"emotions.sad": 1}),
+    "calm": ({}, {"emotions.serene": 1}),
+    "scared": ({}, {"emotions.scared": 1}),
+    "confused": ({}, {"emotions.confused": 1}),
+}
+
+
+def steering_controls(values: object) -> dict[str, float]:
+    if not values:
+        return {}
+    if not isinstance(values, dict):
+        raise HTTPException(400, "steering must be an object like {\"pace\": 1, \"happy\": 3}")
+    out: dict[str, float] = {}
+    for name, value in values.items():
+        if name not in STEERING:
+            raise HTTPException(400, f"unknown steering control '{name}'; use {', '.join(STEERING)}")
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"steering.{name} must be a number") from None
+        for direction, factor in STEERING[name][v > 0].items():
+            out[direction] = out.get(direction, 0.0) + factor * abs(v)
+    return out
+
+
+def add_controls(*parts: dict | None) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for part in parts:
+        for direction, dose in (part or {}).items():
+            out[direction] = out.get(direction, 0.0) + dose
+    return out
+
 
 def tag_controls(text: str) -> tuple[str, dict[str, float]]:
     """The text without known style tags, and the controls of the last one."""
@@ -172,7 +218,7 @@ while True:
 
 # "Savannah en American F 1" -> savannah
 BUILTIN = {s["label"].split()[0].lower(): s["id"] for s in client.get(f"{ENGINE}/v2/speakers").json()["speakers"]}
-STEERING = bool(client.get(f"{ENGINE}/v2/capabilities").json().get("steering", {}).get("enabled", True))
+STEER_ENGINE = bool(client.get(f"{ENGINE}/v2/capabilities").json().get("steering", {}).get("enabled", True))
 
 
 def clone_voices() -> dict[str, Path]:
@@ -213,17 +259,21 @@ def speaker_fields(name: str | None) -> dict:
 def start(text: str, voice: dict, speed: float, options: dict) -> httpx.Response | None:
     """Sends one chunk to the engine. Returns its open streaming response (None for a chunk that was only tags);
     an engine error (e.g. a clip it cannot read) is raised here, before any audio was sent."""
-    request = {k: v for k, v in options.items() if k in OPTION_KEYS}
+    request = {k: v for k, v in options.items() if k in OPTION_KEYS and v is not None}
     text, controls = tag_controls(text)
     if not text:
         return None
-    if controls and STEERING:  # a tag's controls go on top of the client's own
+    steer = steering_controls(options.get("steering"))
+    if steer and not STEER_ENGINE:
+        raise HTTPException(400, "this Zonos engine has no steering bundle, so steering is unavailable")
+    if steer:  # the sliders add to the client's raw controls
+        request["controls"] = add_controls(request.get("controls"), steer)
+    if controls and STEER_ENGINE:  # a tag's controls add on top
         try:
             strength = float(options.get("tag_strength", 1.0))
         except (TypeError, ValueError):
             raise HTTPException(400, "tag_strength must be a number") from None
-        controls = {k: v * strength for k, v in controls.items()}
-        request["controls"] = {**(request.get("controls") or {}), **controls}
+        request["controls"] = add_controls(request.get("controls"), {k: v * strength for k, v in controls.items()})
     if abs(speed - 1.0) > 0.01:
         rate = NORMAL_RATE * min(max(speed, 0.5), 2.0)
         request["condition_values"] = {**(request.get("condition_values") or {}), "speaking_rate": rate}
@@ -261,7 +311,7 @@ for text in ("Ready when you are.", "This longer sentence warms up the model, so
     for _ in synth(text, speaker_fields(None), 1.0, {}):
         pass
 print(f"[zonos3] engine on {BACKEND} ready in {time.monotonic() - started:.1f}s, {len(BUILTIN)} voices + "
-      f"{len(clone_voices())} cloned, steering={'on' if STEERING else 'off'}", flush=True)
+      f"{len(clone_voices())} cloned, steering={'on' if STEER_ENGINE else 'off'}", flush=True)
 
 app = FastAPI(title="ZONOS3-Mini worker")
 

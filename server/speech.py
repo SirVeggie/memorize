@@ -31,10 +31,26 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 import auth
+import settings
 from core import (POST, SCHED, STREAMING_MODES, STT, TTS, Category, Group, ModelConfig, Worker, WorkerError,
                   admit_model, client, log, note_failure, record)
+from settings import SettingError
 
 router = APIRouter()
+
+STT_FIELDS = ("file", "model", "response_format")  # an upload's own fields, not settings
+# OpenAI's other transcription fields: models whose settings don't list them ignore them
+STT_STANDARD = ("language", "prompt", "temperature", "timestamp_granularities", "timestamp_granularities[]", "stream",
+                "chunking_strategy", "include", "include[]", "rate")
+
+
+def check_settings(name: str, schema: dict | None, values: dict,
+                   standard: tuple[str, ...] = settings.STANDARD) -> dict:
+    """`values` checked against model `name`'s settings (settings.check), as a 400 naming the setting."""
+    try:
+        return settings.check(name, schema, values, standard)
+    except SettingError as e:
+        raise HTTPException(400, str(e), headers={"X-Memorize-Setting": e.setting}) from None
 
 # --------------------------------------------------------------------------- #
 # Text chunking and audio encoding for TTS
@@ -381,6 +397,7 @@ def model_entry(cat: Category, m: ModelConfig) -> dict:
         "type": cat.name,  # not OpenAI's: which API serves the model (stt, tts)
         "features": m.features,
         "has_guide": m.guide is not None and m.guide.is_file(),
+        "settings": m.settings,  # JSON Schema of what a client may set, with x- UI hints (settings.py)
         # models in one slot swap; other slots stay loaded alongside
         "slot": cat.slot_of[m.name].name if isinstance(cat, Group) else cat.name,
     }
@@ -438,9 +455,11 @@ async def transcriptions(request: Request) -> Response:
     body = await request.body()
     form = await request.form()
     requested = form.get("model")
+    fields = {k: v for k, v in form.multi_items() if isinstance(v, str) and k not in STT_FIELDS}
     await form.close()
     name = STT.resolve(requested if isinstance(requested, str) else None)
     key = auth.require(request, "stt", name)
+    check_settings(name, STT.models[name].settings, fields, STT_STANDARD)
     t0 = time.monotonic()
     size = f"{len(body) / 1024:.0f} KB upload"
     async with STT.use(name) as w:
@@ -478,6 +497,11 @@ async def stt_stream(ws: WebSocket) -> None:
         await ws.close(code=4401 if e.status_code == 401 else 4403, reason=str(e.detail)[:120])
         return
     params = {k: v for k, v in ws.query_params.items() if k not in ("token", "model")}
+    try:
+        settings.check(name, STT.models[name].settings, params, STT_STANDARD)
+    except settings.SettingError as e:
+        await ws.close(code=4400, reason=str(e)[:120])
+        return
     sent = 0  # audio bytes passed on, for the stats
     try:
         async with STT.use(name) as w:
@@ -615,8 +639,13 @@ async def speech(req: SpeechRequest, request: Request) -> Response:
     chunks = carry_styles(CHUNKERS[cfg.streaming](req.input), Styles.of(cfg), cfg.split_at_styles)
     if not chunks:  # e.g. the input was only "[normal]"
         raise HTTPException(400, "input is empty")
-    payload = {"chunks": chunks, "voice": req.voice, "speed": req.speed, "instructions": req.instructions,
-               "options": req.model_extra or {}}
+    given = dict(req.model_extra or {})
+    for f in settings.STANDARD:
+        if f in req.model_fields_set:
+            given[f] = getattr(req, f)
+    options = check_settings(name, cfg.settings, given)
+    payload = {"chunks": chunks, "voice": req.voice, "speed": options.pop("speed", req.speed),
+               "instructions": options.pop("instructions", req.instructions), "options": options}
 
     stack = contextlib.AsyncExitStack()
     w: Worker | None = None
@@ -728,8 +757,10 @@ class Turn:
         self.task: asyncio.Task | None = None
 
 
-def apply_settings(settings: dict, data: dict) -> str | None:
-    """Update settings from a config message or query parameters. Returns an error, if any."""
+def apply_settings(settings: dict, data: dict) -> dict | None:
+    """Update settings from a config message or query parameters. Returns an error message, if any (then nothing
+    changes). Model options are checked against the model's settings; when the message switches models, options
+    carried over from earlier messages that the new model doesn't take are dropped (the config echo shows what's left)."""
     new = {**settings, "options": dict(settings["options"])}
     for key, value in data.items():
         if key in ("type", "token"):
@@ -738,10 +769,10 @@ def apply_settings(settings: dict, data: dict) -> str | None:
             try:
                 new["speed"] = float(value)
             except (TypeError, ValueError):
-                return "speed must be a number"
+                return {"message": "speed must be a number", "setting": "speed"}
         elif key == "response_format":
             if str(value).lower() not in MEDIA_TYPES:
-                return f"response_format must be one of {', '.join(MEDIA_TYPES)}"
+                return {"message": f"response_format must be one of {', '.join(MEDIA_TYPES)}", "setting": "response_format"}
             new["response_format"] = str(value).lower()
         elif key in SETTINGS:
             new[key] = None if value in (None, "") else str(value)
@@ -749,9 +780,31 @@ def apply_settings(settings: dict, data: dict) -> str | None:
             new["options"].update(value)
         else:
             new["options"][key] = value  # model options such as temperature, like extra fields on /speech
+    try:
+        name = TTS.resolve(new["model"])
+    except HTTPException:
+        name = None
+    if name is not None:
+        schema = TTS.models[name].settings
+        if schema and "model" in data and new["model"] != settings["model"]:
+            props = schema.get("properties") or {}
+            given = set(data) | set(data.get("options") or {})
+            new["options"] = {k: v for k, v in new["options"].items() if k in props or k in given}
+        try:
+            stream_options(name, new)
+        except SettingError as e:
+            return {"message": str(e), "setting": e.setting}
     settings.clear()
     settings.update(new)
     return None
+
+
+def stream_options(name: str, s: dict) -> dict:
+    """A stream's speed, instructions and options for `name`, checked against its settings."""
+    given = {**s["options"], "speed": s["speed"]}
+    if s["instructions"] is not None:
+        given["instructions"] = s["instructions"]
+    return settings.check(name, TTS.models[name].settings, given)
 
 
 async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None:
@@ -793,7 +846,9 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
             await ws.send_json({"type": "done", "turn": turn.n})
             turn.finished = True
             return
-        payload = {"voice": s["voice"], "speed": s["speed"], "instructions": s["instructions"], "options": s["options"]}
+        options = stream_options(name, s)  # the model may differ from the one the config was checked for
+        payload = {"voice": s["voice"], "speed": options.pop("speed", s["speed"]),
+                   "instructions": options.pop("instructions", s["instructions"]), "options": options}
         async with contextlib.AsyncExitStack() as stack:
             w = await stack.enter_async_context(TTS.use(name))
 
@@ -869,7 +924,8 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
             record(name, "ws turn", False, t0, ready, audio_s=samples / rate, size=f"{chars} chars",
                    error=message, key=turn.key)
         with contextlib.suppress(Exception):
-            await ws.send_json({"type": "error", "turn": turn.n, "message": message})
+            extra = {"setting": e.setting} if isinstance(e, SettingError) else {}
+            await ws.send_json({"type": "error", "turn": turn.n, "message": message, **extra})
             await ws.send_json({"type": "done", "turn": turn.n, "error": True})
     turn.finished = True
 
@@ -888,7 +944,7 @@ async def tts_stream(ws: WebSocket) -> None:
     await ws.accept()
     error = apply_settings(settings, dict(ws.query_params))
     if error:
-        await ws.send_json({"type": "error", "message": error})
+        await ws.send_json({"type": "error", **error})
     await ws.send_json({"type": "ready"})
 
     turns: list[Turn] = []  # started and not yet finished, in order
@@ -929,7 +985,7 @@ async def tts_stream(ws: WebSocket) -> None:
             kind = data.get("type")
             if kind == "config":
                 error = apply_settings(settings, data)
-                await ws.send_json({"type": "error", "message": error} if error else
+                await ws.send_json({"type": "error", **error} if error else
                                    {"type": "config", **{k: settings[k] for k in SETTINGS}, "options": settings["options"]})
             elif kind == "text":
                 if current is None:
