@@ -347,10 +347,24 @@
     } catch (e) { fail(e); }
   }
 
+  // Admin areas and their levels, lowest first (the server sends the same in /admin/keys as "levels").
+  const ADMIN = [
+    ["stats", "Stats", { none: "None", included: "Included", all: "All" }],
+    ["models", "Model control", { none: "None", included: "Included", all: "All" }],
+    ["keys", "Keys & password", { none: "None", read: "Read + delete", write: "Write" }],
+  ];
+  function adminOf(k) {
+    const a = k.admin;
+    if (a === true) return { stats: "all", models: "all", keys: "write" };
+    return Object.fromEntries(ADMIN.map(([area]) => [area, (a && a[area]) || "none"]));
+  }
+
   function accessChips(k) {
     const on = GROUPS.filter((g) => k.access[g]);
+    const admin = Object.entries(adminOf(k)).filter(([, v]) => v !== "none");
     return on.map((g) => `<span class="chip ghost">${GROUP_SHORT[g]}${k.access[g].includes("*") ? "" : ` · ${k.access[g].length}`}</span>`).join("") +
-      (k.admin ? '<span class="chip ghost warn">admin</span>' : "") + (on.length || k.admin ? "" : '<span class="chip ghost bad">no access</span>');
+      admin.map(([area, v]) => `<span class="chip ghost ${v === "write" || v === "all" ? "warn" : ""}">${area} · ${v}</span>`).join("") +
+      (on.length || admin.length ? "" : '<span class="chip ghost bad">no access</span>');
   }
 
   function renderKeyList() {
@@ -365,8 +379,8 @@
     selected = id;
     newSecret = null;
     const k = keys.find((x) => x.id === id);
-    draft = k ? { name: k.name, access: JSON.parse(JSON.stringify(k.access)), admin: k.admin } : null;
-    if (id === "new") draft = { name: "", access: {}, admin: false };
+    draft = k ? { name: k.name, access: JSON.parse(JSON.stringify(k.access)), admin: adminOf(k) } : null;
+    if (id === "new") draft = { name: "", access: {}, admin: adminOf({}) };
     renderKeyList(); renderEditor(); renderKeyStats();
   }
   $("keylist").onclick = (e) => { const r = e.target.closest(".keyrow"); if (r) select(r.dataset.key); };
@@ -375,7 +389,7 @@
   function changed() {
     if (selected === "new") return true;
     const k = keys.find((x) => x.id === selected);
-    return k && draft && (k.name !== draft.name || k.admin !== draft.admin || JSON.stringify(k.access) !== JSON.stringify(draft.access));
+    return k && draft && (k.name !== draft.name || JSON.stringify(adminOf(k)) !== JSON.stringify(draft.admin) || JSON.stringify(k.access) !== JSON.stringify(draft.access));
   }
 
   function renderEditor() {
@@ -398,9 +412,9 @@
       ${newSecret ? `<div class="notice info" style="flex-direction:column"><span>Copy the key now; it isn't shown again.</span>
         <div class="secret"><input class="input mono" id="secret" readonly value="${esc(newSecret)}"><button class="btn" id="copy-secret">${ICON_COPY}Copy</button></div></div>` : ""}
       <div class="field"><label for="key-name">Name</label><input class="input" id="key-name" value="${esc(draft.name)}" placeholder="e.g. Voice assistant"></div>
-      <div class="field"><label>Access</label><div class="access">${GROUPS.map(groupRow).join("")}
-        <div class="opt"><span>Admin <span class="sub">this web UI's API, including keys</span></span>
-          <label class="pill"><input type="checkbox" id="key-admin" ${draft.admin ? "checked" : ""}><span class="pill-track"><span class="pill-knob"></span></span></label></div></div></div>
+      <div class="field"><label>Access</label><div class="access">${GROUPS.map(groupRow).join("")}</div></div>
+      <div class="field"><label>Admin <span class="sub">· “Included” means the models this key may use</span></label><div class="access">${ADMIN.map(([area, label, levels]) => `<div class="opt"><span>${label}</span>
+        <div class="seg">${Object.entries(levels).map(([v, text]) => `<button class="seg-btn ${draft.admin[area] === v ? "on" : ""}" data-admin="${area}" data-v="${v}">${text}</button>`).join("")}</div></div>`).join("")}</div></div>
       <div class="row"><button class="btn btn-primary" id="key-save" ${changed() ? "" : "disabled"}>${isNew ? "Create key" : "Save"}</button>
         ${!isNew ? `<span class="sub">created ${new Date(k.created * 1000).toLocaleDateString()} · ${esc(k.prefix)}…</span>` : ""}</div>`;
   }
@@ -411,13 +425,14 @@
   $("key-editor").addEventListener("change", (e) => {
     const g = e.target.dataset && e.target.dataset.group;
     if (g) { if (e.target.checked) draft.access[g] = ["*"]; else delete draft.access[g]; renderEditor(); }
-    if (e.target.id === "key-admin") { draft.admin = e.target.checked; refreshSave(); }
   });
   let armed = null;
   $("key-editor").addEventListener("click", async (e) => {
     const scope = e.target.closest("[data-scope]");
     const pick = e.target.closest("[data-pick]");
     if (scope) { draft.access[scope.dataset.scope] = scope.dataset.v === "all" ? ["*"] : []; renderEditor(); return; }
+    const level = e.target.closest("[data-admin]");
+    if (level) { draft.admin[level.dataset.admin] = level.dataset.v; renderEditor(); return; }
     if (pick) {
       const list = draft.access[pick.dataset.pick].filter((x) => x !== "*");
       const m = pick.dataset.model;

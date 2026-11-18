@@ -13,7 +13,7 @@ from pydantic import BaseModel
 import auth
 import scheduler
 from core import (ALL_CATEGORIES, CATEGORIES, LOAD_LOCK, POST, RAW_CONFIG, RECENT, SCHED, SERVER, Category,
-                  ModelConfig, admit_model, evict, log, measure_units, model_loaded, stats, warm_set)
+                  ModelConfig, admit_model, evict, group_of, log, measure_units, model_loaded, stats, warm_set)
 from machine import GPU, process_tree, psutil, ram_of
 
 router = APIRouter()
@@ -98,7 +98,7 @@ def auth_logout(request: Request) -> Response:
 
 @router.post("/auth/password")
 def auth_password(body: Password, request: Request) -> Response:
-    auth.require_admin(request)
+    auth.require_admin(request, "keys", "write")
     if not auth.LOGIN.verify(body.password):
         raise HTTPException(401, "the current password is wrong")
     auth.LOGIN.set_password(body.new_password or "")  # logs out every session, then this one logs back in
@@ -141,19 +141,31 @@ def model_status(cat: Category, m: ModelConfig, gpu: dict[str, Any]) -> dict[str
     return item
 
 
-async def scheduler_status(gpu: dict[str, Any]) -> dict[str, Any]:
+def visible(p: auth.Principal, area: str = "stats"):
+    """A test for which models `p` sees in `area` (stats: everything shown; models: what it may control)."""
+    return lambda name: p.covers(area, group_of(name), name)
+
+
+async def scheduler_status(gpu: dict[str, Any], sees) -> dict[str, Any]:
+    """The budget, sets and decisions, limited to the models `sees` allows. Memory of models it doesn't see counts as
+    other apps' use, and sets with none of its models are left out."""
     now = time.monotonic()
     units, _ = await measure_units(fresh=False)
+    units = [u for u in units if sees(u.name)]
     used = gpu.get("used") or 0
     ours = sum(u.vram for u in units)
     sets = []
     for s in sorted(SCHED.sets.values(), key=lambda s: -s.priority):
         members = []
         for i, alts in enumerate(s.members):
-            loaded = next((a for a in alts if "*" not in a and model_loaded(a)), None)
+            loaded = next((a for a in alts if "*" not in a and model_loaded(a) and sees(a)), None)
             if loaded is None:
                 loaded = next((u.name for u in units if any(scheduler.fnmatch.fnmatchcase(u.name, a) for a in alts)), None)
-            members.append({"alternatives": alts, "optional": i in s.optional, "loaded": loaded})
+            members.append({"alternatives": [a for a in alts if "*" in a or sees(a)], "optional": i in s.optional,
+                            "loaded": loaded})
+        if not any(sees(n) for g in CATEGORIES.values() for n in g.models if s.contains(n)):
+            continue
+        members = [m for m in members if m["alternatives"]]
         sets.append({"name": s.name, "priority": s.priority, "state": SCHED.set_state(s, now), "pinned": s.name in SCHED.pinned,
                      "on_full": s.on_full, "live": s.live, "warm": s.warm, "description": s.description, "members": members,
                      "ceiling": s.vram_ceiling})
@@ -162,29 +174,42 @@ async def scheduler_status(gpu: dict[str, Any]) -> dict[str, Any]:
                    "free": SCHED.vram_ceiling - used, "ram_reserve": SCHED.ram_reserve,
                    "units": [{"name": u.name, "slot": u.slot, "vram": u.vram, "ram": u.ram, "inflight": u.inflight,
                               "rank": SCHED.rank(u.name, now)[0], "protected": SCHED.rank(u.name, now)[1]} for u in units]},
-        "sets": sets, "decisions": list(SCHED.decisions)[:80], "loading": LOAD_LOCK.locked(),
+        "sets": sets, "decisions": [d for d in list(SCHED.decisions)[:80] if sees(d["model"])],
+        "loading": LOAD_LOCK.locked(),
     }
 
 
 @router.get("/admin/status")
 async def admin_status(request: Request) -> dict:
-    auth.require_admin(request)
+    """Everything the web UI shows. A key with stats "included" sees only the models it may use, their requests (other
+    keys' names hidden) and decisions; system memory and GPU totals are shown either way."""
+    p = auth.require_admin(request, "stats", "included")
+    sees = visible(p)
     gpu = await GPU.read()
     groups = []
     for group in CATEGORIES.values():
-        models = [model_status(group.slot_of[n], m, gpu) for n, m in group.models.items()]
+        models = [model_status(group.slot_of[n], m, gpu) for n, m in group.models.items() if sees(n)]
         groups.append({"group": group.name, "default": group.default, "models": models})
     groups.append({"group": "post", "default": None,
-                   "models": [model_status(cat, m, gpu) for cat in POST.values() for m in cat.models.values()]})
-    mine = [p for c in ALL_CATEGORIES if c.current is not None and c.current.alive() for p in process_tree(c.current.proc.pid)]
+                   "models": [model_status(cat, m, gpu) for cat in POST.values() for m in cat.models.values() if sees(m.name)]})
+    mine = [pid for c in ALL_CATEGORIES if c.current is not None and c.current.alive() and sees(c.current.name)
+            for pid in process_tree(c.current.proc.pid)]
     system: dict[str, Any] = {"gpu": {k: v for k, v in gpu.items() if k != "per_pid"}}
     system["gpu"]["memorize"] = sum(gpu.get("per_pid", {}).get(p, 0) for p in mine) if gpu.get("per_pid") else None
     if psutil is not None:
         vm = psutil.virtual_memory()
         system["ram"] = {"total": vm.total, "used": vm.total - vm.available, "memorize": ram_of([os.getpid(), *mine])}
         system["cpu"] = psutil.cpu_percent(interval=None)
-    return {"system": system, "groups": groups, "recent": list(RECENT)[:100], "config_ttl": RAW_CONFIG.get("ttl", 0),
-            "scheduler": await scheduler_status(gpu)}
+    recent = [r for r in list(RECENT)[:100] if sees(r["model"])]
+    if p.level("stats") != "all":
+        recent = [r | {"key": r["key"] if r["key"] == p.key.name else ("another key" if r["key"] else None)} for r in recent]
+    return {"system": system, "groups": groups, "recent": recent, "config_ttl": RAW_CONFIG.get("ttl", 0),
+            "scheduler": await scheduler_status(gpu, sees), "access": access_of(p)}
+
+
+def access_of(p: auth.Principal) -> dict[str, Any]:
+    """What the caller may do, so a client can hide what it can't use."""
+    return {"who": p.who, "admin": {area: p.level(area) for area in auth.ADMIN_LEVELS}}
 
 
 # ---- models and sets -------------------------------------------------------- #
@@ -193,22 +218,29 @@ class AdminModel(BaseModel):
     ttl: float | None = None  # idle seconds before unloading; 0 = never; None = the model's configured ttl
 
 
-def admin_category(model: str) -> tuple[Category, str]:
+def admin_category(model: str, p: auth.Principal) -> tuple[Category, str]:
+    """The slot serving `model`, if `p` may control it (model control "all", or "included" and the key may use it)."""
     for group in CATEGORIES.values():
         name = group.lookup.get(model.lower())
         if name is not None:
-            return group.slot_of[name], name
-    if model in POST:
-        return POST[model], model
-    raise HTTPException(404, f"unknown model '{model}'")
+            cat = group.slot_of[name]
+            break
+    else:
+        if model not in POST:
+            raise HTTPException(404, f"unknown model '{model}'")
+        cat, name = POST[model], model
+    if not p.covers("models", group_of(name), name):
+        raise HTTPException(403, f"this key may not control {name}")
+    return cat, name
 
 
 @router.post("/admin/load")
 async def admin_load(body: AdminModel, request: Request) -> dict:
     """Start loading a model (in the background; the status shows "loading") and optionally set its idle timer.
     It goes through the scheduler like any request: it may evict others, or be refused (shown in the decision log)."""
-    who = auth.require_admin(request)
-    cat, name = admin_category(body.model)
+    p = auth.require_admin(request, "models", "included")
+    who = p.who
+    cat, name = admin_category(body.model, p)
 
     async def load() -> None:
         try:
@@ -225,19 +257,19 @@ async def admin_load(body: AdminModel, request: Request) -> dict:
 
 @router.post("/admin/unload")
 async def admin_unload(body: AdminModel, request: Request) -> dict:
-    who = auth.require_admin(request)
-    cat, name = admin_category(body.model)
+    p = auth.require_admin(request, "models", "included")
+    cat, name = admin_category(body.model, p)
     if cat.is_loaded(name):
         await cat.unload()
-        SCHED.log("unloaded", cat.worker_name(name), f"from the {who}")
+        SCHED.log("unloaded", cat.worker_name(name), f"from the {p.who}")
     return {"unloaded": cat.worker_name(name)}
 
 
 @router.post("/admin/ttl")
 async def admin_ttl(body: AdminModel, request: Request) -> dict:
     """Change the idle timer of a loaded model (until it unloads; the next load uses the configured ttl)."""
-    auth.require_admin(request)
-    cat, name = admin_category(body.model)
+    p = auth.require_admin(request, "models", "included")
+    cat, name = admin_category(body.model, p)
     if not cat.is_loaded(name) or cat.current is None:
         raise HTTPException(409, f"{name} is not loaded")
     cat.current.ttl = cat.current.cfg.ttl if body.ttl is None else max(0.0, body.ttl)
@@ -253,8 +285,9 @@ class AdminSet(BaseModel):
 @router.post("/admin/sets")
 async def admin_sets(body: AdminSet, request: Request) -> dict:
     """Pin a set (it counts as in use, so lower priorities can't evict it, and its members load now, evicting what
-    they may) or release it (unpinned; its members unload unless another set in use needs them)."""
-    who = auth.require_admin(request)
+    they may) or release it (unpinned; its members unload unless another set in use needs them). Sets reach beyond any
+    one key's models, so this needs model control "all"."""
+    who = auth.require_admin(request, "models", "all").who
     s = SCHED.sets.get(body.name)
     if s is None:
         raise HTTPException(404, f"unknown set '{body.name}'")
@@ -279,28 +312,30 @@ async def admin_sets(body: AdminSet, request: Request) -> dict:
 class NewKey(BaseModel):
     name: str
     access: dict[str, Any] = {}
-    admin: bool = False
+    admin: dict[str, str] | bool | None = None  # area -> level (auth.ADMIN_LEVELS); true/false = all or nothing
 
 
 class KeyChange(BaseModel):
     name: str | None = None
     access: dict[str, Any] | None = None
-    admin: bool | None = None
+    admin: dict[str, str] | bool | None = None
     disabled: bool | None = None
     reset_stats: bool | None = None
 
 
 @router.get("/admin/keys")
 def admin_keys(request: Request) -> dict:
-    auth.require_admin(request)
+    """Keys and their usage (key control "read" or more), with the model catalog and the admin levels for the editor."""
+    p = auth.require_admin(request, "keys", "read")
     catalog = {g: [{"name": n, "description": m.description} for n, m in group.models.items()]
                for g, group in CATEGORIES.items()}
-    return {"keys": [k.public() for k in sorted(auth.KEYS.keys.values(), key=lambda k: k.created)], "models": catalog}
+    return {"keys": [k.public() for k in sorted(auth.KEYS.keys.values(), key=lambda k: k.created)], "models": catalog,
+            "levels": auth.ADMIN_LEVELS, "access": access_of(p)}
 
 
 @router.post("/admin/keys")
 def admin_key_create(body: NewKey, request: Request) -> dict:
-    who = auth.require_admin(request)
+    who = auth.require_admin(request, "keys", "write").who
     secret, key = auth.KEYS.create(body.name, body.access, body.admin)
     log(f"API key '{key.name}' created from the {who}")
     return {"secret": secret, "key": key.public()}
@@ -308,13 +343,13 @@ def admin_key_create(body: NewKey, request: Request) -> dict:
 
 @router.post("/admin/keys/{key_id}")
 def admin_key_update(key_id: str, body: KeyChange, request: Request) -> dict:
-    auth.require_admin(request)
+    auth.require_admin(request, "keys", "write")
     return {"key": auth.KEYS.update(key_id, body.model_dump(exclude_none=True)).public()}
 
 
 @router.delete("/admin/keys/{key_id}")
 def admin_key_delete(key_id: str, request: Request) -> dict:
-    who = auth.require_admin(request)
+    who = auth.require_admin(request, "keys", "read").who  # read + delete
     name = auth.KEYS.get(key_id).name
     auth.KEYS.delete(key_id)
     log(f"API key '{name}' deleted from the {who}")

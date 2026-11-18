@@ -45,7 +45,7 @@ Five wrong passwords from one address lock it out for 10 minutes. Sessions last 
   real-time factor and audio for speech; tokens in and out, tokens per second and first token for LLMs). Load with a
   custom idle timer, unload, or change a loaded model's timer. Unloaded LLMs show their expected VRAM (`~`).
 - **API keys**: create keys and pick what each may use: per group (STT, TTS, LLM, embeddings) all models or a chosen
-  few, and admin (the API this UI uses, including key management). A new key is shown once. Keys can be disabled,
+  few, and admin levels for three areas (below). A new key is shown once. Keys can be disabled,
   renamed, re-scoped or deleted, and each shows its usage: requests, errors, tokens, audio, per model and per day.
 - **Activity**: recent requests (with the key that made them) and every scheduler decision.
 
@@ -118,11 +118,18 @@ without loading it. The worker runs without its own key (`EMBED_API_KEY` is set 
 | POST | `/tts/v1/audio/speech` | OpenAI JSON: `model`, `input`, `voice`, `response_format` (mp3, opus, aac, flac, wav, pcm), `speed`, `stream`. |
 | WS | `/tts/v1/stream?model=...&response_format=...` | Text in as it arrives (LLM tokens), audio out while text is still coming. See below. |
 
-Admin API (session cookie from the web UI, or a key with admin access): `GET /admin/status`;
-`POST /admin/load {"model", "ttl"}` (loads in the background through the scheduler; `ttl` in seconds, 0 = never);
-`POST /admin/unload {"model"}`; `POST /admin/ttl {"model", "ttl"}`; `POST /admin/sets {"name", "active"}`;
-`GET /admin/keys`, `POST /admin/keys {"name", "access", "admin"}`, `POST /admin/keys/{id}` (changes, or
-`"reset_stats": true`), `DELETE /admin/keys/{id}`. `access` maps groups to model lists: `{"llm": ["*"], "tts": ["kokoro"]}`.
+Admin API: the web UI's session may do everything; a key needs the admin level for the area. "Included" means the
+models the key may use (post processors count with any TTS access).
+
+| Area | Levels | Allows |
+|---|---|---|
+| `stats` | none / included / all | `GET /admin/status`, `GET /running`. With included: only those models, their requests (other keys' names hidden), decisions and sets. |
+| `models` | none / included / all | `POST /admin/load {"model", "ttl"}` (in the background through the scheduler; `ttl` in seconds, 0 = never), `POST /admin/unload {"model"}`, `POST /admin/ttl {"model", "ttl"}`, `POST /unload`. `POST /admin/sets {"name", "active"}` needs all. |
+| `keys` | none / read / write | read: `GET /admin/keys`, `DELETE /admin/keys/{id}`. write: also `POST /admin/keys {"name", "access", "admin"}`, `POST /admin/keys/{id}` (changes, or `"reset_stats": true`) and changing the password. |
+
+`access` maps groups to model lists: `{"llm": ["*"], "tts": ["kokoro"]}`; `admin` maps areas to levels:
+`{"stats": "included", "models": "none", "keys": "read"}` (`true` = all of it). A key with keys write can create a key
+with any access, so give it only to keys you'd trust with the web UI.
 
 Picking a model: the `model` field (form, JSON, or `?model=` on the WebSocket). A missing or unknown name uses the
 loaded model, else the group's default. Each response names the model that answered in `X-Model`.

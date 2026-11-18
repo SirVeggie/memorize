@@ -1,8 +1,13 @@
 """Access: API keys for clients and a password login for the web UI.
 
 API keys are created in the web UI. Each one says which groups (stt, tts, llm, embed) it may use, optionally limited to
-some models, and whether it may use the admin API (what the web UI does). Only a hash of each key is stored
-(state/keys.json, with its usage stats); the key itself is shown once, when it is created.
+some models, and how much of the admin API (what the web UI does) it may use, in three areas (ADMIN_LEVELS):
+  stats   none | included | all    status, stats, recent requests and decisions: of the key's own models, or all
+  models  none | included | all    load, unload and idle timers: of the key's own models, or all (and pin sets)
+  keys    none | read | write      read: list keys and their usage, delete keys. write: also create and change keys,
+                                   and change the web UI password (with the current one)
+"Included" models are the ones the key may use (its access). Only a hash of each key is stored (state/keys.json, with
+its usage stats); the key itself is shown once, when it is created.
 
 The web UI logs in with a password (state/login.json holds its scrypt hash and the open sessions). The first password
 can only be set from this machine itself (a direct connection to localhost, not through the reverse proxy), or with
@@ -50,6 +55,29 @@ def new_stats() -> dict[str, Any]:
     return {"requests": 0, "errors": 0, "tokens_in": 0, "tokens_out": 0, "audio_s": 0.0, "models": {}, "days": {}}
 
 
+ADMIN_LEVELS = {"stats": ("none", "included", "all"), "models": ("none", "included", "all"), "keys": ("none", "read", "write")}
+NO_ADMIN = {area: levels[0] for area, levels in ADMIN_LEVELS.items()}
+FULL_ADMIN = {area: levels[-1] for area, levels in ADMIN_LEVELS.items()}
+
+
+def clean_admin(value: Any) -> dict[str, str]:
+    """Admin levels per area. true/false (the old on/off flag) means everything or nothing."""
+    if isinstance(value, bool) or value is None:
+        return dict(FULL_ADMIN if value else NO_ADMIN)
+    out = dict(NO_ADMIN)
+    for area, level in (value or {}).items():
+        if area not in ADMIN_LEVELS or level not in ADMIN_LEVELS[area]:
+            raise HTTPException(400, f"admin.{area} must be one of {', '.join(ADMIN_LEVELS.get(area, ()))}"
+                                if area in ADMIN_LEVELS else f"unknown admin area '{area}'; use {', '.join(ADMIN_LEVELS)}")
+        out[area] = level
+    return out
+
+
+def at_least(area: str, level: str, need: str) -> bool:
+    order = ADMIN_LEVELS[area]
+    return order.index(level) >= order.index(need)
+
+
 @dataclass
 class Key:
     id: str
@@ -58,7 +86,7 @@ class Key:
     hash: str
     created: float
     access: dict[str, list[str]] = field(default_factory=dict)  # group -> model patterns ("*" = all); missing = none
-    admin: bool = False
+    admin: dict[str, str] = field(default_factory=lambda: dict(NO_ADMIN))  # area -> level, see ADMIN_LEVELS
     disabled: bool = False
     last_used: float | None = None
     last_ip: str | None = None
@@ -82,6 +110,7 @@ class KeyStore:
         self.keys: dict[str, Key] = {}
         for item in _read(path, {"keys": []}).get("keys", []):
             item["stats"] = {**new_stats(), **(item.get("stats") or {})}
+            item["admin"] = clean_admin(item.get("admin"))  # keys from before the levels had admin: true/false
             key = Key(**item)
             self.keys[key.id] = key
         self.by_hash = {k.hash: k for k in self.keys.values()}
@@ -109,13 +138,13 @@ class KeyStore:
                 out[group] = models
         return out
 
-    def create(self, name: str, access: dict[str, Any], admin: bool = False, secret: str | None = None) -> tuple[str, Key]:
+    def create(self, name: str, access: dict[str, Any], admin: Any = None, secret: str | None = None) -> tuple[str, Key]:
         """A new key. `secret` keeps an existing key (when importing one clients already use)."""
         secret = secret or "sk-mem-" + secrets.token_urlsafe(24)
         if digest(secret) in self.by_hash:
             raise HTTPException(409, "that key exists already")
         key = Key(id=secrets.token_hex(4), name=name.strip() or "Unnamed key", prefix=secret[:10], hash=digest(secret),
-                  created=time.time(), access=self.clean_access(access), admin=bool(admin))
+                  created=time.time(), access=self.clean_access(access), admin=clean_admin(admin))
         self.keys[key.id] = key
         self.by_hash[key.hash] = key
         self.save()
@@ -132,9 +161,10 @@ class KeyStore:
             key.name = str(changes["name"]).strip() or key.name
         if changes.get("access") is not None:
             key.access = self.clean_access(changes["access"])
-        for flag in ("admin", "disabled"):
-            if changes.get(flag) is not None:
-                setattr(key, flag, bool(changes[flag]))
+        if changes.get("admin") is not None:
+            key.admin = clean_admin(changes["admin"])
+        if changes.get("disabled") is not None:
+            key.disabled = bool(changes["disabled"])
         if changes.get("reset_stats"):
             key.stats = new_stats()
         self.save()
@@ -293,20 +323,44 @@ def session_of(request: Request) -> str | None:
     return request.headers.get(SESSION_HEADER) or request.cookies.get(COOKIE)
 
 
-def require_admin(request: Request) -> str:
-    """The web UI (a logged-in session) or an API key with admin access. Returns who it is, for the log.
+@dataclass
+class Principal:
+    """Who is calling the admin API: the web UI (everything) or an API key (its admin levels)."""
+    who: str
+    key: Key | None = None
+
+    def level(self, area: str) -> str:
+        return ADMIN_LEVELS[area][-1] if self.key is None else self.key.admin.get(area, "none")
+
+    def covers(self, area: str, group: str | None, model: str) -> bool:
+        """May this caller see (stats) or control (models) `model`? With "included", only models its key may use;
+        post processors count as included with any TTS access."""
+        level = self.level(area)
+        if level == "all":
+            return True
+        if level != "included" or self.key is None:
+            return False
+        return self.key.allows("tts") if group == "post" else bool(group) and self.key.allows(group, model)
+
+
+def require_admin(request: Request, area: str, need: str) -> Principal:
+    """The web UI (a logged-in session) or an API key whose admin level in `area` is at least `need`.
     Changes made with the session cookie must carry the X-Memorize header, which other sites can't send (CSRF)."""
     token = token_of(request)
     if token:
         key = KEYS.find(token)
-        if key is None or key.disabled or not key.admin:
-            raise HTTPException(401 if key is None else 403, "this key has no admin access")
+        if key is None:
+            raise HTTPException(401, "Invalid or missing API key", headers={"WWW-Authenticate": "Bearer"})
+        if key.disabled:
+            raise HTTPException(403, "this key is disabled")
+        if not at_least(area, key.admin.get(area, "none"), need):
+            raise HTTPException(403, f"this key's admin access to {area} isn't enough (needs {need})")
         key.last_used, key.last_ip = time.time(), client_ip(request)
-        return f"key {key.name}"
+        return Principal(f"key {key.name}", key)
     if LOGIN.valid(request.headers.get(SESSION_HEADER)):  # a header other sites can't set: no CSRF check needed
-        return "web UI"
+        return Principal("web UI")
     if LOGIN.valid(request.cookies.get(COOKIE)):
         if request.method not in ("GET", "HEAD") and request.headers.get("x-memorize") != "1":
             raise HTTPException(403, "missing X-Memorize header")
-        return "web UI"
+        return Principal("web UI")
     raise HTTPException(401, "log in first")

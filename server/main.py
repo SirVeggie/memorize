@@ -63,7 +63,7 @@ def health() -> dict:
 
 @app.get("/running")
 def running(request: Request) -> dict:
-    auth.require_admin(request)
+    p = auth.require_admin(request, "stats", "included")
     now = time.monotonic()
     return {
         "keep_warm": {"enabled": core.WARM_ENABLED, "active": now < core.warm_until,
@@ -77,16 +77,18 @@ def running(request: Request) -> dict:
             "idle_s": round(now - cat.current.last_used, 1),
             "uptime_s": round(now - cat.current.started_at, 1) if cat.current.started_at else 0,
         }
-        for cat in ALL_CATEGORIES if cat.current is not None
+        for cat in ALL_CATEGORIES
+        if cat.current is not None and p.covers("stats", core.group_of(cat.current.name), cat.current.name)
     }
 
 
 @app.post("/unload")
 async def unload(request: Request, category: str | None = None) -> dict:
-    auth.require_admin(request)
+    p = auth.require_admin(request, "models", "included")  # only the models this caller may control
     for cat in ALL_CATEGORIES:  # "stt" also unloads the stt slots ("stt:<slot>"); "stt:<slot>" just that one
         if category is None or cat.name == category or cat.name.split(":")[0] == category:
-            await cat.unload()
+            if cat.current is not None and p.covers("models", core.group_of(cat.current.name), cat.current.name):
+                await cat.unload()
     return health()
 
 
