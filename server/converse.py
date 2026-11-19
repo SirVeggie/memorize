@@ -42,7 +42,7 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 import auth
 import settings
 import speech
-from core import LLM, RAW_CONFIG, SCHED, STT, TTS, WorkerError, client, log, note_activity, note_failure, record
+from core import LLM, POST, RAW_CONFIG, SCHED, STT, TTS, WorkerError, client, log, note_activity, note_failure, record
 from settings import SettingError
 
 router = APIRouter()
@@ -75,6 +75,9 @@ DEFAULTS: dict[str, Any] = {
     "stt": None, "llm": None, "tts": None,  # None: converse.<type> in config.yaml, else the group's default
     "voice": None, "speed": 1.0, "instructions": None,  # TTS voice, speed and (VoxCPM2) voice description
     "tts_options": {}, "stt_options": {}, "llm_options": {},
+    # A post processor for the TTS audio (config.yaml's post:, e.g. lavasr); None: the model's own (the -clean
+    # variants have one), "none": none
+    "post": None,
     "system": None,  # the LLM's instructions; None = INSTRUCTIONS
     "expressive": False,  # tell the LLM about the TTS model's style tags
     "rate": RATE,  # sample rate of the microphone audio the client sends
@@ -407,8 +410,12 @@ class Session:
         """Is the client (probably) playing our audio, or about to?"""
         return self.sending is not None or time.monotonic() < self.play_until or not self.segments.empty()
 
+    def post(self) -> str | None:
+        p = self.cfg["post"]
+        return TTS.models[self.tts].post if p is None else None if p == "none" else p
+
     def clip_key(self, text: str) -> tuple:
-        return (self.tts, self.cfg["voice"], self.cfg["speed"], self.cfg["instructions"],
+        return (self.tts, self.post(), self.cfg["voice"], self.cfg["speed"], self.cfg["instructions"],
                 json.dumps(self.cfg["tts_options"], sort_keys=True), self.cfg["out_rate"], text)
 
     # ---- models ----
@@ -516,8 +523,8 @@ class Session:
 
             stream: AsyncIterator[bytes] = chained()
             rate = state["rate"]
-            if cfg.post:
-                stream, rate = await speech.post_process(cfg.post, stream, rate, stack)
+            if self.post():
+                stream, rate = await speech.post_process(self.post(), stream, rate, stack)
             res = Resampler(rate, int(self.cfg["out_rate"]))
             async for b in stream:
                 sink(res(b))
@@ -967,6 +974,8 @@ def apply_config(cfg: dict, data: dict) -> dict:
             raise SettingError(k, f"{k} must be {'float' if k == 'speech_db' else type(d).__name__}, not {v!r}") from None
         new[k] = None if v == "" else v
     stt, _, tts = resolve(new)
+    if new["post"] not in (None, "none") and new["post"] not in POST:
+        raise SettingError("post", f"unknown post processor '{new['post']}'; there are: none, {', '.join(POST)}")
     speech.stream_options(tts, {"model": tts, "voice": new["voice"], "speed": new["speed"], "response_format": "pcm",
                                 "instructions": new["instructions"], "options": dict(new["tts_options"])})
     settings.check(stt, STT.models[stt].settings,

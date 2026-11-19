@@ -75,6 +75,7 @@
       <div class="field"><label for="voice">Voice</label><div class="with-btn"><select class="select" id="voice"></select><button class="icon-btn" id="tts-cog" type="button" aria-label="Voice model settings" hidden><span class="icon"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/><circle cx="8" cy="8" r="4.3"/></svg></span></button></div></div>
       <div class="tts-set" id="tts-set" hidden></div>
       <div class="opts">
+        <label class="opt"><span>Clean up the voice (LavaSR)</span><span class="pill"><input type="checkbox" id="lavasr"><span class="pill-track"><span class="pill-knob"></span></span></span></label>
         <label class="opt"><span>Start replies during pauses</span><span class="pill"><input type="checkbox" id="speculate" checked><span class="pill-track"><span class="pill-knob"></span></span></span></label>
         <label class="opt"><span>Fillers while it thinks</span><span class="pill"><input type="checkbox" id="fillers" checked><span class="pill-track"><span class="pill-knob"></span></span></span></label>
         <label class="opt"><span>Backchannel while I talk</span><span class="pill"><input type="checkbox" id="backchannel"><span class="pill-track"><span class="pill-knob"></span></span></span></label>
@@ -98,7 +99,7 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const store = { get(k) { try { return localStorage.getItem("memorize-talk:" + k); } catch { return null; } },
                   set(k, v) { try { localStorage.setItem("memorize-talk:" + k, v); } catch {} } };
-  const FIELDS = ["key", "mic", "stt", "language", "gate", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf",
+  const FIELDS = ["key", "mic", "stt", "language", "gate", "lavasr", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf",
                   "expressive", "end_ms", "end_ms_long", "min_sound_ms", "filler_gap_ms", "system"];
   const val = (id) => $(id).type === "checkbox" ? $(id).checked : $(id).value;
   for (const id of FIELDS) {
@@ -260,7 +261,7 @@
   }
 
   // ---- audio out: Web Audio, pause = suspend (keeps what's queued) ----
-  let playCtx = null, nextAt = 0, sources = [], outRate = 24000;
+  let playCtx = null, nextAt = 0, sources = [], outRate = 48000;  // VoxCPM2 and LavaSR make 48 kHz: keep it
   function play(buf) {
     if (!playCtx) return;
     const s16 = new Int16Array(buf), f = new Float32Array(s16.length);
@@ -308,9 +309,10 @@
     mute.gain.value = 0;
     micCtx.createMediaStreamSource(stream).connect(tap);
     tap.connect(mute).connect(micCtx.destination);  // Chromium only runs nodes that lead to the output
-    const q = new URLSearchParams({ token: key, rate: String(micCtx.sampleRate), out_rate: "24000" });
+    const q = new URLSearchParams({ token: key, rate: String(micCtx.sampleRate), out_rate: String(outRate) });
     if (!$("language-field").hidden && $("language").value) q.set("language", $("language").value);
     if (store.get("speech_db")) q.set("speech_db", store.get("speech_db"));
+    if ($("lavasr").checked) q.set("post", "lavasr");  // off: the model's own (the -clean models keep theirs)
     for (const id of ["stt", "llm", "tts", "voice", "gate", "speculate", "fillers", "backchannel", "barge_in", "deaf", "expressive", "end_ms", "end_ms_long", "min_sound_ms", "filler_gap_ms", "system"]) {
       const v = val(id);
       if (v !== "" && v != null) q.set(id, String(v));

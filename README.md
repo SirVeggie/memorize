@@ -230,7 +230,8 @@ What it does to answer sooner (`server/converse.py`):
 - **Keep-warm** holds the GPU clocks up for the whole conversation (see below).
 
 Settings, as query parameters (`?token=...&voice=narrator&end_ms=500`) or `{"type":"config", ...}`: `stt`, `llm`,
-`tts`, `voice`, `speed`, `instructions` (the TTS voice description), `tts_options`, `stt_options`, `llm_options`
+`tts`, `voice`, `speed`, `instructions` (the TTS voice description), `post` (a post processor for the voice, e.g. `lavasr`;
+`none` for none; default: the model's own), `tts_options`, `stt_options`, `llm_options`
 (objects; as JSON text in a query), `system` (the LLM's instructions), `expressive`, `language` (a hint for the STT
 model, e.g. `en`; empty detects it), `rate` (the microphone's sample rate, default 16000), `out_rate` (the audio sent
 back, default 24000), `vad_db` (10), `gate` (true), `gate_db` (18), `speech_db` (see below), `end_ms` (600), `end_ms_long`
