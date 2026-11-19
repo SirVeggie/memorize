@@ -153,20 +153,25 @@ class Worker:
         log(f"starting {cfg.category}:{self.name} on port {self.port}")
         started = time.monotonic()
         self.proc = machine.spawn(cmd, cfg.cwd, env)
-        deadline = started + cfg.start_timeout
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError(f"{self.name} exited with code {self.proc.returncode} while starting")
-            with contextlib.suppress(httpx.HTTPError):
-                r = await client.get(self.base + cfg.health, timeout=2)
-                if r.status_code == 200:
-                    self.started_at = time.monotonic()
-                    self.load_s = self.started_at - started
-                    log(f"{self.name} ready in {self.load_s:.1f}s")
-                    return
-            await asyncio.sleep(0.25)
-        await self.stop()
-        raise RuntimeError(f"{self.name} did not become healthy within {cfg.start_timeout:.0f}s")
+        try:
+            deadline = started + cfg.start_timeout
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f"{self.name} exited with code {self.proc.returncode} while starting")
+                with contextlib.suppress(httpx.HTTPError):
+                    r = await client.get(self.base + cfg.health, timeout=2)
+                    if r.status_code == 200:
+                        self.started_at = time.monotonic()
+                        self.load_s = self.started_at - started
+                        log(f"{self.name} ready in {self.load_s:.1f}s")
+                        return
+                await asyncio.sleep(0.25)
+            raise RuntimeError(f"{self.name} did not become healthy within {cfg.start_timeout:.0f}s")
+        except BaseException as e:  # also a cancelled request: a half-started worker must not outlive it
+            if isinstance(e, asyncio.CancelledError):
+                log(f"{self.name}: load cancelled")
+            await asyncio.shield(self.stop())
+            raise
 
     async def stop(self) -> None:
         if self.proc is None:
