@@ -42,7 +42,7 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 import auth
 import settings
 import speech
-from core import LLM, POST, RAW_CONFIG, SCHED, STT, TTS, WorkerError, client, log, note_activity, note_failure, record
+from core import LLM, RAW_CONFIG, SCHED, STT, TTS, WorkerError, client, log, note_activity, note_failure, record
 from settings import SettingError
 
 router = APIRouter()
@@ -75,7 +75,8 @@ DEFAULTS: dict[str, Any] = {
     "stt": None, "llm": None, "tts": None,  # None: converse.<type> in config.yaml, else the group's default
     "voice": None, "speed": 1.0, "instructions": None,  # TTS voice, speed and (VoxCPM2) voice description
     "tts_options": {}, "stt_options": {}, "llm_options": {},
-    # A post processor for the TTS audio (config.yaml's post:, e.g. lavasr); None: the model's own (the -clean
+    # Post processing for the TTS audio (speech.check_post): "lavasr" upsamples models under 44.1 kHz, "lavasr:rebuild"
+    # regenerates the top end of any model's audio, "lavasr:denoise" also denoises; None: the model's own (the -clean
     # variants have one), "none": none
     "post": None,
     "system": None,  # the LLM's instructions; None = INSTRUCTIONS
@@ -411,8 +412,7 @@ class Session:
         return self.sending is not None or time.monotonic() < self.play_until or not self.segments.empty()
 
     def post(self) -> str | None:
-        p = self.cfg["post"]
-        return TTS.models[self.tts].post if p is None else None if p == "none" else p
+        return speech.post_of(TTS.models[self.tts].post, self.cfg["post"])
 
     def clip_key(self, text: str) -> tuple:
         return (self.tts, self.post(), self.cfg["voice"], self.cfg["speed"], self.cfg["instructions"],
@@ -974,8 +974,7 @@ def apply_config(cfg: dict, data: dict) -> dict:
             raise SettingError(k, f"{k} must be {'float' if k == 'speech_db' else type(d).__name__}, not {v!r}") from None
         new[k] = None if v == "" else v
     stt, _, tts = resolve(new)
-    if new["post"] not in (None, "none") and new["post"] not in POST:
-        raise SettingError("post", f"unknown post processor '{new['post']}'; there are: none, {', '.join(POST)}")
+    speech.check_post(new["post"])
     speech.stream_options(tts, {"model": tts, "voice": new["voice"], "speed": new["speed"], "response_format": "pcm",
                                 "instructions": new["instructions"], "options": dict(new["tts_options"])})
     settings.check(stt, STT.models[stt].settings,

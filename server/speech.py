@@ -566,6 +566,7 @@ class SpeechRequest(BaseModel):
     speed: float = 1.0
     stream: bool = False
     instructions: str | None = None  # voice/style description (OpenAI field); used by models that support it
+    post: str | None = None  # post processing (check_post): None = the model's own, "none", "lavasr", "lavasr:rebuild", ...
 
 
 @router.get("/tts/v1/audio/voices")
@@ -574,6 +575,7 @@ async def voices(request: Request, model: str | None = None) -> Response:
     """Voices of a model, from config.yaml, so asking does not load the model.
     No model = the loaded model (else the default). An unknown model name is a 404."""
     auth.require(request, "tts")
+    model = split_model(model)[0]
     if model:
         name = TTS.lookup.get(model.lower())
         if name is None:
@@ -593,14 +595,53 @@ async def voices(request: Request, model: str | None = None) -> Response:
     return JSONResponse({"voices": names, "default": default}, headers={"X-Model": name})
 
 
+# A request's `post` setting: none, a post processor (lavasr), or one with a mode (lavasr:rebuild, lavasr:denoise).
+# lavasr upsamples models under 44.1 kHz and passes the rest through; rebuild makes LavaSR regenerate everything above
+# 8 kHz from 16 kHz audio, for any model (a clean-up pass); denoise also runs its denoiser first.
+POST_MODES = {"": "", "rebuild": "&mode=rebuild", "denoise": "&mode=rebuild&denoise=1"}
+
+
+def check_post(value: str | None) -> None:
+    """Raises SettingError for a `post` value that isn't none, a post processor or one with a known mode."""
+    if value in (None, "", "none"):
+        return
+    name, _, mode = value.partition(":")
+    if name not in POST or mode not in POST_MODES:
+        choices = ", ".join(f"{p}{':' + m if m else ''}" for p in POST for m in POST_MODES)
+        raise SettingError("post", f"post must be none or one of {choices}, not '{value}'")
+
+
+# The same choice as a model-name suffix, for clients that can only pick a model (e.g. Scribe's scribe.audio.speak):
+# "voxcpm2+rebuild" is voxcpm2 with post "lavasr:rebuild".
+POST_SUFFIXES = {"none": "none", "lavasr": "lavasr", "upsample": "lavasr", "rebuild": "lavasr:rebuild",
+                 "denoise": "lavasr:denoise"}
+
+
+def split_model(model: str | None) -> tuple[str | None, str | None]:
+    """"voxcpm2+rebuild" -> ("voxcpm2", "lavasr:rebuild"); a name without a known suffix is returned as is."""
+    if model and "+" in model:
+        base, _, suffix = model.rpartition("+")
+        if suffix.lower() in POST_SUFFIXES:
+            return base or None, POST_SUFFIXES[suffix.lower()]
+    return model, None
+
+
+def post_of(model_post: str | None, requested: str | None) -> str | None:
+    """The post processing to run: the request's choice ("none" for none), else the model's own (-clean variants)."""
+    if requested in (None, ""):
+        return model_post
+    return None if requested == "none" else requested
+
+
 async def post_process(name: str, source, rate: int, stack: contextlib.AsyncExitStack):
-    """Run streamed int16 PCM through post processor `name` (a worker with WS /process).
-    Returns the processed stream and its sample rate. The worker stays loaded next to the TTS model."""
+    """Run streamed int16 PCM through post processor `name` (a worker with WS /process; "lavasr:rebuild" picks a
+    mode). Returns the processed stream and its sample rate. The worker stays loaded next to the TTS model."""
+    name, _, mode = name.partition(":")
     if not POST[name].is_loaded(name):
         await admit_model(POST[name], name, fallbacks=False)
     worker = await stack.enter_async_context(POST[name].use(name))
     ws = await stack.enter_async_context(
-        websockets.connect(f"ws://127.0.0.1:{worker.port}/process?rate={rate}", max_size=None))
+        websockets.connect(f"ws://127.0.0.1:{worker.port}/process?rate={rate}{POST_MODES[mode]}", max_size=None))
     ready = json.loads(await ws.recv())
 
     async def feed() -> None:
@@ -638,6 +679,12 @@ async def speech(req: SpeechRequest, request: Request) -> Response:
         raise HTTPException(400, f"response_format must be one of {', '.join(MEDIA_TYPES)}")
     if not req.input.strip():
         raise HTTPException(400, "input is empty")
+    req.model, suffix = split_model(req.model)
+    req.post = req.post or suffix
+    try:
+        check_post(req.post)
+    except SettingError as e:
+        raise HTTPException(400, str(e)) from None
 
     t0 = time.monotonic()
     name = TTS.resolve(req.model)
@@ -668,8 +715,9 @@ async def speech(req: SpeechRequest, request: Request) -> Response:
             raise HTTPException(upstream.status_code, detail)
         rate = int(upstream.headers.get("x-sample-rate", "24000"))
         source = upstream.aiter_bytes()
-        if cfg.post:
-            source, rate = await post_process(cfg.post, source, rate, stack)
+        post = post_of(cfg.post, req.post)
+        if post:
+            source, rate = await post_process(post, source, rate, stack)
     except BaseException as e:
         await stack.aclose()
         if isinstance(e, Exception):
@@ -746,7 +794,7 @@ async def speech(req: SpeechRequest, request: Request) -> Response:
 # WS /tts/v1/stream: the client sends text as it arrives (e.g. LLM tokens) and gets audio back while
 # it is still sending. The gateway decides where to cut the text for each model. One connection can
 # carry many turns (replies); each turn is a separate audio stream. Messages are described in README.md.
-SETTINGS = ("model", "voice", "speed", "response_format", "instructions")
+SETTINGS = ("model", "voice", "speed", "response_format", "instructions", "post")
 
 
 class Turn:
@@ -781,6 +829,16 @@ def apply_settings(settings: dict, data: dict) -> dict | None:
             if str(value).lower() not in MEDIA_TYPES:
                 return {"message": f"response_format must be one of {', '.join(MEDIA_TYPES)}", "setting": "response_format"}
             new["response_format"] = str(value).lower()
+        elif key == "model":
+            new["model"], suffix = split_model(None if value in (None, "") else str(value))
+            if suffix:
+                new["post"] = suffix
+        elif key == "post":
+            try:
+                check_post(None if value in (None, "") else str(value))
+            except SettingError as e:
+                return {"message": str(e), "setting": "post"}
+            new["post"] = None if value in (None, "") else str(value)
         elif key in SETTINGS:
             new[key] = None if value in (None, "") else str(value)
         elif key == "options" and isinstance(value, dict):
@@ -907,8 +965,9 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
                     r = await synth(texts) if texts else None
 
             src = source()
-            if cfg.post:
-                src, rate = await post_process(cfg.post, src, rate, stack)
+            post = post_of(cfg.post, s.get("post"))
+            if post:
+                src, rate = await post_process(post, src, rate, stack)
             await ws.send_json({"type": "start", "turn": turn.n, "model": name, "format": fmt,
                                 "sample_rate": 48000 if fmt == "opus" else rate})
             log(f"stream turn {turn.n} {name} {fmt}: audio started after {time.monotonic() - t0:.1f}s")
@@ -961,7 +1020,7 @@ async def tts_stream(ws: WebSocket) -> None:
         await ws.close(code=4401 if e.status_code == 401 else 4403, reason=str(e.detail)[:120])
         return
     settings: dict = {"model": None, "voice": None, "speed": 1.0, "response_format": "mp3",
-                      "instructions": None, "options": {}}
+                      "instructions": None, "post": None, "options": {}}
     await ws.accept()
     error = apply_settings(settings, dict(ws.query_params))
     if error:

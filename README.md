@@ -230,8 +230,8 @@ What it does to answer sooner (`server/converse.py`):
 - **Keep-warm** holds the GPU clocks up for the whole conversation (see below).
 
 Settings, as query parameters (`?token=...&voice=narrator&end_ms=500`) or `{"type":"config", ...}`: `stt`, `llm`,
-`tts`, `voice`, `speed`, `instructions` (the TTS voice description), `post` (a post processor for the voice, e.g. `lavasr`;
-`none` for none; default: the model's own), `tts_options`, `stt_options`, `llm_options`
+`tts`, `voice`, `speed`, `instructions` (the TTS voice description), `post` (a post processor for the voice: `lavasr`,
+`lavasr:rebuild`, `lavasr:denoise`; `none` for none; default: the model's own), `tts_options`, `stt_options`, `llm_options`
 (objects; as JSON text in a query), `system` (the LLM's instructions), `expressive`, `language` (a hint for the STT
 model, e.g. `en`; empty detects it), `rate` (the microphone's sample rate, default 16000), `out_rate` (the audio sent
 back, default 24000), `vad_db` (10), `gate` (true), `gate_db` (18), `speech_db` (see below), `end_ms` (600), `end_ms_long`
@@ -307,6 +307,12 @@ resumes after. It costs ~120 W while it runs (the card at working clocks), 225 M
 Slots: models in the same slot swap (one loaded at a time); each slot keeps its own model, so different slots stay loaded side by side. A speech model's `slot` defaults to its group (`stt`, `tts`). `/running` shows each slot as `<group>:<slot>`, and `/unload?category=stt` unloads all STT slots (`stt:qwen-asr` just that one).
 
 Variants and post processors: a model with `base:` shares that model's worker and inherits its settings; `post:` names a processor from the config's `post:` section. Post processors (`workers/post/lavasr`, ~0.5 GB VRAM) stay loaded next to the current TTS model and take streamed PCM over `WS /process?rate=<input rate>`, answering with `{"type":"ready","sample_rate":...}`, processed PCM, then `{"type":"done"}` after the client's `end`.
+
+LavaSR modes: plain `lavasr` upsamples input below 44.1 kHz and keeps the original band (48 kHz VoxCPM2 output passes
+through); `lavasr:rebuild` takes any input down to 16 kHz and lets LavaSR rebuild everything above 8 kHz (a clean-up for
+grainy output); `lavasr:denoise` also runs LavaSR's denoiser first. The speech endpoint, the TTS stream and conversations
+take a `post` setting, and a model name may carry the mode as a suffix for clients that only send `model`:
+`voxcpm2+lavasr`, `voxcpm2+rebuild`, `voxcpm2+denoise`, `voxcpm2+none`.
 
 Unknown voice names (such as OpenAI's `alloy`) fall back to the model's default voice.
 `instructions` (OpenAI's voice/style field) is passed to the worker; VoxCPM2 uses it as a voice description, the others ignore it.

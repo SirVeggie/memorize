@@ -4,13 +4,16 @@ Upsamples TTS output to 48 kHz with LavaSR (bandwidth extension: it adds the mis
 frequencies). LavaSR itself works from 16 kHz input, so for 24 kHz TTS output the original
 audio is kept up to just below its Nyquist frequency (CUTOFF) and only the band above that
 comes from LavaSR. Input at 44.1 kHz or more is passed through (resampled to 48 kHz).
+mode=rebuild: any input, 48 kHz included, goes down to 16 kHz and LavaSR rebuilds everything above 8 kHz, keeping
+none of the original's top end (a clean-up pass for grainy or noisy output); denoise=1 also runs LavaSR's denoiser
+first.
 
 LavaSR has no streaming mode, so the stream is cut into short blocks, each processed with
 some audio around it for context, and the blocks are joined with a short crossfade.
 
 Internal API, bound to 127.0.0.1:
   GET /health
-  WS  /process?rate=<input sample rate>
+  WS  /process?rate=<input sample rate>[&mode=upsample|rebuild][&denoise=1]
       -> {"type": "ready", "sample_rate": 48000}
       client sends binary mono int16 PCM, then the text "end"
       server sends binary mono int16 PCM at 48 kHz, then {"type": "done"}
@@ -53,16 +56,18 @@ def crossover(rate: int) -> FastLRMerge:
     return crossovers[rate]
 
 
-def enhance(x: np.ndarray, rate: int) -> np.ndarray:
+def enhance(x: np.ndarray, rate: int, rebuild: bool = False, denoise: bool = False) -> np.ndarray:
     """float32 mono at `rate` -> float32 mono at 48 kHz, exactly len(x) * 48000 / rate samples."""
     n_out = round(len(x) * OUT_RATE / rate)
     t = torch.from_numpy(x).to(DEVICE).unsqueeze(0)
     with torch.inference_mode():
         original = torchaudio.functional.resample(t, rate, OUT_RATE)
-        if rate < 44100:
-            lava_out = lava.enhance(torchaudio.functional.resample(t, rate, 16000), denoise=False).reshape(1, -1)
+        n = original.shape[-1]
+        if rate < 44100 or rebuild:
+            low = t if rate == 16000 else torchaudio.functional.resample(t, rate, 16000)
+            lava_out = lava.enhance(low, denoise=denoise).reshape(1, -1)
             n = min(lava_out.shape[-1], original.shape[-1])
-            if rate > 16000:  # keep the original's real content up to just below its Nyquist frequency
+            if 16000 < rate and not rebuild:  # keep the original's real content up to just below its Nyquist frequency
                 original = crossover(rate)(lava_out[:, :n].float(), original[:, :n].float())
             else:
                 original = lava_out[:, :n]
@@ -75,8 +80,8 @@ def enhance(x: np.ndarray, rate: int) -> np.ndarray:
 class StreamEnhancer:
     """Feeds PCM in, gets enhanced PCM out in blocks, joined with crossfades."""
 
-    def __init__(self, rate: int) -> None:
-        self.rate = rate
+    def __init__(self, rate: int, rebuild: bool = False, denoise: bool = False) -> None:
+        self.rate, self.rebuild, self.denoise = rate, rebuild, denoise
         self.ratio = OUT_RATE / rate
         self.block = int(BLOCK_S * rate)
         self.ctx = int(CONTEXT_S * rate)
@@ -99,7 +104,7 @@ class StreamEnhancer:
     def _emit(self, start: int, length: int, last: bool) -> np.ndarray:
         extra = 0 if last else self.fade
         window, lead = self._window(start, start + length + extra)
-        out = enhance(window, self.rate)
+        out = enhance(window, self.rate, self.rebuild, self.denoise)
         o0 = round(lead * self.ratio)
         o_len = round(length * self.ratio)
         o_extra = round(extra * self.ratio)
@@ -135,6 +140,8 @@ class StreamEnhancer:
 # Warm up (CUDA kernels, FFT plans) so the first request is fast.
 _warm = StreamEnhancer(24000)
 _warm.push((np.random.default_rng(0).standard_normal(36000) * 1000).astype("<i2").tobytes(), final=True)
+_warm = StreamEnhancer(48000, rebuild=True, denoise=True)  # and the denoiser
+_warm.push((np.random.default_rng(0).standard_normal(72000) * 1000).astype("<i2").tobytes(), final=True)
 print(f"[lavasr] loaded on {DEVICE} in {time.monotonic() - started:.1f}s", flush=True)
 
 app = FastAPI(title="LavaSR worker")
@@ -148,8 +155,10 @@ def health() -> dict:
 @app.websocket("/process")
 async def enhance_ws(ws: WebSocket) -> None:
     rate = int(ws.query_params.get("rate", "24000"))
+    denoise = ws.query_params.get("denoise") == "1"
+    rebuild = ws.query_params.get("mode") == "rebuild" or denoise
     await ws.accept()
-    stream = StreamEnhancer(rate)
+    stream = StreamEnhancer(rate, rebuild, denoise)
     await ws.send_json({"type": "ready", "sample_rate": OUT_RATE})
     try:
         while True:
