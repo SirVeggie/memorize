@@ -262,6 +262,13 @@ class TextStream:
         m = self.styles.pattern.match(sentence)
         return m is not None and (self.styles.is_style(Styles.name(m)) or Styles.name(m) == RESET_TAG)
 
+    def take_rest(self) -> str | None:
+        """All the text not handed out yet, in one piece (once no more is coming)."""
+        self._cut(final=True)
+        rest = " ".join(self.ready).strip()
+        self.ready, self.raw, self.forced = [], "", False
+        return rest or None
+
     def take(self, final: bool = False) -> str | None:
         """The next chunk, or None if more text is needed first. final = no more text is coming."""
         if final:
@@ -841,8 +848,22 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
                     return None
                 await turn.wake.wait()
 
-        chunk = await next_chunk()
-        if chunk is None:  # the turn had no speakable text
+        async def next_request() -> list[str] | None:
+            """The chunks for the next /synthesize request. A model that streams natively gets all the text left in
+            one request once the turn's text is complete, as /audio/speech does: it speaks it as one continuous take
+            (carrying on across its own style tags), instead of starting over from the voice at each chunk."""
+            if cfg.streaming == "native" and turn.ended:
+                rest = turn.text.take_rest()
+                found = pieces + split_styles(rest, Styles.of(cfg) if cfg.split_at_styles else Styles()) if rest \
+                    else list(pieces)
+                pieces.clear()
+                chunks = [c for c in map(styles.apply, found) if c]
+                return chunks or None
+            chunk = await next_chunk()
+            return [chunk] if chunk else None
+
+        chunks = await next_request()
+        if chunks is None:  # the turn had no speakable text
             await ws.send_json({"type": "done", "turn": turn.n})
             turn.finished = True
             return
@@ -854,13 +875,13 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
 
             spoken = ""  # the previous chunk's text, so a worker can put the right pause before the next one
 
-            async def synth(text: str) -> httpx.Response:
+            async def synth(texts: list[str]) -> httpx.Response:
                 nonlocal spoken, chars
                 options = {**payload["options"], "after": spoken[-200:]} if spoken else payload["options"]
                 r = await client.send(client.build_request(
-                    "POST", w.base + "/synthesize", json={**payload, "options": options, "chunks": [text]}), stream=True)
-                spoken = text
-                chars += len(text)
+                    "POST", w.base + "/synthesize", json={**payload, "options": options, "chunks": texts}), stream=True)
+                spoken = texts[-1]
+                chars += sum(map(len, texts))
                 if r.status_code != 200:
                     detail = (await r.aread()).decode("utf-8", "replace")
                     await r.aclose()
@@ -870,7 +891,7 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
                 return r
 
             ready = time.monotonic()
-            first = await synth(chunk)
+            first = await synth(chunks)
             stack.push_async_callback(first.aclose)
             rate = int(first.headers.get("x-sample-rate", "24000"))
 
@@ -882,8 +903,8 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
                             yield piece
                     finally:
                         await r.aclose()
-                    text = await next_chunk()  # waits for more text if the client is still sending
-                    r = await synth(text) if text else None
+                    texts = await next_request()  # waits for more text if the client is still sending
+                    r = await synth(texts) if texts else None
 
             src = source()
             if cfg.post:
