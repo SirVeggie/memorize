@@ -166,7 +166,11 @@ class Styles:
         return name in self.names or (self.free_form and name != RESET_TAG and name not in self.sounds)
 
     @classmethod
-    def of(cls, cfg: ModelConfig) -> "Styles":
+    def of(cls, cfg: ModelConfig, options: dict | None = None) -> "Styles":
+        """The model's styles, or none when the request turns tags off (options tags=false: the model reads the
+        brackets itself)."""
+        if options and options.get("tags") in (False, "false", "0", 0):
+            return cls()
         return cls(cfg.style_tags, cfg.free_form_styles, cfg.sound_tags)
 
 
@@ -690,14 +694,14 @@ async def speech(req: SpeechRequest, request: Request) -> Response:
     name = TTS.resolve(req.model)
     key = auth.require(request, "tts", name)
     cfg = TTS.models[name]  # the requested model or variant; its worker may be the base's
-    chunks = carry_styles(CHUNKERS[cfg.streaming](req.input), Styles.of(cfg), cfg.split_at_styles)
-    if not chunks:  # e.g. the input was only "[normal]"
-        raise HTTPException(400, "input is empty")
     given = dict(req.model_extra or {})
     for f in settings.STANDARD:
         if f in req.model_fields_set:
             given[f] = getattr(req, f)
     options = check_settings(name, cfg.settings, given)
+    chunks = carry_styles(CHUNKERS[cfg.streaming](req.input), Styles.of(cfg, options), cfg.split_at_styles)
+    if not chunks:  # e.g. the input was only "[normal]"
+        raise HTTPException(400, "input is empty")
     payload = {"chunks": chunks, "voice": req.voice, "speed": options.pop("speed", req.speed),
                "instructions": options.pop("instructions", req.instructions), "options": options}
 
@@ -805,7 +809,7 @@ class Turn:
         self.model: str | None = None
         with contextlib.suppress(HTTPException):  # no TTS models: run_turn reports it
             self.model = TTS.resolve(settings["model"])
-        self.text = TextStream(Styles.of(TTS.models[self.model]) if self.model else Styles())
+        self.text = TextStream(Styles.of(TTS.models[self.model], self.settings["options"]) if self.model else Styles())
         self.wake = asyncio.Event()
         self.ended = False  # the client sent "end": no more text for this turn
         self.finished = False  # "done" was sent
@@ -887,7 +891,8 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
         if not turn.key.allows("tts", name):
             raise PermissionError(f"this key may not use {name}")
         cfg = TTS.models[name]
-        styles = StyleCarry(Styles.of(cfg))
+        tag_styles = Styles.of(cfg, s["options"])
+        styles = StyleCarry(tag_styles)
         pieces: list[str] = []  # a chunk cut at style tags (splitAtStyles), not yet sent
 
         async def next_chunk() -> str | None:
@@ -900,7 +905,7 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
                 turn.wake.clear()
                 chunk = turn.text.take(final=turn.ended)
                 if chunk is not None:
-                    pieces.extend(split_styles(chunk, Styles.of(cfg) if cfg.split_at_styles else Styles()))
+                    pieces.extend(split_styles(chunk, tag_styles if cfg.split_at_styles else Styles()))
                     continue
                 if turn.ended:
                     return None
@@ -912,7 +917,7 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
             (carrying on across its own style tags), instead of starting over from the voice at each chunk."""
             if cfg.streaming == "native" and turn.ended:
                 rest = turn.text.take_rest()
-                found = pieces + split_styles(rest, Styles.of(cfg) if cfg.split_at_styles else Styles()) if rest \
+                found = pieces + split_styles(rest, tag_styles if cfg.split_at_styles else Styles()) if rest \
                     else list(pieces)
                 pieces.clear()
                 chunks = [c for c in map(styles.apply, found) if c]

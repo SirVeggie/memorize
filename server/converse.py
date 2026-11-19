@@ -225,7 +225,7 @@ class Reply:
         self.silent = False  # the LLM chose to say nothing
         self.error: str | None = None
         self.marks: dict[str, float] = {"start": time.monotonic()}
-        self.stream = speech.TextStream(speech.Styles.of(TTS.models[s.tts]))
+        self.stream = speech.TextStream(speech.Styles.of(TTS.models[s.tts], s.cfg["tts_options"]))
         self.wake = asyncio.Event()
         self.llm_done = False
         self.task = asyncio.create_task(self.run(messages))
@@ -462,7 +462,7 @@ class Session:
         """Speak the chunks next_chunk() gives, one /synthesize request each (as the TTS stream does), into
         sink(out_rate PCM), recording (text, start s, end s) of each chunk in `pieces`."""
         cfg = TTS.models[self.tts]
-        styles = speech.Styles.of(cfg)
+        styles = speech.Styles.of(cfg, self.cfg["tts_options"])
         carry = speech.StyleCarry(styles)
         opts = speech.stream_options(self.tts, self.tts_settings())
         payload = {"voice": self.cfg["voice"], "speed": opts.pop("speed", self.cfg["speed"]),

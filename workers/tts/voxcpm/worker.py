@@ -144,8 +144,11 @@ def voice_cache(name: str) -> dict | None:
 TAG = re.compile(r"\[([^\[\]()]{1,300})\](?!\()")
 
 
-def styled_segments(text: str, base_style: str) -> list[tuple[str, str]]:
-    """(style, text) pieces of a chunk, split where a tag changes the style."""
+def styled_segments(text: str, base_style: str, tags: bool = True) -> list[tuple[str, str]]:
+    """(style, text) pieces of a chunk, split where a tag changes the style. tags=False keeps [..] as text."""
+    if not tags:
+        text = " ".join(text.split())
+        return [(base_style, text)] if text else []
     out: list[tuple[str, str]] = []
     style = base_style
     pos = 0
@@ -398,9 +401,11 @@ def voices() -> dict:
 def synthesize(req: SynthRequest) -> StreamingResponse:
     base = voice_cache(req.voice or "default")  # unknown names use the default voice
     style = (req.instructions or "").strip().strip("()")
-    segments = [s for chunk in req.chunks for s in styled_segments(chunk, style)]
-    # Options: chain (default on) continues each piece from the previous one; styled_prompt picks how styled pieces
-    # are prompted (see piece_prompt).
+    # Options: tags (default on) turns [tag] into a style (off: the model reads the brackets itself); chain (default
+    # on) continues each piece from the previous one; styled_prompt picks how styled pieces are prompted (see
+    # piece_prompt).
+    tags = flag(req.options, "tags", True)
+    segments = [s for chunk in req.chunks for s in styled_segments(chunk, style, tags)]
     chain = flag(req.options, "chain", True)
     styled_prompt = str(req.options.get("styled_prompt", "context"))
     if styled_prompt not in STYLED_PROMPTS:
