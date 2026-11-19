@@ -499,6 +499,18 @@ tts:
         VOXCPM_OPTIMIZE: "1"              # torch.compile via triton-windows; "0" = no compile, but slower than real time
         # Compiled kernels, kept out of %TEMP% (cleaning it costs a ~5 minute recompile on the next load)
         TORCHINDUCTOR_CACHE_DIR: .inductor-cache
+
+# --------------------------------------------------------------------------- #
+# Conversations (WS /v1/audio/conversation, server/converse.py): speech in, an LLM, speech out, in one connection.
+# The models a conversation uses when the client names none; a client may pick any it's allowed. defaults: sets any
+# of the conversation settings (see converse.py's DEFAULTS and README.md); instructions: replaces the LLM's.
+# --------------------------------------------------------------------------- #
+converse:
+  stt: qwen-asr-0.6b
+  llm: qwen3.5-9b-voice   # qwen3.5-9b-fast without vision and with 8k context: ~2 GB less, so all three fit
+  tts: voxcpm2
+  defaults: {}
+
 # --------------------------------------------------------------------------- #
 # Memory scheduling (scheduler.py). Before a model loads, its footprint must fit under the VRAM ceiling; if not,
 # loaded models are evicted: idle ones first, then lower-priority sets. Models in use, or in a live set, are never
@@ -526,7 +538,7 @@ sets:
     warm: [moonshine-medium, moonshine-small, qwen-asr-0.6b]   # speech input starts a conversation
     members:
       - qwen-asr-0.6b | moonshine-medium | moonshine-small
-      - lfm2.5-8b-a1b-fast | gemma-e4b-fast | qwen3.5-9b-fast | lfm2.5-8b-a1b
+      - lfm2.5-8b-a1b-fast | gemma-e4b-fast | qwen3.5-9b-voice | qwen3.5-9b-fast | lfm2.5-8b-a1b
       - zonos3-mini | kokoro | kokoro-clean | voxcpm2 | chatterbox-turbo | chatterbox-turbo-clean | chatterbox-nano | chatterbox-nano-clean | zonos3-mini-cpu | kokoro-cpu
       - h2o-lightning-4b?
   large-llm:

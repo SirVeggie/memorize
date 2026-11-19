@@ -23,6 +23,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 import admin
 import auth
+import converse
 import core
 import fronts
 import speech
@@ -48,6 +49,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Memorize", lifespan=lifespan)
 app.include_router(admin.router)
 app.include_router(speech.router)
+app.include_router(converse.router)
 
 
 # ---- /v1: every API in one place, told apart by the path, as in OpenAI's API ------------------------------------ #

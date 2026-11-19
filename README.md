@@ -30,8 +30,9 @@ Keeper template: `audio` (named memorize). Start by hand with `serve.cmd`.
 ## Layout
 
 - `server/`: Memorize itself. `main.py` (entry), `core.py` (config, workers, admission), `scheduler.py` (memory
-  decisions), `speech.py` (STT/TTS API), `fronts.py` (the LLM and embedding APIs), `auth.py` and `admin.py` (keys,
-  login, web UI API), `machine.py` (what's Windows-specific), `ui/` (the web UI).
+  decisions), `speech.py` (STT/TTS API), `converse.py` (speech-to-speech conversations), `fronts.py` (the LLM and
+  embedding APIs), `auth.py` and `admin.py` (keys, login, web UI API), `machine.py` (what's Windows-specific),
+  `gpu_warmer.py` (keep-warm), `ui/` (the web UI, and `talk.html`, the conversation demo).
 - `config.yaml`: models, memory budget, sets and the port. `llm.yaml`: the LLM models (included from `config.yaml`).
 - `workers/`: the speech workers, each with its own venv: `stt/` (Moonshine on the CPU, Qwen3-ASR through
   llama.cpp's `llama-server`), `tts/` (Kokoro, Chatterbox, VoxCPM2, ZONOS3-Mini), `post/` (LavaSR upsampling).
@@ -195,6 +196,87 @@ Server → client:
 - `{"type":"error","message"}` without a turn for a bad message; the connection stays open.
 
 Audio is sent faster than real time, so a client should buffer it and, on cancel, also drop what it has buffered. A bad key closes the handshake (4401; 4403 for a key without access).
+
+## Conversations (`WS /v1/audio/conversation`)
+
+Speech in, speech out, in one connection: Memorize runs the STT model, the LLM and the TTS model itself, so a client
+only streams its microphone and plays what comes back (also at `/s2s/v1/conversation`). A demo client is at
+`/ui/talk.html`. The models are settings, so a smaller LLM or a faster TTS model can be tried for less latency; the
+defaults are `converse:` in `config.yaml` (Qwen3-ASR, `qwen3.5-9b-voice`, VoxCPM2). The key must be allowed all three.
+
+What it does to answer sooner (`server/converse.py`):
+- **End of speech**: a voice detector (loudness over the tracked noise floor; use a headset or an echo-cancelled mic).
+  A turn ends after `end_ms` of silence when its transcript ends a sentence, after `end_ms_long` when it trails off
+  ("and...", no closing punctuation). A transcript that's empty or only "um" is not a turn.
+- **Partial transcripts** while the user talks (`partial_ms`), by transcribing the utterance again.
+- **Speculation**: at a pause of `speculate_ms` the utterance is transcribed and the reply starts, LLM and TTS, with
+  its audio held back. When the pause ends the turn and the transcript means the same (hesitations aside), the audio
+  plays at once; when the user says more, it's thrown away.
+- **Streaming**: the TTS speaks the reply while the LLM writes it, cut as the TTS stream cuts (the first piece may end
+  at a clause), with the model's own streaming mode and style tags (`expressive` tells the LLM about them).
+- **Fillers**: phrases rendered in the session's voice when it opens. When the reply's first audio isn't there
+  `filler_wait_ms` after the turn ended, one plays (a question gets "Hmm."-like ones, a statement "Okay."-like ones).
+- **Backchannels** (off by default): "Mm-hm." in a long pause while the user is still talking.
+- **Barge-in**: the user talking over a reply pauses the client's playback. If the utterance was only "yeah",
+  "mm-hm" or noise, playback resumes; when it has real words, the client drops its audio and the reply stays in the
+  LLM's history only as far as it was heard.
+- **Keep-warm** holds the GPU clocks up for the whole conversation (see below).
+
+Settings, as query parameters (`?token=...&voice=narrator&end_ms=500`) or `{"type":"config", ...}`: `stt`, `llm`,
+`tts`, `voice`, `speed`, `instructions` (the TTS voice description), `tts_options`, `stt_options`, `llm_options`
+(objects; as JSON text in a query), `system` (the LLM's instructions), `expressive`, `rate` (the microphone's sample
+rate, default 16000), `out_rate` (the audio sent back, default 24000), `vad_db` (10), `end_ms` (600), `end_ms_long`
+(1200), `speculate` (true), `speculate_ms` (240), `partials` (true), `partial_ms` (700), `early_clause` (true),
+`barge_in` (true), `barge_ms` (300), `deaf` (false: ignore the mic while speaking, for a speaker without echo
+cancellation), `fillers` (true), `filler_wait_ms` (300), `filler_phrases` (`{"question": [...], "statement": [...]}`),
+`backchannel` (false), `backchannel_ms` (460), `backchannel_phrases`, `max_history` (40 messages). TTS and STT
+options are checked against those models' `settings`; a bad value closes the handshake (4400), or is an error message
+on a config message.
+
+Client → server:
+- Binary frames: the microphone, PCM16 mono at `rate`, continuously (silence included, so the detector can tell).
+- `{"type":"text","text"}`: a typed turn. `{"type":"commit"}`: the user's turn ends now (push to talk).
+- `{"type":"interrupt"}`: stop speaking. `{"type":"reset"}`: forget the conversation. `{"type":"config", ...}`.
+
+Server → client:
+- `{"type":"ready","stt","llm","tts",...}`, then `{"type":"status","loading":model}` while models load and
+  `{"type":"status","ready":true}` once the fillers are rendered.
+- `{"type":"speech","speaking":true|false}` from the voice detector.
+- `{"type":"transcript","text","final":false}` (partials), then `"final":true,"turn":n` for the turn; `"ignored":true`
+  when it's not answered (noise, a hesitation, "mm-hm" over a reply).
+- `{"type":"speculation","state":"started"|"used"|"discarded","text","why"}`.
+- `{"type":"audio","turn","kind":"reply"|"filler"|"backchannel","text","rate"}` before each piece of audio, then
+  binary frames: PCM16 mono at `out_rate`, faster than real time (the client queues them).
+- `{"type":"reply","turn","delta"}`: the reply's text as the LLM writes it.
+- `{"type":"pause"}` / `{"type":"resume"}`: stop and continue playback, keeping what's queued.
+  `{"type":"clear"}`: drop everything queued at once.
+- `{"type":"reply_done","turn","text","timings"}`; with `"interrupted":true,"heard"` after a barge-in, `"silent":true`
+  when the LLM chose not to answer. `timings` are milliseconds after the end of the user's speech: `end_detected`,
+  `stt`, `start` (when the reply began; negative when speculated), `llm` (first token), `chunk` (first text for the
+  TTS), `tts` (first audio made), `filler`, `sent` (the reply's first audio sent), `first_audio`, `reply_audio`, and
+  `speculated`.
+- `{"type":"error","message"}`.
+
+Not built yet, worth trying:
+- **Predicting the rest of the sentence**: when a partial transcript trails off, have the LLM complete the user's
+  sentence and start the reply to that, kept if the final transcript matches. Today the speculation waits for a pause.
+- **A real voice detector** (Silero VAD), for noisy rooms, echo and soft speech, and an end of turn judged by a small
+  model ("is this turn finished?") instead of punctuation.
+- **Prefilling the LLM** with the partial transcript while the user talks (the prompt is mostly cached already, so
+  this matters more for long turns).
+- **Fillers that fit**: have the LLM pick or write the filler (or its first words) instead of the question/statement
+  rule, and continue the reply in the filler's voice.
+- **Streaming STT** for the partials (Moonshine streams; Qwen3-ASR transcribes the whole utterance each time).
+
+## Keep-warm
+
+An idle GPU drops to low clocks within seconds, and the next request runs slowly until the driver clocks it back up:
+VoxCPM2's first audio came ~330 ms after a pause instead of ~100 ms. While a conversation is active (a speech request in
+the last 30 s, or a stream or conversation open) and a GPU model is loaded, `server/gpu_warmer.py` runs a one-thread
+spin kernel back to back, which holds the clocks up while using one SM of the card. It pauses within ~1 ms whenever a
+GPU model works or loads (running beside one it would slow it ~16%, as the GPU time-slices between processes) and
+resumes after. It costs ~120 W while it runs (the card at working clocks), 225 MB of VRAM and ~6% of a CPU core.
+`keepWarm` in `config.yaml` (`enabled`, `duration`); `/running` shows whether it's running.
 
 ## Speech models
 

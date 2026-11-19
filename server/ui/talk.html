@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memorize · Talk</title>
+<link rel="stylesheet" href="/ui/app.css">
+<style>
+  .talk{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:14px;align-items:start}
+  @media(max-width:980px){.talk{grid-template-columns:1fr}}
+  .log{display:flex;flex-direction:column;gap:8px;min-height:340px;max-height:62vh;overflow-y:auto;padding:4px 2px}
+  .msg{max-width:78%;padding:8px 11px;border-radius:12px;line-height:1.5;white-space:pre-wrap}
+  .msg.user{align-self:flex-end;background:rgba(255,255,255,.07)}
+  .msg.user.partial{color:var(--muted);font-style:italic}
+  .msg.agent{align-self:flex-start;background:rgba(143,179,217,.08)}
+  .msg .unheard{color:var(--muted);text-decoration:line-through;text-decoration-color:rgba(255,255,255,.25)}
+  .msg .times{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+  .event{align-self:center;font-size:11.5px;color:var(--muted)}
+  .event.discarded{color:var(--warn)} .event.used{color:var(--sage)} .event.cut{color:var(--danger)}
+  .bigbtn{height:40px;padding:0 18px;font-size:14px}
+  .level{width:120px}
+  .opts{display:flex;flex-direction:column;gap:6px}
+  .opts .opt span{color:var(--text)}
+  .num{width:84px;text-align:right}
+  textarea.input{height:auto;min-height:90px;padding:7px 9px;resize:vertical;line-height:1.45}
+  .st{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--muted)}
+  .st i{width:8px;height:8px;border-radius:50%;background:rgba(255,255,255,.18)}
+  .st.listen i{background:var(--sage)} .st.user i{background:var(--sky);box-shadow:0 0 8px var(--sky)}
+  .st.think i{background:var(--warn);animation:pulse 1s infinite} .st.speak i{background:var(--ember);box-shadow:0 0 8px var(--ember)}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo"></span>Memorize</div>
+  <span class="muted">Talk</span>
+  <div class="head-right"><a class="btn btn-ghost" href="/ui">Web UI</a></div>
+</header>
+<main>
+  <div class="talk">
+    <div class="panel">
+      <div class="panel-head">
+        <button class="btn btn-primary bigbtn" id="start">Start talking</button>
+        <span class="st" id="state"><i></i>Off</span>
+        <div class="head-right">
+          <div class="progress level"><div class="progress-fill" id="level" style="width:0"></div></div>
+          <button class="btn" id="interrupt" disabled>Stop speaking</button>
+          <button class="btn btn-ghost" id="reset">New conversation</button>
+        </div>
+      </div>
+      <div id="notice"></div>
+      <div class="log" id="log"></div>
+      <form class="row" id="typed"><input class="input" id="typed-text" placeholder="Or type a message" style="flex:1"><button class="btn" type="submit">Send</button></form>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Settings</h2><div class="head-right small muted">Apply on start</div></div>
+      <div class="field"><label for="key">API key</label><input class="input mono" id="key" type="password" autocomplete="off" placeholder="sk-mem-…"></div>
+      <div class="field"><label for="stt">Speech to text</label><select class="select" id="stt"></select></div>
+      <div class="field"><label for="llm">Language model</label><select class="select" id="llm"></select></div>
+      <div class="field"><label for="tts">Text to speech</label><select class="select" id="tts"></select></div>
+      <div class="field"><label for="voice">Voice</label><select class="select" id="voice"></select></div>
+      <div class="opts">
+        <label class="opt"><span>Start replies during pauses</span><span class="pill"><input type="checkbox" id="speculate" checked><span class="pill-track"><span class="pill-knob"></span></span></span></label>
+        <label class="opt"><span>Fillers while it thinks</span><span class="pill"><input type="checkbox" id="fillers" checked><span class="pill-track"><span class="pill-knob"></span></span></span></label>
+        <label class="opt"><span>Backchannel while I talk</span><span class="pill"><input type="checkbox" id="backchannel"><span class="pill-track"><span class="pill-knob"></span></span></span></label>
+        <label class="opt"><span>Stop when I talk over it</span><span class="pill"><input type="checkbox" id="barge_in" checked><span class="pill-track"><span class="pill-knob"></span></span></span></label>
+        <label class="opt"><span>Ignore the mic while it speaks</span><span class="pill"><input type="checkbox" id="deaf"><span class="pill-track"><span class="pill-knob"></span></span></span></label>
+        <label class="opt"><span>Expressive (style tags)</span><span class="pill"><input type="checkbox" id="expressive"><span class="pill-track"><span class="pill-knob"></span></span></span></label>
+        <label class="opt"><span>End of turn (ms)</span><input class="input num mono" id="end_ms" type="number" value="600" step="20"></label>
+        <label class="opt"><span>… when it trails off</span><input class="input num mono" id="end_ms_long" type="number" value="1200" step="20"></label>
+      </div>
+      <div class="field"><label for="system">Instructions</label><textarea class="input" id="system" placeholder="Default: a short-spoken voice assistant"></textarea></div>
+    </div>
+  </div>
+</main>
+<div id="toast"></div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const store = { get(k) { try { return localStorage.getItem("memorize-talk:" + k); } catch { return null; } },
+                  set(k, v) { try { localStorage.setItem("memorize-talk:" + k, v); } catch {} } };
+  const FIELDS = ["key", "stt", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf",
+                  "expressive", "end_ms", "end_ms_long", "system"];
+  const val = (id) => $(id).type === "checkbox" ? $(id).checked : $(id).value;
+  for (const id of FIELDS) {
+    const saved = store.get(id);
+    if (saved !== null && $(id).tagName !== "SELECT") $(id).type === "checkbox" ? ($(id).checked = saved === "true") : ($(id).value = saved);
+    $(id).addEventListener("change", () => store.set(id, String(val(id))));
+  }
+  function notice(kind, text) { $("notice").innerHTML = kind ? `<div class="notice ${kind}">${esc(text)}</div>` : ""; }
+
+  // ---- model lists ----
+  async function api(path) {
+    const r = await fetch(path, { headers: { Authorization: "Bearer " + $("key").value.trim() } });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    return r.json();
+  }
+  async function fill(id, type) {
+    const list = (await api(`/v1/models?type=${type}`)).data;
+    const want = store.get(id);
+    $(id).innerHTML = list.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}${m.loaded ? " · loaded" : ""}</option>`).join("");
+    const pick = list.find((m) => m.id === want) || list.find((m) => m.loaded) || list.find((m) => m.default) || list[0];
+    if (pick) $(id).value = pick.id;
+  }
+  async function voices() {
+    const r = await api(`/tts/v1/audio/voices?model=${encodeURIComponent($("tts").value)}`).catch(() => ({ voices: [] }));
+    const want = store.get("voice");
+    $("voice").innerHTML = (r.voices || []).map((v) => `<option>${esc(v)}</option>`).join("");
+    $("voice").value = (r.voices || []).includes(want) ? want : (r.default || "");
+  }
+  async function loadModels() {
+    if (!$("key").value.trim()) return notice("info", "Enter an API key that may use speech and LLMs.");
+    try {
+      await Promise.all([fill("stt", "stt"), fill("llm", "llm"), fill("tts", "tts")]);
+      await voices();
+      notice("");
+    } catch (e) { notice("error", "Could not list the models: " + e.message); }
+  }
+  $("key").addEventListener("change", loadModels);
+  $("tts").addEventListener("change", voices);
+  loadModels();
+
+  // ---- the log ----
+  const log = $("log");
+  let partialEl = null, replyEl = null, replyTurn = 0, replyText = "";
+  function stick(fn) { const end = log.scrollHeight - log.scrollTop - log.clientHeight < 40; fn(); if (end) log.scrollTop = log.scrollHeight; }
+  function add(cls, html) { const d = document.createElement("div"); d.className = cls; d.innerHTML = html; stick(() => log.append(d)); return d; }
+  function partial(text) { if (!partialEl) partialEl = add("msg user partial", ""); partialEl.textContent = text; }
+  function times(t) {
+    if (!t) return "";
+    const chip = (label, v, tone = "") => v == null ? "" : `<span class="chip ghost ${tone}">${label} <b class="mono">${v} ms</b></span>`;
+    const first = t.first_audio_ms;
+    return `<div class="times">${chip("first sound", first, first < 900 ? "ok" : first < 1500 ? "warn" : "bad")}${chip("reply", t.reply_audio_ms)}${chip("end of turn", t.end_detected_ms)}${chip("LLM", t.llm_ms)}${chip("TTS", t.tts_ms)}${t.speculated ? '<span class="chip ghost ok">speculated</span>' : ""}</div>`;
+  }
+
+  // ---- audio out: Web Audio, pause = suspend (keeps what's queued) ----
+  let playCtx = null, nextAt = 0, sources = [], outRate = 24000;
+  function play(buf) {
+    const s16 = new Int16Array(buf), f = new Float32Array(s16.length);
+    for (let i = 0; i < s16.length; i++) f[i] = s16[i] / 32768;
+    const b = playCtx.createBuffer(1, f.length, outRate);
+    b.copyToChannel(f, 0);
+    const src = playCtx.createBufferSource();
+    src.buffer = b; src.connect(playCtx.destination);
+    nextAt = Math.max(nextAt, playCtx.currentTime + 0.03);
+    src.start(nextAt);
+    nextAt += b.duration;
+    sources.push(src);
+    src.onended = () => { sources = sources.filter((x) => x !== src); paint(); };
+    paint();
+  }
+  function clearAudio() { sources.forEach((s) => { try { s.stop(); } catch {} }); sources = []; nextAt = 0; if (playCtx && playCtx.state === "suspended") playCtx.resume(); paint(); }
+  const speaking = () => playCtx && sources.length > 0;
+
+  // ---- audio in: an AudioWorklet hands 16-bit frames to the socket ----
+  const WORKLET = `class Tap extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c){const o=new Int16Array(c.length);let s=0;for(let k=0;k<c.length;k++){const v=Math.max(-1,Math.min(1,c[k]));o[k]=v*32767;s+=v*v}this.port.postMessage({pcm:o.buffer,rms:Math.sqrt(s/c.length)},[o.buffer])}return true}}registerProcessor("tap",Tap)`;
+  let ws = null, micCtx = null, stream = null, userTalking = false, thinking = false;
+  function paint() {
+    const st = !ws ? ["", "Off"] : speaking() ? ["speak", "Speaking"] : userTalking ? ["user", "You're talking"] : thinking ? ["think", "Thinking"] : ["listen", "Listening"];
+    $("state").className = "st " + st[0]; $("state").innerHTML = `<i></i>${st[1]}`;
+    $("start").textContent = ws ? "Stop" : "Start talking";
+    $("interrupt").disabled = !speaking();
+  }
+
+  async function start() {
+    const key = $("key").value.trim();
+    if (!key) return notice("error", "Enter an API key first.");
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    } catch (e) { return notice("error", "No microphone: " + e.message); }
+    micCtx = new AudioContext();
+    await micCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
+    const tap = new AudioWorkletNode(micCtx, "tap");
+    micCtx.createMediaStreamSource(stream).connect(tap);
+    const q = new URLSearchParams({ token: key, rate: String(micCtx.sampleRate), out_rate: "24000" });
+    for (const id of ["stt", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf", "expressive", "end_ms", "end_ms_long", "system"]) {
+      const v = val(id);
+      if (v !== "" && v != null) q.set(id, String(v));
+    }
+    playCtx = new AudioContext({ sampleRate: outRate });
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    ws = new WebSocket(`${proto}//${location.host}/v1/audio/conversation?${q}`);
+    ws.binaryType = "arraybuffer";
+    tap.port.onmessage = (e) => {
+      $("level").style.width = Math.min(100, e.data.rms * 400) + "%";
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data.pcm);
+    };
+    ws.onmessage = (e) => (typeof e.data === "string" ? onEvent(JSON.parse(e.data)) : play(e.data));
+    ws.onclose = (e) => { if (e.code !== 1000 && e.code !== 1005) notice("error", `Disconnected: ${e.reason || e.code}`); stop(); };
+    paint();
+  }
+  function stop() {
+    if (ws) { const w = ws; ws = null; try { w.close(); } catch {} }
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    if (micCtx) micCtx.close();
+    stream = micCtx = null;
+    clearAudio();
+    userTalking = thinking = false;
+    paint();
+  }
+
+  function onEvent(e) {
+    switch (e.type) {
+      case "ready": notice("info", `Loading ${e.stt}, ${e.llm} and ${e.tts}…`); break;
+      case "status": if (e.ready) notice(""); else if (e.loading) notice("info", `Loading ${e.loading}…`); break;
+      case "error": notice("error", e.message); break;
+      case "speech": userTalking = e.speaking; paint(); break;
+      case "transcript":
+        if (!e.final) { partial(e.text); break; }
+        if (e.ignored) { if (partialEl) partialEl.remove(); partialEl = null; add("event", `heard “${esc(e.text)}”, nothing to answer`); break; }
+        if (partialEl) { partialEl.classList.remove("partial"); partialEl.textContent = e.text; } else add("msg user", esc(e.text));
+        partialEl = null; thinking = true; paint(); break;
+      case "speculation":
+        if (e.state === "used") add("event used", "started during your pause");
+        else if (e.state === "discarded") add("event discarded", `dropped an early reply: ${esc(e.why)}`);
+        break;
+      case "audio":
+        if (e.kind === "filler" || e.kind === "backchannel") add("event", `${e.kind}: “${esc(e.text)}”`);
+        outRate = e.rate || outRate;
+        break;
+      case "reply":
+        if (e.turn !== replyTurn || !replyEl) { replyTurn = e.turn; replyText = ""; replyEl = add("msg agent", ""); }
+        replyText += e.delta; replyEl.textContent = replyText; thinking = false; paint(); break;
+      case "pause": if (playCtx) playCtx.suspend(); break;
+      case "resume": if (playCtx) playCtx.resume(); break;
+      case "clear": clearAudio(); break;
+      case "reply_done":
+        thinking = false;
+        if (e.silent) { add("event", "stays quiet"); break; }
+        if (!replyEl || e.turn !== replyTurn) { replyEl = add("msg agent", ""); }
+        replyEl.innerHTML = e.interrupted
+          ? `${esc(e.heard)} <span class="unheard">${esc(e.text.slice((e.heard || "").length))}</span>${times(e.timings)}`
+          : `${esc(e.text)}${times(e.timings)}`;
+        if (e.interrupted) add("event cut", "you talked over it");
+        replyEl = null; paint(); break;
+      case "reset": log.replaceChildren(); break;
+    }
+  }
+
+  $("start").onclick = () => (ws ? stop() : start());
+  $("interrupt").onclick = () => ws && ws.send(JSON.stringify({ type: "interrupt" }));
+  $("reset").onclick = () => ws ? ws.send(JSON.stringify({ type: "reset" })) : log.replaceChildren();
+  $("typed").onsubmit = (ev) => {
+    ev.preventDefault();
+    const t = $("typed-text").value.trim();
+    if (!t || !ws) return;
+    ws.send(JSON.stringify({ type: "text", text: t }));
+    $("typed-text").value = "";
+  };
+  paint();
+})();
+</script>
+</body>
+</html>
