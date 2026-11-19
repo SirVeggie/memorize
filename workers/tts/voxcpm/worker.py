@@ -17,6 +17,7 @@ Internal API, bound to 127.0.0.1:
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import tempfile
@@ -44,8 +45,28 @@ if DEVICE.startswith("cuda") and not torch.cuda.is_available():
 OPTIMIZE = os.environ.get("VOXCPM_OPTIMIZE", "1") == "1"
 VOICES_DIR = Path(os.environ.get("VOXCPM_VOICES", Path(__file__).with_name("voices")))
 
+
+@contextlib.contextmanager
+def no_random_init():
+    """torch.nn.init's initialisers do nothing while the model is built. VoxCPM builds all 2.3B parameters on the CPU
+    in fp32 and fills them with random values (~12 s) only for the checkpoint to overwrite every one of them (checked:
+    nothing is missing from it). Built this way it takes 0.2 s."""
+    names = [n for n in dir(torch.nn.init) if n.endswith("_") and not n.startswith("_")]
+    saved = {n: getattr(torch.nn.init, n) for n in names}
+    for n in names:
+        setattr(torch.nn.init, n, lambda t, *a, **k: t)
+    try:
+        yield
+    finally:
+        for n, f in saved.items():
+            setattr(torch.nn.init, n, f)
+
+
 started = time.monotonic()
-model = VoxCPM.from_pretrained(MODEL_ID, load_denoiser=False, optimize=OPTIMIZE, device=DEVICE)
+with no_random_init():
+    # local_files_only: no Hub check on every load, and no surprise download of a new model version
+    model = VoxCPM.from_pretrained(MODEL_ID, load_denoiser=False, optimize=OPTIMIZE, device=DEVICE,
+                                   local_files_only=os.environ.get("VOXCPM_OFFLINE", "1") == "1")
 SAMPLE_RATE = int(model.tts_model.sample_rate)
 # generate/generate_streaming only declare *args/**kwargs, so list the tuning options they accept.
 GEN_PARAMS = {"cfg_value", "inference_timesteps", "normalize", "min_len", "max_len",

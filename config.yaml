@@ -499,6 +499,8 @@ tts:
         VOXCPM_OPTIMIZE: "1"              # torch.compile via triton-windows; "0" = no compile, but slower than real time
         # Compiled kernels, kept out of %TEMP% (cleaning it costs a ~5 minute recompile on the next load)
         TORCHINDUCTOR_CACHE_DIR: .inductor-cache
+        # Also cache the AOTAutograd stage (off by default in torch 2.6, on from 2.7), so a load redoes less of the compile
+        TORCHINDUCTOR_AUTOGRAD_CACHE: "1"
 
 # --------------------------------------------------------------------------- #
 # Conversations (WS /v1/audio/conversation, server/converse.py): speech in, an LLM, speech out, in one connection.
