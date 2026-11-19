@@ -29,7 +29,6 @@
 #                 until another style tag or [normal] (which is removed from the text).
 #   soundTags     one-off tags like [laugh]. Not carried over; listed in /tts/v1/models.
 #   post          run the audio through a post processor from the post: section (e.g. lavasr)
-#   keepWarm      false = skip this model's keep-warm pings (see keepWarm below). Default true.
 #   splitAtStyles cut the text at style tags and [normal] in the middle of a chunk, for workers that apply a style
 #                 per generation (Zonos, VoxCPM2). Off for Chatterbox, which reads tags inline.
 #   freeFormStyles any bracketed text (up to 300 characters) is a style tag, not only styleTags.
@@ -58,18 +57,14 @@ startTimeout: 300
 ttl: 7200            # default idle unload in seconds for every model (2 hours); a model's own ttl overrides it
 preload: []          # models to load at startup; empty = load on first request, so the VRAM is free until then
 
-# The GPU drops to idle clocks a few seconds after a request; the next request then waits ~100-330 ms
-# for it to clock back up. While a conversation is active (an STT or TTS request in the last `duration`
-# seconds, or an STT stream open), a tiny generation on the loaded TTS model every `interval` seconds
-# keeps it awake. Models with keepWarm: false are skipped.
-# Off: measured on the 3090, short pings don't hold the clocks up (the driver only boosts under sustained
-# load) and a ping that is still running when a real request arrives delays it. A driver setting works
-# better: NVIDIA Control Panel > Manage 3D settings > Power management mode > Prefer maximum performance.
+# The GPU drops to idle clocks a few seconds after a request; the next request then runs slowly until it clocks
+# back up (VoxCPM2's first audio: ~330 ms instead of ~100 ms on the 3090). While a conversation is active (a speech
+# request in the last `duration` seconds, or an STT stream or conversation open) and a GPU model is loaded, a
+# one-thread spin kernel (server/gpu_warmer.py) holds the clocks up. It pauses whenever a GPU model works (else it
+# would slow it ~16%) and resumes after. Costs ~120 W while it runs (the card at working clocks), ~100 MB of VRAM.
 keepWarm:
-  enabled: false
-  interval: 2       # seconds between pings (the GPU starts clocking down after ~5 s)
+  enabled: true
   duration: 30      # seconds after the last activity to keep going
-  text: "Hi."
 
 # Post processors: workers that TTS audio can be streamed through (a model's "post" setting).
 # Each stays loaded next to the current TTS model. They provide WS /process?rate=<input rate>.
@@ -207,7 +202,6 @@ tts:
       description: Kokoro-82M upsampled to 48 kHz with LavaSR (same worker as kokoro, so switching is instant)
     kokoro-cpu:
       description: Kokoro-82M on CPU
-      keepWarm: false   # runs on the CPU; pings would only cost CPU time
       streaming: sentence
       guide: guides/kokoro.md
       features: *kokoro_features
@@ -443,7 +437,6 @@ tts:
       aliases: [zonos-cpu]
       fallback: null                # (the GPU entry's fallback would otherwise be inherited)
       description: ZONOS3-Mini on the CPU (no VRAM; first audio ~0.7 s, ~1.6x real time)
-      keepWarm: false
       env:
         ZONOS_BACKEND: cpu
         ZONOS_BUILD: build-cpu

@@ -37,6 +37,7 @@ async def lifespan(_: FastAPI):
     finally:
         for t in tasks:
             t.cancel()
+        core.WARMER.stop()
         for cat in ALL_CATEGORIES:
             await cat.unload()
         core.SCHED.checkpoint()
@@ -113,7 +114,9 @@ def running(request: Request) -> dict:
     now = time.monotonic()
     return {
         "keep_warm": {"enabled": core.WARM_ENABLED, "active": now < core.warm_until,
-                      "remaining_s": round(max(0.0, core.warm_until - now), 1)},
+                      "remaining_s": round(max(0.0, core.warm_until - now), 1),
+                      "warmer": core.WARMER.unavailable and "unavailable" or ("running" if core.WARMER.running
+                                                                                else "paused")},
     } | {
         cat.name: {
             "model": cat.current.name,

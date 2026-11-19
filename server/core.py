@@ -107,7 +107,6 @@ class ModelConfig:
     # processor from the config's `post:` section that the audio is run through (e.g. lavasr).
     base: str | None = None
     post: str | None = None
-    keep_warm: bool = True  # TTS: allow the keep-warm pings (off for CPU models, where they only cost CPU)
     # TTS: cut the text at style tags and [normal] mid-chunk, for workers that apply a style per generation
     # (Zonos, VoxCPM2) rather than inline (Chatterbox reads tags as tokens inside one generation).
     split_at_styles: bool = False
@@ -239,7 +238,8 @@ class Category:
             worker = Worker(self.models[name])
             self.loading = name
             try:
-                await worker.start()
+                with gpu_work(name):
+                    await worker.start()
             except Exception as e:
                 await worker.stop()
                 self.load_error[name] = str(e)
@@ -271,7 +271,8 @@ class Category:
         SCHED.touch(requested)
         SCHED.touch(name)
         try:
-            yield worker
+            with gpu_work(name):
+                yield worker
         finally:
             worker.inflight -= 1
             worker.last_used = time.monotonic()
@@ -415,7 +416,6 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
                 settings=m.get("settings") or None,
                 base=m.get("base"),
                 post=m.get("post"),
-                keep_warm=bool(m.get("keepWarm", True)),
                 split_at_styles=bool(m.get("splitAtStyles", False)),
                 free_form_styles=bool(m.get("freeFormStyles", False)),
                 fallback=m.get("fallback"),
@@ -695,16 +695,16 @@ async def preload() -> None:
 
 # --------------------------------------------------------------------------- #
 # Keep-warm: the GPU drops to idle clocks a few seconds after a request, and the next request then
-# waits ~100-330 ms for it to clock back up. While a conversation is active (any STT or TTS
-# request in the last `duration` seconds, or an STT stream open), a tiny generation on the loaded
-# TTS model every `interval` seconds keeps the clocks up.
+# runs slowly until it clocks back up (VoxCPM2's first audio: ~330 ms instead of ~100 ms). While a
+# conversation is active (a speech request in the last `duration` seconds, an STT stream or a
+# conversation open), gpu_warmer.py keeps the clocks up, paused while any GPU model works.
 # --------------------------------------------------------------------------- #
 _warm_cfg = RAW_CONFIG.get("keepWarm") or {}
 WARM_ENABLED = bool(_warm_cfg.get("enabled", True))
-WARM_INTERVAL = float(_warm_cfg.get("interval", 2))
 WARM_FOR = float(_warm_cfg.get("duration", 30))
-WARM_TEXT = str(_warm_cfg.get("text", "Hi."))
+WARMER = machine.GpuWarmer()
 warm_until = 0.0
+gpu_busy = 0  # GPU requests and loads in flight: the warmer is paused while there are any
 
 
 def note_activity() -> None:
@@ -712,22 +712,41 @@ def note_activity() -> None:
     warm_until = max(warm_until, time.monotonic() + WARM_FOR)
 
 
+def uses_gpu(name: str) -> bool:
+    return SCHED.footprint(name)[0] >= 0.2 * scheduler.GB  # CPU models (moonshine, *-cpu) don't pause the warmer
+
+
+def should_warm() -> bool:
+    return (WARM_ENABLED and gpu_busy == 0 and time.monotonic() < warm_until
+            and any(c.current is not None and uses_gpu(c.current.name) for c in ALL_CATEGORIES))
+
+
+@contextlib.contextmanager
+def gpu_work(name: str):
+    """Marks GPU work for `name` (a request or a load): the warmer pauses at once and resumes when all work is done."""
+    global gpu_busy
+    if not uses_gpu(name):
+        yield
+        return
+    gpu_busy += 1
+    WARMER.set(False)
+    try:
+        yield
+    finally:
+        gpu_busy -= 1
+        if gpu_busy == 0:
+            WARMER.set(should_warm())
+
+
 async def keep_warm() -> None:
     while True:
-        await asyncio.sleep(WARM_INTERVAL)
-        if not WARM_ENABLED:
-            continue
+        await asyncio.sleep(0.5)
         if any(c.current is not None and c.current.inflight for c in (STT, TTS)):
             note_activity()  # a live STT stream (user talking) or a reply in progress
-        w = TTS.current
-        if (time.monotonic() > warm_until or w is None or not w.alive() or w.inflight
-                or not w.cfg.keep_warm or time.monotonic() - w.last_used < WARM_INTERVAL):
-            continue
-        try:  # straight to the worker: never loads or swaps a model, and isn't counted as activity
-            await client.post(w.base + "/synthesize", timeout=10,
-                              json={"chunks": [WARM_TEXT], "voice": None, "speed": 1.0, "options": {}})
-        except Exception:
-            pass  # e.g. the worker was swapped out meanwhile
+        if should_warm() and not WARMER.alive():
+            if not await asyncio.to_thread(WARMER.ensure):
+                continue
+        WARMER.set(should_warm())
 
 
 # --------------------------------------------------------------------------- #

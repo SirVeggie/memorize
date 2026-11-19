@@ -75,14 +75,14 @@ def _die_with_parent() -> None:  # runs in the child before exec (Linux)
     ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
 
 
-def spawn(cmd: list[str], cwd: Any, env: dict[str, str]) -> subprocess.Popen:
+def spawn(cmd: list[str], cwd: Any, env: dict[str, str], **popen: Any) -> subprocess.Popen:
     """Start a worker that dies with Memorize, even if Memorize crashes. On Linux it leads its own process group, so
     stop() reaches its children too; the death signal covers the worker itself (its children go with stop())."""
     if sys.platform == "win32":
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, **popen)
         JOB.add(proc)
         return proc
-    return subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True, preexec_fn=_die_with_parent)
+    return subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True, preexec_fn=_die_with_parent, **popen)
 
 
 def stop(proc: subprocess.Popen, force: bool = False) -> None:
@@ -92,6 +92,53 @@ def stop(proc: subprocess.Popen, force: bool = False) -> None:
         return
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+
+
+class GpuWarmer:
+    """The gpu_warmer.py process: keeps the GPU's clocks up while running. ensure() starts it (blocking, ~0.3 s: run
+    it in a thread); set() only writes to its stdin, so a pause reaches it in well under a millisecond."""
+
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen | None = None
+        self.running = False
+        self.unavailable: str | None = None  # why it can't run (no NVIDIA driver, say)
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def ensure(self) -> bool:
+        if self.unavailable:
+            return False
+        if self.alive():
+            return True
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gpu_warmer.py")
+        self.proc = spawn([sys.executable, script], os.path.dirname(script), dict(os.environ),
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        first = self.proc.stdout.readline().strip() if self.proc.stdout else ""  # "ready" once CUDA is set up (~0.3 s)
+        if first != "ready":
+            self.unavailable = first or f"exited with code {self.proc.wait()}"
+            log(f"GPU warmer unavailable: {self.unavailable}")
+            self.proc = None
+            return False
+        self.running = False
+        return True
+
+    def set(self, run: bool) -> None:
+        """Run or pause; running needs ensure() first (else nothing happens)."""
+        if run == self.running or not self.alive():
+            return
+        try:
+            self.proc.stdin.write("run\n" if run else "pause\n")
+            self.running = run
+        except (OSError, ValueError):  # it died; the next run() starts a new one
+            self.proc, self.running = None, False
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            with contextlib.suppress(OSError, ValueError):
+                self.proc.stdin.close()
+            stop(self.proc, force=True)
+            self.proc, self.running = None, False
 
 
 try:
