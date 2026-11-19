@@ -55,6 +55,7 @@
     <div class="panel">
       <div class="panel-head"><h2>Settings</h2><div class="head-right small muted">Apply on start</div></div>
       <div class="field"><label for="key">API key</label><input class="input mono" id="key" type="password" autocomplete="off" placeholder="sk-mem-…"></div>
+      <div class="field"><label for="mic">Microphone</label><select class="select" id="mic"><option value="">Default</option></select></div>
       <div class="field"><label for="stt">Speech to text</label><select class="select" id="stt"></select></div>
       <div class="field"><label for="llm">Language model</label><select class="select" id="llm"></select></div>
       <div class="field"><label for="tts">Text to speech</label><select class="select" id="tts"></select></div>
@@ -80,7 +81,7 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const store = { get(k) { try { return localStorage.getItem("memorize-talk:" + k); } catch { return null; } },
                   set(k, v) { try { localStorage.setItem("memorize-talk:" + k, v); } catch {} } };
-  const FIELDS = ["key", "stt", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf",
+  const FIELDS = ["key", "mic", "stt", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf",
                   "expressive", "end_ms", "end_ms_long", "system"];
   const val = (id) => $(id).type === "checkbox" ? $(id).checked : $(id).value;
   for (const id of FIELDS) {
@@ -117,6 +118,14 @@
       notice("");
     } catch (e) { notice("error", "Could not list the models: " + e.message); }
   }
+  async function mics() {  // labels show once the page may use the mic
+    const list = (await navigator.mediaDevices.enumerateDevices().catch(() => [])).filter((d) => d.kind === "audioinput" && d.deviceId !== "default" && d.deviceId !== "communications");
+    const want = $("mic").value || store.get("mic") || "";
+    $("mic").innerHTML = `<option value="">Default</option>` + list.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `Microphone ${i + 1}`)}</option>`).join("");
+    $("mic").value = list.some((d) => d.deviceId === want) ? want : "";
+  }
+  mics();
+  navigator.mediaDevices.addEventListener?.("devicechange", mics);
   $("key").addEventListener("change", loadModels);
   $("tts").addEventListener("change", voices);
   loadModels();
@@ -137,6 +146,7 @@
   // ---- audio out: Web Audio, pause = suspend (keeps what's queued) ----
   let playCtx = null, nextAt = 0, sources = [], outRate = 24000;
   function play(buf) {
+    if (!playCtx) return;
     const s16 = new Int16Array(buf), f = new Float32Array(s16.length);
     for (let i = 0; i < s16.length; i++) f[i] = s16[i] / 32768;
     const b = playCtx.createBuffer(1, f.length, outRate);
@@ -166,19 +176,27 @@
   async function start() {
     const key = $("key").value.trim();
     if (!key) return notice("error", "Enter an API key first.");
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-    } catch (e) { return notice("error", "No microphone: " + e.message); }
+    // Both contexts are made inside the click: made after the permission prompt, they may stay suspended.
     micCtx = new AudioContext();
+    playCtx = new AudioContext({ sampleRate: outRate });
+    const mic = $("mic").value;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: mic ? { exact: mic } : undefined,
+        echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    } catch (e) { stop(); return notice("error", "No microphone: " + e.message); }
+    mics();
     await micCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
+    await Promise.all([micCtx.resume(), playCtx.resume()]);
     const tap = new AudioWorkletNode(micCtx, "tap");
+    const mute = micCtx.createGain();
+    mute.gain.value = 0;
     micCtx.createMediaStreamSource(stream).connect(tap);
+    tap.connect(mute).connect(micCtx.destination);  // Chromium only runs nodes that lead to the output
     const q = new URLSearchParams({ token: key, rate: String(micCtx.sampleRate), out_rate: "24000" });
     for (const id of ["stt", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf", "expressive", "end_ms", "end_ms_long", "system"]) {
       const v = val(id);
       if (v !== "" && v != null) q.set(id, String(v));
     }
-    playCtx = new AudioContext({ sampleRate: outRate });
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(`${proto}//${location.host}/v1/audio/conversation?${q}`);
     ws.binaryType = "arraybuffer";
@@ -196,6 +214,8 @@
     if (micCtx) micCtx.close();
     stream = micCtx = null;
     clearAudio();
+    if (playCtx) playCtx.close();
+    playCtx = null;
     userTalking = thinking = false;
     paint();
   }
