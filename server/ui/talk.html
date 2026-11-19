@@ -9,7 +9,8 @@
   body{height:auto;min-height:100%;background-repeat:no-repeat} html{background:var(--bg)}  /* the page scrolls here */
   .talk{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:14px;align-items:start}
   /* the conversation stays in view while the settings scroll */
-  .talk > .chat{position:sticky;top:var(--stick-top,66px);height:calc(100vh - var(--stick-top,66px) - 16px);min-height:380px}
+  main{padding-bottom:16px}
+  .talk > .chat{position:sticky;top:var(--stick-top,63px);height:calc(100vh - var(--stick-top,63px) - var(--stick-bottom,16px));min-height:380px}
   .log{display:flex;flex-direction:column;gap:8px;flex:1;min-height:0;overflow-y:auto;padding:4px 2px}
   @media(max-width:980px){.talk{grid-template-columns:1fr} .talk > .chat{position:static;height:auto} .log{min-height:340px;max-height:62vh}}
   .with-btn{display:flex;gap:6px} .with-btn .select{flex:1;min-width:0}
@@ -235,7 +236,11 @@
 
   // ---- the log ----
   const log = $("log");
-  const top = () => document.documentElement.style.setProperty("--stick-top", document.querySelector(".topbar").offsetHeight + 16 + "px");
+  const top = () => {  // the chat panel fills the window below the top bar exactly, within main's padding
+    const pad = getComputedStyle(document.querySelector("main"));
+    document.documentElement.style.setProperty("--stick-top", document.querySelector(".topbar").offsetHeight + parseFloat(pad.paddingTop) + "px");
+    document.documentElement.style.setProperty("--stick-bottom", pad.paddingBottom);
+  };
   top();
   addEventListener("resize", top);
   let partialEl = null, replyEl = null, replyTurn = 0, replyText = "";
