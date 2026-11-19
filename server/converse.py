@@ -71,7 +71,11 @@ DEFAULTS: dict[str, Any] = {
     "expressive": False,  # tell the LLM about the TTS model's style tags
     "rate": RATE,  # sample rate of the microphone audio the client sends
     "out_rate": 24000,  # sample rate of the audio sent back
+    "language": None,  # the language spoken (ISO code or name), a hint for the STT model; None detects it
     "vad_db": 10.0,  # speech: this many dB over the noise floor
+    # Loudness gate: once the user's speech level is known from their answered turns, sounds more than gate_db
+    # under it aren't speech (a TV, a voice across the room). speech_db seeds it, e.g. from an earlier session.
+    "gate": True, "gate_db": 18.0, "speech_db": None,
     "end_ms": 600, "end_ms_long": 1200,
     "speculate": True, "speculate_ms": 240,
     "partials": True, "partial_ms": 700,
@@ -91,7 +95,8 @@ for _k, _v in (_cfg.get("defaults") or {}).items():
 MODEL_DEFAULTS = {t: _cfg.get(t) for t in ("stt", "llm", "tts")}
 
 # Words that carry no meaning of their own: a transcript that changed only by these still fits a speculative reply.
-HESITATIONS = {"um", "uh", "umm", "uhh", "erm", "er", "hmm", "hm", "mm", "mmm", "ah", "eh"}
+HESITATIONS = {"um", "uh", "umm", "uhh", "erm", "er", "hmm", "hm", "mm", "mmm", "ah", "eh",
+               "嗯", "嗯嗯", "啊", "呃", "额", "哦", "唔", "えー", "あの"}  # what a multilingual STT makes of a murmur
 # An interruption made only of these resumes the reply instead.
 ACK_WORDS = HESITATIONS | {"mm-hm", "mhm", "uh-huh", "yeah", "yes", "yep", "right", "okay", "ok", "sure", "i", "see",
                            "go", "on", "got", "it", "alright", "cool", "nice", "wow", "oh"}
@@ -170,14 +175,16 @@ class EnergyVad:
         self.levels: collections.deque = collections.deque([-60.0] * 50, maxlen=150)
         self.n = 0
         self.floor = -60.0
+        self.gate = -100.0  # the loudness gate: quieter frames aren't speech
+        self.db = -100.0  # the last frame's level
 
     def __call__(self, frame: np.ndarray) -> bool:
-        db = 10 * np.log10(float(np.mean(frame ** 2)) + 1e-10)
+        db = self.db = 10 * np.log10(float(np.mean(frame ** 2)) + 1e-10)
         self.levels.append(db)
         self.n += 1
         if self.n % 10 == 0:
             self.floor = min(float(np.percentile(self.levels, 10)), -30.0)
-        return db > max(self.floor + self.margin, -55.0)
+        return db > max(self.floor + self.margin, -55.0, self.gate)
 
 
 # Fillers and backchannels, rendered once per voice: clip_key() -> PCM at out_rate
@@ -334,6 +341,12 @@ class Session:
         self.tasks: set[asyncio.Task] = set()
         # the microphone
         self.vad = EnergyVad(float(cfg["vad_db"]))
+        # the levels of the user's answered turns (dB), for the loudness gate; they never expire on their own
+        self.speech_levels: collections.deque = collections.deque(maxlen=20)
+        if cfg["speech_db"] is not None:
+            self.speech_levels.extend([float(cfg["speech_db"])] * 3)  # counts as three turns: new ones move it slowly
+        self.utt_db: list[float] = []  # the levels of the current utterance's voiced frames
+        self.regate()
         self.inres = Resampler(int(cfg["rate"]), RATE)
         self.buf = np.zeros(0, np.float32)
         self.pre: collections.deque = collections.deque(maxlen=15)  # 300 ms kept from before speech starts
@@ -389,7 +402,9 @@ class Session:
         async with STT.use(self.stt) as w:
             r = await client.post(w.base + "/v1/audio/transcriptions",
                                   files={"file": ("speech.wav", wav_bytes(audio), "audio/wav")},
-                                  data={"model": self.stt, "response_format": "json", **self.cfg["stt_options"]})
+                                  data={"model": self.stt, "response_format": "json",
+                                        **({"language": self.cfg["language"]} if self.cfg["language"] else {}),
+                                        **self.cfg["stt_options"]})
         if r.status_code != 200:
             raise WorkerError(f"{self.stt} failed ({r.status_code}): {r.text[:200]}")
         return str(r.json().get("text") or "").strip()
@@ -556,6 +571,7 @@ class Session:
             if sum(self.onset) >= 3:  # 60 ms of speech in the last 100 ms
                 self.utt = list(self.pre)
                 self.voiced, self.silence, self.partial_at, self.barge = 3, 0, 0, 0
+                self.utt_db = [self.vad.db]
                 self.pause += 1
                 self.speech_end = time.monotonic()
                 self.spawn(self.send({"type": "speech", "speaking": True}))
@@ -568,6 +584,7 @@ class Session:
             if self.silence >= min(spec_frames, max(1, int(cfg["backchannel_ms"]) // FRAME_MS)):
                 self.pause += 1
             self.voiced += 1
+            self.utt_db.append(self.vad.db)
             self.silence = 0
             self.speech_end = time.monotonic()
             if cfg["barge_in"] and self.speaking() and self.audible != "backchannel" and self.held is None:
@@ -663,12 +680,23 @@ class Session:
                 async with self.stt_lock:
                     text = await self.transcribe(np.concatenate(utt))
                 stt_at = time.monotonic()
+            level, before = float(np.percentile(self.utt_db, 75)), self.turn
             await self.user_turn(text, {"speech_end": end_at, "end_detected": detected, "stt": stt_at})
+            if self.turn > before:  # answered: it was the user talking
+                self.speech_levels.append(level)
+                self.regate()
+                await self.send({"type": "level", "speech_db": round(float(np.median(self.speech_levels)), 1),
+                                 "gate_db": round(self.vad.gate, 1) if self.vad.gate > -100 else None})
         except Exception as e:  # noqa: BLE001
             log(f"conversation turn: {e!r}")
             await self.send({"type": "error", "message": str(e)})
         finally:
             self.ending = False
+
+    def regate(self) -> None:
+        """Set the loudness gate from the user's speech level, once two turns (or a seeded level) show it."""
+        on = self.cfg["gate"] and len(self.speech_levels) >= 2
+        self.vad.gate = min(float(np.median(self.speech_levels)) - float(self.cfg["gate_db"]), -25.0) if on else -100.0
 
     # ---- turns ----
     def messages(self, text: str) -> list[dict]:
@@ -892,6 +920,8 @@ def apply_config(cfg: dict, data: dict) -> dict:
             raise SettingError(k, f"unknown setting '{k}'")
         d = DEFAULTS[k]
         try:
+            if k == "speech_db" and v not in (None, ""):
+                v = float(v)
             if isinstance(v, str) and isinstance(d, (dict, list)):
                 v = json.loads(v)  # query parameters arrive as text
             if isinstance(d, bool):
@@ -901,12 +931,14 @@ def apply_config(cfg: dict, data: dict) -> dict:
             elif isinstance(d, (dict, list)) and not isinstance(v, type(d)):
                 raise ValueError
         except (TypeError, ValueError):
-            raise SettingError(k, f"{k} must be {type(d).__name__}, not {v!r}") from None
+            raise SettingError(k, f"{k} must be {'float' if k == 'speech_db' else type(d).__name__}, not {v!r}") from None
         new[k] = None if v == "" else v
     stt, _, tts = resolve(new)
     speech.stream_options(tts, {"model": tts, "voice": new["voice"], "speed": new["speed"], "response_format": "pcm",
                                 "instructions": new["instructions"], "options": dict(new["tts_options"])})
-    settings.check(stt, STT.models[stt].settings, new["stt_options"], speech.STT_STANDARD)
+    settings.check(stt, STT.models[stt].settings,
+                   {**({"language": new["language"]} if new["language"] else {}), **new["stt_options"]},
+                   speech.STT_STANDARD)
     return new
 
 
@@ -970,6 +1002,7 @@ async def conversation(ws: WebSocket) -> None:
                 s.cfg = new
                 s.stt, s.llm, s.tts = models
                 s.vad.margin = float(new["vad_db"])
+                s.regate()
                 s.inres = Resampler(int(new["rate"]), RATE)
                 await s.send({"type": "config", **{k: new[k] for k in DEFAULTS if k != "system"},
                               "stt": s.stt, "llm": s.llm, "tts": s.tts})

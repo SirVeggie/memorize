@@ -57,6 +57,7 @@
       <div class="field"><label for="key">API key</label><input class="input mono" id="key" type="password" autocomplete="off" placeholder="sk-mem-…"></div>
       <div class="field"><label for="mic">Microphone</label><select class="select" id="mic"><option value="">Default</option></select></div>
       <div class="field"><label for="stt">Speech to text</label><select class="select" id="stt"></select></div>
+      <div class="field" id="language-field" hidden><label for="language">Spoken language</label><select class="select" id="language"></select></div>
       <div class="field"><label for="llm">Language model</label><select class="select" id="llm"></select></div>
       <div class="field"><label for="tts">Text to speech</label><select class="select" id="tts"></select></div>
       <div class="field"><label for="voice">Voice</label><select class="select" id="voice"></select></div>
@@ -65,6 +66,7 @@
         <label class="opt"><span>Fillers while it thinks</span><span class="pill"><input type="checkbox" id="fillers" checked><span class="pill-track"><span class="pill-knob"></span></span></span></label>
         <label class="opt"><span>Backchannel while I talk</span><span class="pill"><input type="checkbox" id="backchannel"><span class="pill-track"><span class="pill-knob"></span></span></span></label>
         <label class="opt"><span>Stop when I talk over it</span><span class="pill"><input type="checkbox" id="barge_in" checked><span class="pill-track"><span class="pill-knob"></span></span></span></label>
+        <div class="opt"><span>Ignore quiet sounds <span class="muted small" id="gate-level"></span></span><span class="row"><button class="btn btn-ghost" id="gate-reset" type="button" hidden>Relearn</button><label class="pill"><input type="checkbox" id="gate" checked><span class="pill-track"><span class="pill-knob"></span></span></label></span></div>
         <label class="opt"><span>Ignore the mic while it speaks</span><span class="pill"><input type="checkbox" id="deaf"><span class="pill-track"><span class="pill-knob"></span></span></span></label>
         <label class="opt"><span>Expressive (style tags)</span><span class="pill"><input type="checkbox" id="expressive"><span class="pill-track"><span class="pill-knob"></span></span></span></label>
         <label class="opt"><span>End of turn (ms)</span><input class="input num mono" id="end_ms" type="number" value="600" step="20"></label>
@@ -81,7 +83,7 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const store = { get(k) { try { return localStorage.getItem("memorize-talk:" + k); } catch { return null; } },
                   set(k, v) { try { localStorage.setItem("memorize-talk:" + k, v); } catch {} } };
-  const FIELDS = ["key", "mic", "stt", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf",
+  const FIELDS = ["key", "mic", "stt", "language", "gate", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf",
                   "expressive", "end_ms", "end_ms_long", "system"];
   const val = (id) => $(id).type === "checkbox" ? $(id).checked : $(id).value;
   for (const id of FIELDS) {
@@ -97,8 +99,26 @@
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
     return r.json();
   }
+  let sttModels = [];
+  function languages() {  // from the STT model's own settings; hidden when it takes no language
+    const m = sttModels.find((x) => x.id === $("stt").value);
+    const opts = m?.settings?.properties?.language?.oneOf || [];
+    $("language-field").hidden = !opts.length;
+    const want = $("language").value || store.get("language") || "";
+    $("language").innerHTML = opts.map((o) => `<option value="${esc(o.const ?? "")}">${esc(o.title || o.const)}</option>`).join("");
+    $("language").value = opts.some((o) => (o.const ?? "") === want) ? want : "";
+  }
+  // The user's speech level, learned from answered turns and kept across sessions for the loudness gate
+  function showLevel() {
+    const db = store.get("speech_db");
+    $("gate-level").textContent = db ? `(you: ${db} dB)` : "";
+    $("gate-reset").hidden = !db;
+  }
+  $("gate-reset").addEventListener("click", () => { try { localStorage.removeItem("memorize-talk:speech_db"); } catch {} showLevel(); });
+  showLevel();
   async function fill(id, type) {
     const list = (await api(`/v1/models?type=${type}`)).data;
+    if (type === "stt") sttModels = list;
     const want = store.get(id);
     $(id).innerHTML = list.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}${m.loaded ? " · loaded" : ""}</option>`).join("");
     const pick = list.find((m) => m.id === want) || list.find((m) => m.loaded) || list.find((m) => m.default) || list[0];
@@ -115,6 +135,7 @@
     try {
       await Promise.all([fill("stt", "stt"), fill("llm", "llm"), fill("tts", "tts")]);
       await voices();
+      languages();
       notice("");
     } catch (e) { notice("error", "Could not list the models: " + e.message); }
   }
@@ -128,6 +149,7 @@
   navigator.mediaDevices.addEventListener?.("devicechange", mics);
   $("key").addEventListener("change", loadModels);
   $("tts").addEventListener("change", voices);
+  $("stt").addEventListener("change", languages);
   loadModels();
 
   // ---- the log ----
@@ -193,7 +215,9 @@
     micCtx.createMediaStreamSource(stream).connect(tap);
     tap.connect(mute).connect(micCtx.destination);  // Chromium only runs nodes that lead to the output
     const q = new URLSearchParams({ token: key, rate: String(micCtx.sampleRate), out_rate: "24000" });
-    for (const id of ["stt", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf", "expressive", "end_ms", "end_ms_long", "system"]) {
+    if (!$("language-field").hidden && $("language").value) q.set("language", $("language").value);
+    if (store.get("speech_db")) q.set("speech_db", store.get("speech_db"));
+    for (const id of ["stt", "llm", "tts", "voice", "gate", "speculate", "fillers", "backchannel", "barge_in", "deaf", "expressive", "end_ms", "end_ms_long", "system"]) {
       const v = val(id);
       if (v !== "" && v != null) q.set(id, String(v));
     }
@@ -255,6 +279,7 @@
         if (e.interrupted) add("event cut", "you talked over it");
         replyEl = null; paint(); break;
       case "reset": log.replaceChildren(); break;
+      case "level": store.set("speech_db", String(e.speech_db)); showLevel(); break;
     }
   }
 

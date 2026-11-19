@@ -208,6 +208,10 @@ What it does to answer sooner (`server/converse.py`):
 - **End of speech**: a voice detector (loudness over the tracked noise floor; use a headset or an echo-cancelled mic).
   A turn ends after `end_ms` of silence when its transcript ends a sentence, after `end_ms_long` when it trails off
   ("and...", no closing punctuation). A transcript that's empty or only "um" is not a turn.
+- **Loudness gate**: the level of each answered turn is kept (the last 20, not reset by time or by `reset`); from the
+  second one on, sounds more than `gate_db` under their median aren't speech, so a murmur from across the room or a
+  quiet TV doesn't start a turn. After each answered turn the server sends `{"type":"level","speech_db"}`; a client
+  that passes it back as `speech_db` on its next connection starts with the gate on (it counts as three turns).
 - **Partial transcripts** while the user talks (`partial_ms`), by transcribing the utterance again.
 - **Speculation**: at a pause of `speculate_ms` the utterance is transcribed and the reply starts, LLM and TTS, with
   its audio held back. When the pause ends the turn and the transcript means the same (hesitations aside), the audio
@@ -224,8 +228,9 @@ What it does to answer sooner (`server/converse.py`):
 
 Settings, as query parameters (`?token=...&voice=narrator&end_ms=500`) or `{"type":"config", ...}`: `stt`, `llm`,
 `tts`, `voice`, `speed`, `instructions` (the TTS voice description), `tts_options`, `stt_options`, `llm_options`
-(objects; as JSON text in a query), `system` (the LLM's instructions), `expressive`, `rate` (the microphone's sample
-rate, default 16000), `out_rate` (the audio sent back, default 24000), `vad_db` (10), `end_ms` (600), `end_ms_long`
+(objects; as JSON text in a query), `system` (the LLM's instructions), `expressive`, `language` (a hint for the STT
+model, e.g. `en`; empty detects it), `rate` (the microphone's sample rate, default 16000), `out_rate` (the audio sent
+back, default 24000), `vad_db` (10), `gate` (true), `gate_db` (18), `speech_db` (see below), `end_ms` (600), `end_ms_long`
 (1200), `speculate` (true), `speculate_ms` (240), `partials` (true), `partial_ms` (700), `early_clause` (true),
 `barge_in` (true), `barge_ms` (300), `deaf` (false: ignore the mic while speaking, for a speaker without echo
 cancellation), `fillers` (true), `filler_wait_ms` (300), `filler_phrases` (`{"question": [...], "statement": [...]}`),
