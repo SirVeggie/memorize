@@ -58,8 +58,16 @@ guess what they meant.
 - Write plain spoken sentences: no markdown, lists, emoji, code or URLs.
 - Keep it short, usually one to three sentences, unless asked for more. Start with the most useful sentence.
 - If the user's words were only a hesitation or noise, or clearly unfinished, reply exactly <silent>.""").strip()
-EXPRESSIVE = ("You can set the tone of voice: start a sentence with a tag in square brackets, such as {tags}. "
-              "It lasts until another tag, or [normal]. Use it sparingly, where it fits.")
+# Told to the LLM when `expressive` is on: the TTS model's own tags, or (free-form models) how to write one
+EXPRESSIVE = ("You can set the tone of voice: start a sentence with one of these tags in square brackets: {tags}. "
+              "It lasts until another tag, or [normal]. Use them sparingly, where the feeling changes.")
+EXPRESSIVE_SOUNDS = "You can also make a sound where it happens in a sentence, with one of these tags: {tags}."
+EXPRESSIVE_FREE = (
+    "You can set the tone of voice: start a sentence with a tag in square brackets, a few words that describe how "
+    "it's said (emotion, pace, energy), such as [happy], [whispering], [warm, teasing, a little smug] or "
+    "[tired, speaking slowly]. Describe the delivery, not the speaker (no gender or age). A tag isn't a sound: "
+    "write [laughing], not [laugh]. It lasts until another tag, or [normal]. Use tags sparingly, where the feeling "
+    "changes.")
 
 # Every setting a client may send (query parameters or a config message), with its default; config.yaml's converse:
 # defaults: overrides these.
@@ -702,9 +710,12 @@ class Session:
     def messages(self, text: str) -> list[dict]:
         system = self.cfg["system"] or INSTRUCTIONS
         cfg = TTS.models[self.tts]
-        if self.cfg["expressive"] and (cfg.style_tags or cfg.free_form_styles):
-            tags = ", ".join(f"[{t}]" for t in (cfg.style_tags or ["whispering", "happy", "sad"])[:8])
-            system += "\n" + EXPRESSIVE.format(tags=tags)
+        if self.cfg["expressive"] and cfg.free_form_styles:
+            system += "\n" + EXPRESSIVE_FREE
+        elif self.cfg["expressive"] and cfg.style_tags:
+            system += "\n" + EXPRESSIVE.format(tags=", ".join(f"[{t}]" for t in cfg.style_tags))
+        if self.cfg["expressive"] and cfg.sound_tags:
+            system += " " + EXPRESSIVE_SOUNDS.format(tags=", ".join(f"[{t}]" for t in cfg.sound_tags))
         return [{"role": "system", "content": system}, *self.history[-int(self.cfg["max_history"]):],
                 {"role": "user", "content": text}]
 
