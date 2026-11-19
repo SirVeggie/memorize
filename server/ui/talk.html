@@ -6,9 +6,20 @@
 <title>Memorize · Talk</title>
 <link rel="stylesheet" href="/ui/app.css">
 <style>
+  body{height:auto;min-height:100%;background-repeat:no-repeat} html{background:var(--bg)}  /* the page scrolls here */
   .talk{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:14px;align-items:start}
-  @media(max-width:980px){.talk{grid-template-columns:1fr}}
-  .log{display:flex;flex-direction:column;gap:8px;min-height:340px;max-height:62vh;overflow-y:auto;padding:4px 2px}
+  /* the conversation stays in view while the settings scroll */
+  .talk > .chat{position:sticky;top:var(--stick-top,66px);height:calc(100vh - var(--stick-top,66px) - 16px);min-height:380px}
+  .log{display:flex;flex-direction:column;gap:8px;flex:1;min-height:0;overflow-y:auto;padding:4px 2px}
+  @media(max-width:980px){.talk{grid-template-columns:1fr} .talk > .chat{position:static;height:auto} .log{min-height:340px;max-height:62vh}}
+  .with-btn{display:flex;gap:6px} .with-btn .select{flex:1;min-width:0}
+  .tts-set{display:flex;flex-direction:column;gap:10px;padding:10px 12px;border-radius:12px;background:rgba(0,0,0,.18)}
+  .tts-set h3{margin:4px 0 0;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+  .tts-set details summary{cursor:pointer;color:var(--muted);font-size:12px}
+  .tts-set details[open] summary{margin-bottom:10px}
+  .tts-set details > div{display:flex;flex-direction:column;gap:10px}
+  .slider{display:flex;align-items:center;gap:8px} .slider input[type=range]{flex:1;min-width:0;accent-color:var(--accent)} .slider .num{width:64px}
+  .ends{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:-4px}
   .msg{max-width:78%;padding:8px 11px;border-radius:12px;line-height:1.5;white-space:pre-wrap}
   .msg.user{align-self:flex-end;background:rgba(255,255,255,.07)}
   .msg.user.partial{color:var(--muted);font-style:italic}
@@ -37,7 +48,7 @@
 </header>
 <main>
   <div class="talk">
-    <div class="panel">
+    <div class="panel chat">
       <div class="panel-head">
         <button class="btn btn-primary bigbtn" id="start">Start talking</button>
         <span class="st" id="state"><i></i>Off</span>
@@ -60,7 +71,8 @@
       <div class="field" id="language-field" hidden><label for="language">Spoken language</label><select class="select" id="language"></select></div>
       <div class="field"><label for="llm">Language model</label><select class="select" id="llm"></select></div>
       <div class="field"><label for="tts">Text to speech</label><select class="select" id="tts"></select></div>
-      <div class="field"><label for="voice">Voice</label><select class="select" id="voice"></select></div>
+      <div class="field"><label for="voice">Voice</label><div class="with-btn"><select class="select" id="voice"></select><button class="icon-btn" id="tts-cog" type="button" aria-label="Voice model settings" hidden><span class="icon"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/><circle cx="8" cy="8" r="4.3"/></svg></span></button></div></div>
+      <div class="tts-set" id="tts-set" hidden></div>
       <div class="opts">
         <label class="opt"><span>Start replies during pauses</span><span class="pill"><input type="checkbox" id="speculate" checked><span class="pill-track"><span class="pill-knob"></span></span></span></label>
         <label class="opt"><span>Fillers while it thinks</span><span class="pill"><input type="checkbox" id="fillers" checked><span class="pill-track"><span class="pill-knob"></span></span></span></label>
@@ -71,6 +83,8 @@
         <label class="opt"><span>Expressive (style tags)</span><span class="pill"><input type="checkbox" id="expressive"><span class="pill-track"><span class="pill-knob"></span></span></span></label>
         <label class="opt"><span>End of turn (ms)</span><input class="input num mono" id="end_ms" type="number" value="600" step="20"></label>
         <label class="opt"><span>… when it trails off</span><input class="input num mono" id="end_ms_long" type="number" value="1200" step="20"></label>
+        <label class="opt"><span>Shortest sound (ms)</span><input class="input num mono" id="min_sound_ms" type="number" value="250" step="10"></label>
+        <label class="opt"><span>Pause after a filler (ms)</span><input class="input num mono" id="filler_gap_ms" type="number" value="600" step="50"></label>
       </div>
       <div class="field"><label for="system">Instructions</label><textarea class="input" id="system" placeholder="Default: a short-spoken voice assistant"></textarea></div>
     </div>
@@ -84,7 +98,7 @@
   const store = { get(k) { try { return localStorage.getItem("memorize-talk:" + k); } catch { return null; } },
                   set(k, v) { try { localStorage.setItem("memorize-talk:" + k, v); } catch {} } };
   const FIELDS = ["key", "mic", "stt", "language", "gate", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf",
-                  "expressive", "end_ms", "end_ms_long", "system"];
+                  "expressive", "end_ms", "end_ms_long", "min_sound_ms", "filler_gap_ms", "system"];
   const val = (id) => $(id).type === "checkbox" ? $(id).checked : $(id).value;
   for (const id of FIELDS) {
     const saved = store.get(id);
@@ -119,6 +133,7 @@
   async function fill(id, type) {
     const list = (await api(`/v1/models?type=${type}`)).data;
     if (type === "stt") sttModels = list;
+    if (type === "tts") ttsModels = list;
     const want = store.get(id);
     $(id).innerHTML = list.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}${m.loaded ? " · loaded" : ""}</option>`).join("");
     const pick = list.find((m) => m.id === want) || list.find((m) => m.loaded) || list.find((m) => m.default) || list[0];
@@ -130,12 +145,78 @@
     $("voice").innerHTML = (r.voices || []).map((v) => `<option>${esc(v)}</option>`).join("");
     $("voice").value = (r.voices || []).includes(want) ? want : (r.default || "");
   }
+  // ---- the voice model's settings, built from its published schema (only changed values are kept, per model) ----
+  let ttsModels = [];
+  const ttsKey = () => "tts_settings:" + $("tts").value;
+  const ttsProps = () => ttsModels.find((m) => m.id === $("tts").value)?.settings?.properties || {};
+  function ttsSaved() { try { return JSON.parse(store.get(ttsKey()) || "{}") || {}; } catch { return {}; } }
+  function ttsValues() {
+    const props = ttsProps();
+    return Object.fromEntries(Object.entries(ttsSaved()).filter(([k]) => props[k] && !props[k]["x-hidden"]));
+  }
+  function ttsSet(name, value) {
+    const s = ttsSaved(), d = ttsProps()[name]?.default;
+    if (value === d || (value === "" && (d == null || d === ""))) delete s[name]; else s[name] = value;
+    store.set(ttsKey(), JSON.stringify(s));
+    $("tts-reset").hidden = !Object.keys(s).length;
+  }
+  function control(name, p, v) {
+    const types = [p.type].flat();
+    const title = esc(p.title || name);
+    const opts = p.oneOf || (p.enum || []).map((x) => ({ const: x }));
+    const kind = opts.length ? "select" : p["x-control"] || (types.includes("boolean") ? "toggle"
+      : types.some((t) => t === "number" || t === "integer") ? (p.minimum != null && p.maximum != null ? "slider" : "number")
+      : (p.maxLength || 0) > 120 ? "textarea" : "text");
+    const attr = `data-name="${esc(name)}"`;
+    if (opts.length) return `<div class="field"><label>${title}</label><select class="select" ${attr}>${opts.map((o) =>
+      `<option value="${esc(JSON.stringify(o.const ?? null))}"${JSON.stringify(o.const ?? null) === JSON.stringify(v ?? null) ? " selected" : ""}>${esc(o.title ?? o.const)}</option>`).join("")}</select></div>`;
+    if (kind === "toggle") return `<label class="opt"><span>${title}</span><span class="pill"><input type="checkbox" ${attr}${v ? " checked" : ""}><span class="pill-track"><span class="pill-knob"></span></span></span></label>`;
+    if (kind === "slider") {
+      const step = p["x-step"] ?? (types.includes("integer") ? 1 : (p.maximum - p.minimum) / 100);
+      const ends = p["x-ends"] ? `<div class="ends"><span>${esc(p["x-ends"][0])}</span><span>${esc(p["x-ends"][1])}</span></div>` : "";
+      return `<div class="field"><label>${title}</label><div class="slider"><input type="range" ${attr} min="${p.minimum}" max="${p.maximum}" step="${step}" value="${esc(v)}"><input class="input num mono" type="number" min="${p.minimum}" max="${p.maximum}" step="${step}" value="${esc(v)}"></div>${ends}</div>`;
+    }
+    if (kind === "number") return `<label class="opt"><span>${title}</span><input class="input num mono" type="number" ${attr} value="${esc(v ?? "")}"${p.minimum != null ? ` min="${p.minimum}"` : ""}${p.maximum != null ? ` max="${p.maximum}"` : ""}></label>`;
+    if (kind === "textarea") return `<div class="field"><label>${title}</label><textarea class="input" ${attr}>${esc(v ?? "")}</textarea></div>`;
+    return `<div class="field"><label>${title}</label><input class="input" ${attr} value="${esc(v ?? "")}"></div>`;
+  }
+  function renderTts() {
+    const props = Object.entries(ttsProps()).filter(([, p]) => !p["x-hidden"])
+      .sort((a, b) => (a[1]["x-order"] ?? 99) - (b[1]["x-order"] ?? 99));
+    $("tts-cog").hidden = !props.length;
+    if (!props.length) { $("tts-set").hidden = true; $("tts-cog").classList.remove("on"); }
+    const saved = ttsSaved();
+    const html = (list) => {
+      let out = "", group = null;
+      for (const [name, p] of list) {
+        if ((p["x-group"] || null) !== group && (group = p["x-group"] || null)) out += `<h3>${esc(group)}</h3>`;
+        out += control(name, p, name in saved ? saved[name] : p.default);
+      }
+      return out;
+    };
+    const main = props.filter(([, p]) => !p["x-advanced"]), adv = props.filter(([, p]) => p["x-advanced"]);
+    $("tts-set").innerHTML = `<div class="row"><span class="small muted">${esc($("tts").value)}</span><div class="head-right"><button class="btn btn-ghost" id="tts-reset" type="button"${Object.keys(saved).length ? "" : " hidden"}>Reset</button></div></div>`
+      + html(main) + (adv.length ? `<details><summary>Advanced</summary><div>${html(adv)}</div></details>` : "");
+    $("tts-reset").onclick = () => { store.set(ttsKey(), "{}"); renderTts(); };
+    for (const el of $("tts-set").querySelectorAll("[data-name]")) {
+      const read = () => el.type === "checkbox" ? el.checked : el.type === "range" || el.type === "number" ? (el.value === "" ? "" : Number(el.value))
+        : el.tagName === "SELECT" ? JSON.parse(el.value) : el.value;
+      if (el.type === "range") {  // the slider and its number field move together
+        const box = el.nextElementSibling;
+        el.addEventListener("input", () => { box.value = el.value; });
+        box.addEventListener("change", () => { el.value = box.value; box.value = el.value; el.dispatchEvent(new Event("change")); });
+      }
+      el.addEventListener("change", () => ttsSet(el.dataset.name, read()));
+    }
+  }
+  $("tts-cog").onclick = () => { $("tts-set").hidden = !$("tts-set").hidden; $("tts-cog").classList.toggle("on", !$("tts-set").hidden); };
   async function loadModels() {
     if (!$("key").value.trim()) return notice("info", "Enter an API key that may use speech and LLMs.");
     try {
       await Promise.all([fill("stt", "stt"), fill("llm", "llm"), fill("tts", "tts")]);
       await voices();
       languages();
+      renderTts();
       notice("");
     } catch (e) { notice("error", "Could not list the models: " + e.message); }
   }
@@ -148,15 +229,23 @@
   mics();
   navigator.mediaDevices.addEventListener?.("devicechange", mics);
   $("key").addEventListener("change", loadModels);
-  $("tts").addEventListener("change", voices);
+  $("tts").addEventListener("change", () => { voices(); renderTts(); });
   $("stt").addEventListener("change", languages);
   loadModels();
 
   // ---- the log ----
   const log = $("log");
+  const top = () => document.documentElement.style.setProperty("--stick-top", document.querySelector(".topbar").offsetHeight + 16 + "px");
+  top();
+  addEventListener("resize", top);
   let partialEl = null, replyEl = null, replyTurn = 0, replyText = "";
-  function stick(fn) { const end = log.scrollHeight - log.scrollTop - log.clientHeight < 40; fn(); if (end) log.scrollTop = log.scrollHeight; }
-  function add(cls, html) { const d = document.createElement("div"); d.className = cls; d.innerHTML = html; stick(() => log.append(d)); return d; }
+  // Follow the end of the log while the user hasn't scrolled up: every change (new rows, partials, reply text,
+  // timing chips) scrolls it down, so growing text can't leave it behind.
+  let following = true;
+  log.addEventListener("scroll", () => { following = log.scrollHeight - log.scrollTop - log.clientHeight < 60; });
+  new MutationObserver(() => { if (following) log.scrollTop = log.scrollHeight; })
+    .observe(log, { childList: true, subtree: true, characterData: true });
+  function add(cls, html) { const d = document.createElement("div"); d.className = cls; d.innerHTML = html; log.append(d); return d; }
   function partial(text) { if (!partialEl) partialEl = add("msg user partial", ""); partialEl.textContent = text; }
   function times(t) {
     if (!t) return "";
@@ -217,10 +306,15 @@
     const q = new URLSearchParams({ token: key, rate: String(micCtx.sampleRate), out_rate: "24000" });
     if (!$("language-field").hidden && $("language").value) q.set("language", $("language").value);
     if (store.get("speech_db")) q.set("speech_db", store.get("speech_db"));
-    for (const id of ["stt", "llm", "tts", "voice", "gate", "speculate", "fillers", "backchannel", "barge_in", "deaf", "expressive", "end_ms", "end_ms_long", "system"]) {
+    for (const id of ["stt", "llm", "tts", "voice", "gate", "speculate", "fillers", "backchannel", "barge_in", "deaf", "expressive", "end_ms", "end_ms_long", "min_sound_ms", "filler_gap_ms", "system"]) {
       const v = val(id);
       if (v !== "" && v != null) q.set(id, String(v));
     }
+    // the voice model's own settings: speed and instructions are settings of the conversation, the rest options
+    const { speed, instructions, ...opts } = ttsValues();
+    if (speed != null) q.set("speed", String(speed));
+    if (instructions) q.set("instructions", instructions);
+    if (Object.keys(opts).length) q.set("tts_options", JSON.stringify(opts));
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(`${proto}//${location.host}/v1/audio/conversation?${q}`);
     ws.binaryType = "arraybuffer";
@@ -252,7 +346,7 @@
       case "speech": userTalking = e.speaking; paint(); break;
       case "transcript":
         if (!e.final) { partial(e.text); break; }
-        if (e.ignored) { if (partialEl) partialEl.remove(); partialEl = null; add("event", `heard “${esc(e.text)}”, nothing to answer`); break; }
+        if (e.ignored) { if (partialEl) partialEl.remove(); partialEl = null; add("event", e.text ? `heard “${esc(e.text)}”, nothing to answer` : `ignored ${esc(e.why || "a sound")}`); break; }
         if (partialEl) { partialEl.classList.remove("partial"); partialEl.textContent = e.text; } else add("msg user", esc(e.text));
         partialEl = null; thinking = true; paint(); break;
       case "speculation":

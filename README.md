@@ -212,6 +212,8 @@ What it does to answer sooner (`server/converse.py`):
   second one on, sounds more than `gate_db` under their median aren't speech, so a murmur from across the room or a
   quiet TV doesn't start a turn. After each answered turn the server sends `{"type":"level","speech_db"}`; a client
   that passes it back as `speech_db` on its next connection starts with the gate on (it counts as three turns).
+- **Short sounds**: an utterance needs `min_sound_ms` of unbroken sound (a 20 ms dip allowed). A knock or a bump is
+  shorter; even "yeah" is longer. Shorter ones are dropped before they're transcribed.
 - **Partial transcripts** while the user talks (`partial_ms`), by transcribing the utterance again.
 - **Speculation**: at a pause of `speculate_ms` the utterance is transcribed and the reply starts, LLM and TTS, with
   its audio held back. When the pause ends the turn and the transcript means the same (hesitations aside), the audio
@@ -219,7 +221,8 @@ What it does to answer sooner (`server/converse.py`):
 - **Streaming**: the TTS speaks the reply while the LLM writes it, cut as the TTS stream cuts (the first piece may end
   at a clause), with the model's own streaming mode and style tags (`expressive` tells the LLM about them).
 - **Fillers**: phrases rendered in the session's voice when it opens. When the reply's first audio isn't there
-  `filler_wait_ms` after the turn ended, one plays (a question gets "Hmm."-like ones, a statement "Okay."-like ones).
+  `filler_wait_ms` after the turn ended, one plays (a question gets "Hmm."-like ones, a statement "Okay."-like ones), then `filler_gap_ms` of silence before
+  the reply, as a person would pause.
 - **Backchannels** (off by default): "Mm-hm." in a long pause while the user is still talking.
 - **Barge-in**: the user talking over a reply pauses the client's playback. If the utterance was only "yeah",
   "mm-hm" or noise, playback resumes; when it has real words, the client drops its audio and the reply stays in the
@@ -233,7 +236,8 @@ model, e.g. `en`; empty detects it), `rate` (the microphone's sample rate, defau
 back, default 24000), `vad_db` (10), `gate` (true), `gate_db` (18), `speech_db` (see below), `end_ms` (600), `end_ms_long`
 (1200), `speculate` (true), `speculate_ms` (240), `partials` (true), `partial_ms` (700), `early_clause` (true),
 `barge_in` (true), `barge_ms` (300), `deaf` (false: ignore the mic while speaking, for a speaker without echo
-cancellation), `fillers` (true), `filler_wait_ms` (300), `filler_phrases` (`{"question": [...], "statement": [...]}`),
+cancellation), `min_sound_ms` (250: the continuous sound an utterance needs; knocks are shorter), `fillers` (true),
+`filler_wait_ms` (300), `filler_gap_ms` (600: silence between a filler and the reply), `filler_phrases` (`{"question": [...], "statement": [...]}`),
 `backchannel` (false), `backchannel_ms` (460), `backchannel_phrases`, `max_history` (40 messages). TTS and STT
 options are checked against those models' `settings`; a bad value closes the handshake (4400), or is an error message
 on a config message.

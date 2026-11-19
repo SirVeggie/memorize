@@ -85,12 +85,16 @@ DEFAULTS: dict[str, Any] = {
     # under it aren't speech (a TV, a voice across the room). speech_db seeds it, e.g. from an earlier session.
     "gate": True, "gate_db": 18.0, "speech_db": None,
     "end_ms": 600, "end_ms_long": 1200,
+    # An utterance needs this much continuous sound (a 20 ms dip allowed): a knock or a bump is shorter, while even
+    # "yeah" is one unbroken sound. Shorter ones are dropped before they're transcribed.
+    "min_sound_ms": 250,
     "speculate": True, "speculate_ms": 240,
     "partials": True, "partial_ms": 700,
     "early_clause": True,  # the first TTS piece may end at a clause instead of a sentence
     "barge_in": True, "barge_ms": 300,
     "deaf": False,  # ignore the microphone while speaking (no echo cancellation, no headphones)
     "fillers": True, "filler_wait_ms": 300,
+    "filler_gap_ms": 600,  # silence between a filler and the reply after it, as a person would pause
     "filler_phrases": {"question": ["Hmm.", "Let me think.", "Good question."],
                        "statement": ["Mm.", "Okay.", "Right.", "I see."]},
     "backchannel": False, "backchannel_ms": 460,
@@ -362,6 +366,7 @@ class Session:
         # the user's current utterance
         self.utt: list[np.ndarray] | None = None
         self.voiced = 0  # voiced frames in it
+        self.run = self.max_run = 0  # its current and longest continuous sound, in frames
         self.silence = 0  # frames of silence since its last voiced frame
         self.speech_end = 0.0  # when its last voiced frame came in
         self.pause = 0  # goes up whenever the user speaks again after a pause: what was decided at it is stale
@@ -380,6 +385,7 @@ class Session:
         self.sending: Segment | None = None
         self.play_until = 0.0  # when the client will have played everything sent (estimated)
         self.audible = ""  # the kind of segment sent last (reply, filler, backchannel)
+        self.last_seg: tuple[str, int] | None = None  # ... and its turn
         self.speaker_task = self.spawn(self.speaker())
         # Barge-in pauses the client's playback until the utterance shows whether it was a real interruption:
         # (reply playing, seconds of it played, when paused)
@@ -579,6 +585,7 @@ class Session:
             if sum(self.onset) >= 3:  # 60 ms of speech in the last 100 ms
                 self.utt = list(self.pre)
                 self.voiced, self.silence, self.partial_at, self.barge = 3, 0, 0, 0
+                self.run = self.max_run = 3
                 self.utt_db = [self.vad.db]
                 self.pause += 1
                 self.speech_end = time.monotonic()
@@ -593,6 +600,8 @@ class Session:
                 self.pause += 1
             self.voiced += 1
             self.utt_db.append(self.vad.db)
+            self.run = self.run + 1 + self.silence if self.silence <= 1 else 1
+            self.max_run = max(self.max_run, self.run)
             self.silence = 0
             self.speech_end = time.monotonic()
             if cfg["barge_in"] and self.speaking() and self.audible != "backchannel" and self.held is None:
@@ -637,9 +646,13 @@ class Session:
             if self.held is not None and len([w for w in meaning(text) if w not in ACK_WORDS]) >= 2:
                 await self.interrupt("barge-in")  # real words: no need to wait for the end of the utterance
 
+    def long_enough(self) -> bool:
+        return self.max_run * FRAME_MS >= self.cfg["min_sound_ms"]
+
     async def at_pause(self, pause: int, frames: int) -> None:
         """A pause: transcribe what was said, and start a reply on it in case the pause ends the turn."""
-        if self.utt is None:
+        if self.utt is None or not self.long_enough():
+            self.check_end()
             return
         audio = np.concatenate(self.utt[:frames])
         async with self.stt_lock:
@@ -674,8 +687,10 @@ class Session:
             self.utt = None
             self.onset.clear()
             await self.send({"type": "speech", "speaking": False})
-            if self.voiced * FRAME_MS < 120:  # a click or a cough
+            if not self.long_enough():  # a knock, a bump, a click
                 self.drop_spec("too short")
+                await self.send({"type": "transcript", "text": "", "final": True, "ignored": True,
+                                 "why": f"a short sound ({self.max_run * FRAME_MS} ms)"})
                 await self.resume()
                 return
             if self.candidate_task is not None and not self.candidate_task.done():
@@ -791,7 +806,14 @@ class Session:
                     now = time.monotonic()
                     if first:
                         first = False
-                        self.audible = seg.kind
+                        if seg.kind == "reply" and self.last_seg == ("filler", seg.turn) and self.cfg["filler_gap_ms"] > 0:
+                            # a pause after "Hmm." before the answer, as a person would take
+                            gap = bytes(int(out_rate * self.cfg["filler_gap_ms"] / 1000) * 2)
+                            async with self.send_lock:
+                                await self.ws.send_bytes(gap)
+                            self.play_until = max(self.play_until, now) + len(gap) / 2 / out_rate
+                            now = time.monotonic()
+                        self.audible, self.last_seg = seg.kind, (seg.kind, seg.turn)
                         if seg.reply is not None:
                             seg.reply.play_start = max(now, self.play_until)
                             seg.reply.marks.setdefault("sent", now)
