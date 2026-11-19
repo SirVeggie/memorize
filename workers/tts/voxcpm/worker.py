@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 import numpy as np
+import soundfile as sf
 import torch
 import uvicorn
 from fastapi import FastAPI, HTTPException
@@ -76,6 +78,25 @@ def transcript_of(path: Path) -> str | None:
 
 _caches: dict[tuple, dict] = {}
 
+# With a transcript the model continues the clip, so a take first copies the pause the speaker would leave after the
+# clip's last sentence: 0.5-0.8 s of silence for a slow speaker, generated (and waited for) before the voice starts.
+# Padding the continued clip with silence makes that pause already over: measured with a slow clip, the voice then
+# starts after ~110 ms instead of ~660 ms, with the same pacing afterwards. 1.8 s was nearly as good; 0 turns it off.
+PROMPT_PAD = float(os.environ.get("VOXCPM_PROMPT_PAD", "2.5"))
+PADDED_DIR = Path(tempfile.gettempdir()) / "memorize-voxcpm-prompts"
+
+
+def padded_clip(path: Path) -> Path:
+    """The clip with PROMPT_PAD seconds of silence after it, written once per clip version."""
+    if PROMPT_PAD <= 0:
+        return path
+    out = PADDED_DIR / f"{path.stem}-{int(path.stat().st_mtime)}-{PROMPT_PAD:g}.wav"
+    if not out.exists():
+        x, rate = sf.read(path, dtype="float32")
+        PADDED_DIR.mkdir(parents=True, exist_ok=True)
+        sf.write(out, np.concatenate([x, np.zeros((int(PROMPT_PAD * rate),) + x.shape[1:], dtype=x.dtype)]), rate)
+    return out
+
 
 def voice_cache(name: str) -> dict | None:
     """The encoded prompt for a voice (VoxCPM2's prompt cache), built once per clip and transcript version.
@@ -92,7 +113,7 @@ def voice_cache(name: str) -> dict | None:
         with lock, torch.inference_mode():
             _caches[key] = model.tts_model.build_prompt_cache(
                 reference_wav_path=str(path),
-                **({"prompt_wav_path": str(path), "prompt_text": transcript} if transcript else {}))
+                **({"prompt_wav_path": str(padded_clip(path)), "prompt_text": transcript} if transcript else {}))
     return _caches[key]
 
 
