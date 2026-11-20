@@ -47,6 +47,7 @@ Keeper template: `audio` (named memorize). Start by hand with `serve.cmd`.
   llama.cpp's `llama-server`), `tts/` (Kokoro, Chatterbox, VoxCPM2, ZONOS3-Mini), `post/` (LavaSR upsampling).
 - `guides/`: Markdown guides for each speech model, served by `/stt|tts/v1/models/{id}`.
 - `tools/import_llama_swap.py`: converts a llama-swap config into `llm.yaml`.
+- `tools/lora/`: making a VoxCPM2 voice LoRA from a character's voice lines (download, split, pick clips, train); see its README.
 - `state/` (not in git): learned footprints, pinned sets, API keys and the login.
 
 The LLMs run llama.cpp's `llama-server` with models in `C:\llm-models` (the per-machine macros at the top of
@@ -315,7 +316,7 @@ resumes after. It costs ~120 W while it runs (the card at working clocks), 225 M
 | `kokoro-cpu` | tts | `workers/tts/kokoro` | Same model on CPU. |
 | `chatterbox-nano` (alias `nano`) | tts | `workers/tts/chatterbox` | GPU. Voice `default`, or any `voices/<name>.wav` (5-10 s clean clip). Supports `[laugh]`, `[sigh]`, `[chuckle]`. |
 | `chatterbox-turbo` (alias `turbo`) | tts | `workers/tts/chatterbox` | GPU, ~3.3 GB. Larger Chatterbox (350M): better quality, ~1 s first audio. Same voices folder and tags as Nano. |
-| `voxcpm2` (alias `vox`, `voxcpm`) | tts | `workers/tts/voxcpm` | GPU, ~7.4 GB, 48 kHz, `streaming: native`. Voice design via the `instructions` field, cloning from `voices/<name>.wav` (+ optional `<name>.txt` transcript). Uses `torch.compile` through triton-windows; loading takes ~75 s. |
+| `voxcpm2` (alias `vox`, `voxcpm`) | tts | `workers/tts/voxcpm` | GPU, ~7.4 GB, 48 kHz, `streaming: native`. Voice design via the `instructions` field, cloning from `voices/<name>.wav` (+ optional `<name>.txt` transcript), voice LoRAs from `voices/<name>.lora` (`tools/lora`). Uses `torch.compile` through triton-windows; loading takes ~75 s. |
 | `voxcpm-0.5b` (alias `vox-0.5b`) | tts | `workers/tts/voxcpm` | The first VoxCPM (0.5B, English and Chinese) in the same worker (`VOXCPM_MODEL`): 16 kHz, upsampled by LavaSR, `streaming: native`. Cloning from the same `voices/<name>.wav` clips, only those with a `<name>.txt` transcript; no voice design or style tags. |
 | `voxcpm1.5` (alias `vox-1.5`) | tts | `workers/tts/voxcpm` | VoxCPM 1.5 (0.8B), the same as `voxcpm-0.5b` but 44.1 kHz, so no LavaSR. |
 | `zonos3-mini` (alias `zonos`, `zonos3`) | tts | `workers/tts/zonos3` | GPU, ~2.5 GB, 44.1 kHz, first audio ~60 ms. The worker runs Zyphra's C++ server (`repo/servers/ggml`, built by `build-cuda.cmd` against the CUDA 12.9 toolkit unpacked in `cuda/`; weights in `repo/servers/ggml/gguf`) and adapts it: style tags become steering controls, `speed` sets the speaking-rate condition. 10 English voices, cloning from `voices/<name>.wav`. CPU fallback. |

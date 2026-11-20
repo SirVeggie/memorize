@@ -16,6 +16,8 @@ Switching to it from another TTS model takes about 75 s, so pick it for a whole 
   start), so the server then ignores the transcript. The model copies the clip's pacing: long pauses in the clip
   (e.g. a compilation of separate lines) become long pauses and silence in every take, so shorten them to about
   0.3 s. Leading silence in each take is trimmed by the server.
+- **Voice LoRA**: a voice with a `<name>.lora` on the server was trained on that speaker's lines, so it carries
+  their own laughs, anger and whispers. `lora_scale` (default 1.0, 0–1.5) sets how strongly it applies.
 - **Clone plus description**: `instructions` also works with a cloned voice, e.g. `"tired and a bit sad"`.
 - `default` (no description, no clip) lets the model choose a voice, which can differ between requests.
   For a consistent voice, always send the same `instructions` or use a cloned voice.

@@ -596,6 +596,8 @@ async def voices(request: Request, model: str | None = None) -> Response:
     names = list(cfg.voices or [])
     if cfg.voices_dir is not None and cfg.voices_dir.is_dir():
         names += [p.stem for p in sorted(cfg.voices_dir.glob("*.wav")) if p.stem not in names]
+        if cfg.features.get("voice_lora"):  # voice LoRAs (VoxCPM2): <name>.lora folders
+            names += [p.stem for p in sorted(cfg.voices_dir.glob("*.lora")) if p.is_dir() and p.stem not in names]
     default = cfg.default_voice if cfg.default_voice in names else (names[0] if names else None)
     return JSONResponse({"voices": names, "default": default}, headers={"X-Model": name})
 

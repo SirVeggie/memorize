@@ -441,14 +441,14 @@ tts:
         ZONOS_BACKEND: cpu
         ZONOS_BUILD: build-cpu
     voxcpm2:
-      description: VoxCPM2 (2B, GPU, ~8 GB). Native streaming, 48 kHz, voice design from a text description, cloning from workers/tts/voxcpm/voices/*.wav.
+      description: VoxCPM2 (2B, GPU, ~8 GB). Native streaming, 48 kHz, voice design from a text description, cloning from workers/tts/voxcpm/voices/*.wav, voice LoRAs from voices/*.lora.
       aliases: [voxcpm, vox]
       streaming: native
       guide: guides/voxcpm2.md
       features:
         {languages: [multilingual], speed: false, voice_cloning: true, voice_design: true, voice_blending: false, tags: true,
-         free_form_tags: true, phoneme_overrides: false,
-         options: [cfg_value, inference_timesteps, normalize, tags, styled_prompt, chain]}
+         free_form_tags: true, phoneme_overrides: false, voice_lora: true,
+         options: [cfg_value, inference_timesteps, normalize, tags, styled_prompt, chain, lora_scale]}
       settings:
         type: object
         properties:
@@ -464,6 +464,9 @@ tts:
           normalize: {type: boolean, title: Read numbers and abbreviations, default: false,
                       description: "Spells out numbers, dates and abbreviations before speaking.",
                       x-control: toggle, x-group: Quality, x-order: 4}
+          lora_scale: {type: number, title: LoRA strength, default: 1.0, minimum: 0.0, maximum: 1.5, x-step: 0.05,
+                       description: "For voices with a LoRA (voices/<name>.lora): how strongly it applies. 0 is the base model.",
+                       x-control: slider, x-ends: [Base model, Stronger], x-group: Voice, x-advanced: true, x-order: 1.5}
           tags: {type: boolean, title: Style tags, default: true,
                  description: "Off: [tags] stay in the text for the model to read as it likes. Sound tags like [laughing] pass through either way.",
                  x-control: toggle, x-group: Style tags, x-order: 4.5}
@@ -496,7 +499,10 @@ tts:
       splitAtStyles: true
       defaultVoice: default
       voices: [default]                   # no reference: the model picks a voice (describe one with "instructions")
-      voicesDir: workers/tts/voxcpm/voices     # plus one cloned voice per <name>.wav (+ optional <name>.txt transcript)
+      # plus one cloned voice per <name>.wav (+ optional <name>.txt transcript), and one per <name>.lora folder (a voice
+      # LoRA from tools/lora, used with <name>.wav when there is one). A new .lora folder needs a worker restart when
+      # it is the first one, since the LoRA layers are built in at load.
+      voicesDir: workers/tts/voxcpm/voices
       startTimeout: 900                   # startup includes a torch.compile pass
       cwd: workers/tts/voxcpm
       cmd: ["${python}", worker.py]

@@ -7,6 +7,8 @@ passes the whole text in one piece (streaming: native in config.yaml).
 
 Voices: "default" (no reference), plus every .wav in ./voices as a cloned voice.
 A .txt file next to a .wav with its exact transcript enables VoxCPM's higher-fidelity cloning.
+A <name>.lora folder (a LoRA checkpoint from tools/lora/train.py: lora_weights.safetensors + lora_config.json) makes
+the voice use that LoRA, with the <name>.wav clip as well when there is one. LoRAs are swapped per request.
 "instructions" (a voice/style description, e.g. "warm, calm female voice") is prepended as
 "(description)", which is how VoxCPM2 does voice design and style control.
 
@@ -20,6 +22,7 @@ Internal API, bound to 127.0.0.1:
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import tempfile
@@ -36,7 +39,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from voxcpm import VoxCPM
-from voxcpm.model.voxcpm2 import VoxCPM2Model
+from voxcpm.model.voxcpm2 import LoRAConfig, VoxCPM2Model
 
 MODEL_ID = os.environ.get("VOXCPM_MODEL", "openbmb/VoxCPM2")
 DEVICE = os.environ.get("VOXCPM_DEVICE", "cuda")
@@ -65,18 +68,72 @@ def no_random_init():
             setattr(torch.nn.init, n, f)
 
 
+def lora_dirs() -> dict[str, Path]:
+    """Voice LoRAs: <name>.lora folders in the voices folder."""
+    if not VOICES_DIR.exists() or "VoxCPM2" not in MODEL_ID:
+        return {}
+    return {p.stem: p for p in sorted(VOICES_DIR.glob("*.lora")) if (p / "lora_config.json").exists()}
+
+
+def lora_config_of(path: Path) -> dict:
+    return json.loads((path / "lora_config.json").read_text(encoding="utf-8"))["lora_config"]
+
+
+# LoRA layers are built into the model when it loads, shaped by the first LoRA's config (rank, which layers); LoRAs
+# trained with another shape are skipped. With none in the voices folder the model is built without them. A voice
+# without a LoRA runs with them switched off (scale 0), which costs a little speed.
+LORA_SHAPE = None
+if lora_dirs():
+    LORA_SHAPE = lora_config_of(next(iter(lora_dirs().values())))
+
 started = time.monotonic()
 with no_random_init():
     # local_files_only: no Hub check on every load, and no surprise download of a new model version
     model = VoxCPM.from_pretrained(MODEL_ID, load_denoiser=False, optimize=OPTIMIZE, device=DEVICE,
-                                   local_files_only=os.environ.get("VOXCPM_OFFLINE", "1") == "1")
+                                   local_files_only=os.environ.get("VOXCPM_OFFLINE", "1") == "1",
+                                   lora_config=LoRAConfig(**LORA_SHAPE) if LORA_SHAPE else None)
 SAMPLE_RATE = int(model.tts_model.sample_rate)
 # VoxCPM 1 (0.5B): no "(description)" styles (it would read them out) and no reference-only clips.
 V2 = isinstance(model.tts_model, VoxCPM2Model)
+if LORA_SHAPE:
+    model.tts_model.set_lora_enabled(False)
 # generate/generate_streaming only declare *args/**kwargs, so list the tuning options they accept.
 GEN_PARAMS = {"cfg_value", "inference_timesteps", "normalize", "min_len", "max_len",
               "retry_badcase", "retry_badcase_max_times", "retry_badcase_ratio_threshold"}
 lock = threading.Lock()
+
+
+_lora = {"key": None, "scale": 0.0}  # the loaded LoRA (folder, weights' mtime) and the scale it runs at
+_lora_warned: set[str] = set()
+
+
+def use_lora(voice: str | None, scale: float) -> None:
+    """Loads the voice's LoRA if it isn't loaded, and sets its scale (0 = off). Call under the lock."""
+    path = lora_dirs().get(voice or "") if LORA_SHAPE else None
+    if path is not None and lora_config_of(path) != LORA_SHAPE:
+        if path.name not in _lora_warned:
+            _lora_warned.add(path.name)
+            print(f"[voxcpm] {path.name} was trained with other LoRA settings than {next(iter(lora_dirs()))}.lora "
+                  f"(rank or layers); restart the worker with only matching LoRAs to use it. Running without it.",
+                  flush=True)
+        path = None
+    if path is None:
+        scale = 0.0
+    else:
+        weights = next((p for p in (path / "lora_weights.safetensors", path / "lora_weights.ckpt") if p.exists()))
+        key = (str(path), weights.stat().st_mtime)
+        if key != _lora["key"]:
+            started = time.monotonic()
+            loaded, skipped = model.load_lora(str(path))
+            _lora["key"] = key
+            print(f"[voxcpm] loaded {path.name} ({len(loaded)} tensors"
+                  f"{f', {len(skipped)} skipped' if skipped else ''}) in {time.monotonic() - started:.1f}s", flush=True)
+    if scale != _lora["scale"]:
+        # The layers' scaling buffer: alpha/r at full strength. Changing it in place doesn't recompile.
+        for name, module in model.tts_model.named_modules():
+            if hasattr(module, "_base_scaling"):
+                module.scaling.fill_(module._base_scaling * scale)
+        _lora["scale"] = scale
 
 
 def voice_files() -> dict[str, Path]:
@@ -309,7 +366,7 @@ def pauses_in(x: np.ndarray) -> list[float]:
 
 
 def generate(text: str, cache: dict | None, options: dict, lead: float | None, out: list,
-             tail: float = TAIL_KEEP, pauses: list | None = None):
+             tail: float = TAIL_KEEP, pauses: list | None = None, voice: str | None = None):
     """Streams one piece as int16 PCM, trimming its leading silence (lead: seconds to keep, None = all) and its
     trailing silence (tail: seconds to keep), and cutting it off if it stalls into silence. Appends the piece's
     generated audio features to `out` (for chaining the next piece) and its inner pauses to `pauses`.
@@ -335,6 +392,8 @@ def generate(text: str, cache: dict | None, options: dict, lead: float | None, o
         return (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()
 
     with lock, torch.inference_mode():
+        if LORA_SHAPE:  # per piece: another request may have switched it in between
+            use_lora(voice, float(options.get("lora_scale", 1.0)))
         result = model.tts_model._generate_with_prompt_cache(target_text=text, prompt_cache=cache, streaming=True,
                                                              **{"retry_badcase": False, **kwargs})
         try:
@@ -402,7 +461,8 @@ def flag(options: dict, name: str, default: bool) -> bool:
 for _ in generate("Ready when you are.", None, {}, LEAD_FIRST, []):
     pass
 print(f"[voxcpm] loaded on {DEVICE} in {time.monotonic() - started:.1f}s, {SAMPLE_RATE} Hz, "
-      f"optimize={OPTIMIZE}, {len(voice_files())} cloned voices", flush=True)
+      f"optimize={OPTIMIZE}, {len(voice_files())} cloned voices"
+      + (f", LoRAs: {', '.join(lora_dirs())} (r={LORA_SHAPE['r']})" if LORA_SHAPE else ""), flush=True)
 
 app = FastAPI(title="VoxCPM worker")
 
@@ -422,7 +482,8 @@ def health() -> dict:
 
 @app.get("/voices")
 def voices() -> dict:
-    return {"voices": ["default", *voice_files()], "default": "default"}
+    return {"voices": ["default", *voice_files(), *(n for n in lora_dirs() if n not in voice_files())],
+            "default": "default"}
 
 
 @app.post("/synthesize")
@@ -457,7 +518,7 @@ def synthesize(req: SynthRequest) -> StreamingResponse:
             feats: list = []
             pauses: list = []
             stalled = yield from generate(target, cache, req.options, LEAD_FIRST if i == 0 and not after else 0.0,
-                                          feats, TAIL_KEEP if last else 0.0, pauses)
+                                          feats, TAIL_KEEP if last else 0.0, pauses, voice)
             learn_pause(voice, pauses)
             # A stalled piece ends in silence (and may have skipped words): don't continue the next piece from it.
             prev = (seg, torch.cat(feats, dim=0)) if feats and not stalled else None
