@@ -131,3 +131,8 @@ with client.audio.speech.with_streaming_response.create(model="kokoro", voice="a
 - [API reference](docs/api.md): every endpoint, keys and admin API, TTS streaming, voice conversations.
 - [Configuration](docs/configuration.md): memory scheduling and sets, the speech models, keep-warm, adding a model.
 - [Voice LoRAs](tools/lora/README.md): train a VoxCPM2 voice from someone's recorded lines.
+
+## License
+
+MIT, see [LICENSE](LICENSE). `tools/lora/vendor/train_voxcpm_finetune.py` comes from VoxCPM and stays under the
+Apache License 2.0. The models themselves have their own licenses.

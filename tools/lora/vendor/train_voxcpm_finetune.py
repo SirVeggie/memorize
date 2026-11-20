@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copied unchanged from VoxCPM 2.0.3 (https://github.com/OpenBMB/VoxCPM), scripts/train_voxcpm_finetune.py.
+# Licensed under the Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
 
 import sys
 from pathlib import Path
