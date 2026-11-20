@@ -396,6 +396,20 @@ def encode_all(fmt: str, rate: int, pcm: bytes) -> bytes:
 
 
 
+def settings_of(m: ModelConfig) -> dict | None:
+    """The model's settings, with choices read from disk where a property asks for them: "x-choices": "loras" lists
+    the <name>.lora folders in its voices folder (VoxCPM2's voice LoRAs), read on every call like the voices."""
+    schema = m.settings
+    props = (schema or {}).get("properties") or {}
+    dynamic = [k for k, p in props.items() if p.get("x-choices") == "loras"]
+    if not dynamic:
+        return schema
+    found = sorted(p.stem for p in m.voices_dir.glob("*.lora") if p.is_dir()) \
+        if m.voices_dir is not None and m.voices_dir.is_dir() else []
+    choices = [{"const": "", "title": "None"}, *({"const": n, "title": n} for n in found)]
+    return {**schema, "properties": {**props, **{k: {**props[k], "oneOf": choices} for k in dynamic}}}
+
+
 def model_entry(cat: Category, m: ModelConfig) -> dict:
     item = {
         "id": m.name,
@@ -408,7 +422,7 @@ def model_entry(cat: Category, m: ModelConfig) -> dict:
         "type": cat.name,  # not OpenAI's: which API serves the model (stt, tts)
         "features": m.features,
         "has_guide": m.guide is not None and m.guide.is_file(),
-        "settings": m.settings,  # JSON Schema of what a client may set, with x- UI hints (settings.py)
+        "settings": settings_of(m),  # JSON Schema of what a client may set, with x- UI hints (settings.py)
         # models in one slot swap; other slots stay loaded alongside
         "slot": cat.slot_of[m.name].name if isinstance(cat, Group) else cat.name,
     }
@@ -596,8 +610,6 @@ async def voices(request: Request, model: str | None = None) -> Response:
     names = list(cfg.voices or [])
     if cfg.voices_dir is not None and cfg.voices_dir.is_dir():
         names += [p.stem for p in sorted(cfg.voices_dir.glob("*.wav")) if p.stem not in names]
-        if cfg.features.get("voice_lora"):  # voice LoRAs (VoxCPM2): <name>.lora folders
-            names += [p.stem for p in sorted(cfg.voices_dir.glob("*.lora")) if p.is_dir() and p.stem not in names]
     default = cfg.default_voice if cfg.default_voice in names else (names[0] if names else None)
     return JSONResponse({"voices": names, "default": default}, headers={"X-Model": name})
 
@@ -619,18 +631,28 @@ def check_post(value: str | None) -> None:
 
 
 # The same choice as a model-name suffix, for clients that can only pick a model (e.g. Scribe's scribe.audio.speak):
-# "voxcpm2+rebuild" is voxcpm2 with post "lavasr:rebuild".
+# "voxcpm2+rebuild" is voxcpm2 with post "lavasr:rebuild". Model settings ride along the same way as name=value
+# suffixes: "voxcpm2+rebuild+lora=shadowheart-900+transcript=off". They override the request's own values and are
+# checked like them.
 POST_SUFFIXES = {"none": "none", "lavasr": "lavasr", "upsample": "lavasr", "rebuild": "lavasr:rebuild",
                  "denoise": "lavasr:denoise"}
+SETTING_SUFFIX = re.compile(r"([A-Za-z_]\w*)=(.*)")
 
 
-def split_model(model: str | None) -> tuple[str | None, str | None]:
-    """"voxcpm2+rebuild" -> ("voxcpm2", "lavasr:rebuild"); a name without a known suffix is returned as is."""
-    if model and "+" in model:
+def split_model(model: str | None) -> tuple[str | None, str | None, dict[str, str]]:
+    """"voxcpm2+rebuild+lora=x" -> ("voxcpm2", "lavasr:rebuild", {"lora": "x"}); suffixes are read from the end up
+    to the first one that is neither a post choice nor name=value, so other names with a "+" are left as they are."""
+    post, options = None, {}
+    while model and "+" in model:
         base, _, suffix = model.rpartition("+")
-        if suffix.lower() in POST_SUFFIXES:
-            return base or None, POST_SUFFIXES[suffix.lower()]
-    return model, None
+        if suffix.lower() in POST_SUFFIXES and post is None:
+            post = POST_SUFFIXES[suffix.lower()]
+        elif m := SETTING_SUFFIX.fullmatch(suffix):
+            options.setdefault(m.group(1), m.group(2))
+        else:
+            break
+        model = base
+    return model or None, post, options
 
 
 def post_of(model_post: str | None, requested: str | None) -> str | None:
@@ -686,7 +708,7 @@ async def speech(req: SpeechRequest, request: Request) -> Response:
         raise HTTPException(400, f"response_format must be one of {', '.join(MEDIA_TYPES)}")
     if not req.input.strip():
         raise HTTPException(400, "input is empty")
-    req.model, suffix = split_model(req.model)
+    req.model, suffix, model_options = split_model(req.model)
     req.post = req.post or suffix
     try:
         check_post(req.post)
@@ -701,7 +723,7 @@ async def speech(req: SpeechRequest, request: Request) -> Response:
     for f in settings.STANDARD:
         if f in req.model_fields_set:
             given[f] = getattr(req, f)
-    options = check_settings(name, cfg.settings, given)
+    options = check_settings(name, settings_of(cfg), {**given, **model_options})
     chunks = carry_styles(CHUNKERS[cfg.streaming](req.input), Styles.of(cfg, options), cfg.split_at_styles)
     if not chunks:  # e.g. the input was only "[normal]"
         raise HTTPException(400, "input is empty")
@@ -824,6 +846,7 @@ def apply_settings(settings: dict, data: dict) -> dict | None:
     changes). Model options are checked against the model's settings; when the message switches models, options
     carried over from earlier messages that the new model doesn't take are dropped (the config echo shows what's left)."""
     new = {**settings, "options": dict(settings["options"])}
+    model_options: dict[str, str] = {}
     for key, value in data.items():
         if key in ("type", "token"):
             continue
@@ -837,7 +860,7 @@ def apply_settings(settings: dict, data: dict) -> dict | None:
                 return {"message": f"response_format must be one of {', '.join(MEDIA_TYPES)}", "setting": "response_format"}
             new["response_format"] = str(value).lower()
         elif key == "model":
-            new["model"], suffix = split_model(None if value in (None, "") else str(value))
+            new["model"], suffix, model_options = split_model(None if value in (None, "") else str(value))
             if suffix:
                 new["post"] = suffix
         elif key == "post":
@@ -852,6 +875,7 @@ def apply_settings(settings: dict, data: dict) -> dict | None:
             new["options"].update(value)
         else:
             new["options"][key] = value  # model options such as temperature, like extra fields on /speech
+    new["options"].update(model_options)
     try:
         name = TTS.resolve(new["model"])
     except HTTPException:
@@ -860,7 +884,7 @@ def apply_settings(settings: dict, data: dict) -> dict | None:
         schema = TTS.models[name].settings
         if schema and "model" in data and new["model"] != settings["model"]:
             props = schema.get("properties") or {}
-            given = set(data) | set(data.get("options") or {})
+            given = set(data) | set(data.get("options") or {}) | set(model_options)
             new["options"] = {k: v for k, v in new["options"].items() if k in props or k in given}
         try:
             stream_options(name, new)
@@ -876,7 +900,7 @@ def stream_options(name: str, s: dict) -> dict:
     given = {**s["options"], "speed": s["speed"]}
     if s["instructions"] is not None:
         given["instructions"] = s["instructions"]
-    return settings.check(name, TTS.models[name].settings, given)
+    return settings.check(name, settings_of(TTS.models[name]), given)
 
 
 async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None:

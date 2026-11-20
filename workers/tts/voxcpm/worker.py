@@ -6,9 +6,10 @@ Streams natively: audio is sent while a sentence is still being generated, so Me
 passes the whole text in one piece (streaming: native in config.yaml).
 
 Voices: "default" (no reference), plus every .wav in ./voices as a cloned voice.
-A .txt file next to a .wav with its exact transcript enables VoxCPM's higher-fidelity cloning.
-A <name>.lora folder (a LoRA checkpoint from tools/lora/train.py: lora_weights.safetensors + lora_config.json) makes
-the voice use that LoRA, with the <name>.wav clip as well when there is one. LoRAs are swapped per request.
+A .txt file next to a .wav with its exact transcript enables VoxCPM's higher-fidelity cloning (option transcript,
+default on; off uses the clip as a reference only).
+LoRAs: every <name>.lora folder (a LoRA checkpoint from tools/lora/train.py: lora_weights.safetensors +
+lora_config.json) can be picked per request with option lora, with any voice. They are swapped per request.
 "instructions" (a voice/style description, e.g. "warm, calm female voice") is prepended as
 "(description)", which is how VoxCPM2 does voice design and style control.
 
@@ -17,7 +18,8 @@ Internal API, bound to 127.0.0.1:
   GET  /voices      {"voices": [...], "default": "default"}
   POST /synthesize  {"chunks": [...], "voice", "speed", "instructions", "options": {...}}
                     -> raw mono int16 PCM, streamed as it is generated; rate in X-Sample-Rate
-                    options go to generate_streaming() when it accepts them (cfg_value, inference_timesteps, normalize).
+                    options go to generate_streaming() when it accepts them (cfg_value, inference_timesteps, normalize);
+                    lora (a .lora folder's name, "" = none), lora_scale and transcript are the worker's own.
 """
 from __future__ import annotations
 
@@ -107,9 +109,14 @@ _lora = {"key": None, "scale": 0.0}  # the loaded LoRA (folder, weights' mtime) 
 _lora_warned: set[str] = set()
 
 
-def use_lora(voice: str | None, scale: float) -> None:
-    """Loads the voice's LoRA if it isn't loaded, and sets its scale (0 = off). Call under the lock."""
-    path = lora_dirs().get(voice or "") if LORA_SHAPE else None
+def use_lora(name: str, scale: float) -> None:
+    """Loads LoRA `name` if it isn't loaded, and sets its scale (0 = off; "" or an unknown name = off). Call under the
+    lock."""
+    path = lora_dirs().get(name) if LORA_SHAPE else None
+    if name and path is None and name not in _lora_warned:
+        _lora_warned.add(name)
+        print(f"[voxcpm] no LoRA '{name}' (voices/{name}.lora); running without one"
+              + ("" if LORA_SHAPE or not lora_dirs() else ": the first .lora needs a worker restart"), flush=True)
     if path is not None and lora_config_of(path) != LORA_SHAPE:
         if path.name not in _lora_warned:
             _lora_warned.add(path.name)
@@ -185,13 +192,14 @@ def padded_clip(path: Path) -> Path:
     return out
 
 
-def voice_cache(name: str) -> dict | None:
+def voice_cache(name: str, use_transcript: bool = True) -> dict | None:
     """The encoded prompt for a voice (VoxCPM2's prompt cache), built once per clip and transcript version.
-    Clip + transcript: "ref_continuation" (closest clone); clip alone: "reference"; no clip: None."""
+    Clip + transcript: "ref_continuation" (closest clone); clip alone or use_transcript off: "reference"; no clip:
+    None. VoxCPM 1 needs the transcript, so it ignores use_transcript."""
     path = voice_files().get(name)
     if path is None:
         return None
-    transcript = transcript_of(path)
+    transcript = transcript_of(path) if use_transcript or not V2 else None
     if transcript is None and not V2:
         return None
     txt = path.with_suffix(".txt")
@@ -366,7 +374,7 @@ def pauses_in(x: np.ndarray) -> list[float]:
 
 
 def generate(text: str, cache: dict | None, options: dict, lead: float | None, out: list,
-             tail: float = TAIL_KEEP, pauses: list | None = None, voice: str | None = None):
+             tail: float = TAIL_KEEP, pauses: list | None = None):
     """Streams one piece as int16 PCM, trimming its leading silence (lead: seconds to keep, None = all) and its
     trailing silence (tail: seconds to keep), and cutting it off if it stalls into silence. Appends the piece's
     generated audio features to `out` (for chaining the next piece) and its inner pauses to `pauses`.
@@ -393,7 +401,7 @@ def generate(text: str, cache: dict | None, options: dict, lead: float | None, o
 
     with lock, torch.inference_mode():
         if LORA_SHAPE:  # per piece: another request may have switched it in between
-            use_lora(voice, float(options.get("lora_scale", 1.0)))
+            use_lora(str(options.get("lora") or ""), float(options.get("lora_scale", 1.0)))
         result = model.tts_model._generate_with_prompt_cache(target_text=text, prompt_cache=cache, streaming=True,
                                                              **{"retry_badcase": False, **kwargs})
         try:
@@ -482,13 +490,12 @@ def health() -> dict:
 
 @app.get("/voices")
 def voices() -> dict:
-    return {"voices": ["default", *voice_files(), *(n for n in lora_dirs() if n not in voice_files())],
-            "default": "default"}
+    return {"voices": ["default", *voice_files()], "default": "default", "loras": list(lora_dirs())}
 
 
 @app.post("/synthesize")
 def synthesize(req: SynthRequest) -> StreamingResponse:
-    base = voice_cache(req.voice or "default")  # unknown names use the default voice
+    base = voice_cache(req.voice or "default", flag(req.options, "transcript", True))  # unknown names: default voice
     style = (req.instructions or "").strip().strip("()") if V2 else ""
     # Options: tags (default on) turns [tag] into a style (off: the model reads the brackets itself); chain (default
     # on) continues each piece from the previous one; styled_prompt picks how styled pieces are prompted (see
@@ -518,7 +525,7 @@ def synthesize(req: SynthRequest) -> StreamingResponse:
             feats: list = []
             pauses: list = []
             stalled = yield from generate(target, cache, req.options, LEAD_FIRST if i == 0 and not after else 0.0,
-                                          feats, TAIL_KEEP if last else 0.0, pauses, voice)
+                                          feats, TAIL_KEEP if last else 0.0, pauses)
             learn_pause(voice, pauses)
             # A stalled piece ends in silence (and may have skipped words): don't continue the next piece from it.
             prev = (seg, torch.cat(feats, dim=0)) if feats and not stalled else None

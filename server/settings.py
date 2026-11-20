@@ -6,7 +6,8 @@ sent as an extra field on /audio/speech or in a stream's config message. Checked
 boolean, string, object, null, or a list of them), minimum, maximum, maxLength, enum, oneOf of consts, properties and
 additionalProperties. Values are converted where that's unambiguous ("0.7" -> 0.7, "true" -> true), since WebSocket
 query parameters arrive as text. Keywords starting with x- are UI hints (x-control, x-step, x-ends, x-unit, x-scale,
-x-group, x-advanced, x-order, x-hidden, x-in) and never change what is accepted.
+x-group, x-advanced, x-order, x-hidden, x-in) and never change what is accepted. x-choices names a list the server
+fills in as oneOf when it publishes and checks the settings ("loras": a model's voice LoRAs; speech.settings_of).
 
 A model without `settings` takes any options unchecked, as before.
 """

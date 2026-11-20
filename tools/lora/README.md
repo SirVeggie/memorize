@@ -74,9 +74,10 @@ training clips coming back louder: take the last checkpoint before that.
 
 ## 5. Use it
 
-Copy the chosen checkpoint folder to `workers\tts\voxcpm\voices\<name>.lora` (for example
-`runs\run1\step_0000400` → `voices\narrator-lora.lora`) and restart VoxCPM2 in Memorize. The voice
-`narrator-lora` then uses the LoRA alone; a `narrator-lora.wav` (+ `.txt`) beside it adds that clip as well.
-The **LoRA strength** setting (`lora_scale`, 0–1.5) scales it per request. All LoRAs in the folder must share one
+Copy the chosen checkpoint's `lora_weights.safetensors` and `lora_config.json` to
+`workers\tts\voxcpm\voices\<name>.lora` (for example `runs\run1\step_0000400` → `voices\narrator-400.lora`) and
+restart VoxCPM2 in Memorize. It then shows in VoxCPM2's **LoRA** setting (`lora`), which works with any voice: with
+`default` it is the LoRA alone, with a cloned voice the clip guides it as well (**Use the clip's transcript** off
+makes that a reference-only clone). The **LoRA strength** setting (`lora_scale`, 0–1.5) scales it per request. All LoRAs in the folder must share one
 rank and layer set (the first one sets it). The LoRA layers are built in at load, so the first `.lora` needs a
 restart; after that, new or replaced ones swap in on the next request.

@@ -15,9 +15,12 @@ Switching to it from another TTS model takes about 75 s, so pick it for a whole 
   ending the same way: otherwise every take starts by finishing the clip's last sentence (stray words at the
   start), so the server then ignores the transcript. The model copies the clip's pacing: long pauses in the clip
   (e.g. a compilation of separate lines) become long pauses and silence in every take, so shorten them to about
-  0.3 s. Leading silence in each take is trimmed by the server.
-- **Voice LoRA**: a voice with a `<name>.lora` on the server was trained on that speaker's lines, so it carries
-  their own laughs, anger and whispers. `lora_scale` (default 1.0, 0–1.5) sets how strongly it applies.
+  0.3 s. Leading silence in each take is trimmed by the server. `"transcript": false` uses the clip as a
+  reference only, even when it has a `.txt`: a looser clone that follows styles and LoRAs more freely.
+- **Voice LoRA**: `"lora": "<name>"` picks a `<name>.lora` on the server, trained on one speaker's lines, so it
+  carries their own laughs, anger and whispers. It works with any voice: with `default` it is the LoRA alone, with
+  a cloned voice the clip guides it too. `lora_scale` (default 1.0, 0–1.5) sets how strongly it applies.
+  Clients that can only pick a model can add settings to its name: `voxcpm2+lora=<name>+transcript=off`.
 - **Clone plus description**: `instructions` also works with a cloned voice, e.g. `"tired and a bit sad"`.
 - `default` (no description, no clip) lets the model choose a voice, which can differ between requests.
   For a consistent voice, always send the same `instructions` or use a cloned voice.
@@ -43,7 +46,7 @@ Switching to it from another TTS model takes about 75 s, so pick it for a whole 
   - `previous`: continues from the previous piece. The smoothest, but the style hardly shows: a continuation
     sets the delivery. Only the first piece of a request (nothing to continue from) gets the full style.
   - `full`: also the clip's transcript. The style is mostly ignored.
-- Untagged text uses the clip with its transcript, the closest clone.
+- Untagged text uses the clip with its transcript, the closest clone (unless `transcript` is off).
 - Leave out markdown, emoji, code and URLs.
 - Digits are read as-is; set `"normalize": true` to have numbers, dates and units expanded first.
 - Multilingual: it speaks the language of the text (30 languages).
