@@ -29,7 +29,7 @@ STATE = ROOT / "state"
 
 
 def log(msg: str) -> None:
-    print(f"[memorize] {msg}", flush=True)
+    print(f"[memorize] {time.strftime('%H:%M:%S')} {msg}", flush=True)
 
 
 def load_env_file(path: Path) -> None:
@@ -170,16 +170,18 @@ class Worker:
         except BaseException as e:  # also a cancelled request: a half-started worker must not outlive it
             if isinstance(e, asyncio.CancelledError):
                 log(f"{self.name}: load cancelled")
-            await asyncio.shield(self.stop())
+            await asyncio.shield(self.stop("load cancelled" if isinstance(e, asyncio.CancelledError) else "load failed"))
             raise
 
-    async def stop(self) -> None:
+    async def stop(self, why: str = "") -> None:
+        """Stop the worker; `why` goes in the log, so an unload mid-request can be traced to its cause."""
         if self.proc is None:
             return
         proc, self.proc = self.proc, None
         SCHED.unloaded(self.name)
         if proc.poll() is None:
-            log(f"stopping {self.cfg.category}:{self.name}")
+            busy = f", {self.inflight} request(s) in flight" if self.inflight else ""
+            log(f"stopping {self.cfg.category}:{self.name}" + (f" ({why}{busy})" if why or busy else ""))
             machine.stop(proc)
             try:
                 await asyncio.to_thread(proc.wait, 10)
@@ -228,13 +230,14 @@ class Category:
             if cur is not None and cur.name == name and cur.alive() and not cur.error:
                 return cur
             if cur is not None:
+                why = "restart after a failed request" if cur.error else f"swap to {name}" if cur.name != name else "not running"
                 if cur.error:
                     log(f"restarting {cur.name} after a failed request: {cur.error}")
                 elif cur.inflight and cur.alive():
                     log(f"waiting for {cur.inflight} request(s) on {cur.name} before swapping to {name}")
                     with contextlib.suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(cur.idle.wait(), self.swap_wait)
-                await cur.stop()
+                await cur.stop(why)
                 self.current = None
             worker = Worker(self.models[name])
             self.loading = name
@@ -242,7 +245,7 @@ class Category:
                 with gpu_work(name):
                     await worker.start()
             except Exception as e:
-                await worker.stop()
+                await worker.stop("load failed")
                 self.load_error[name] = str(e)
                 raise HTTPException(503, f"could not load {name}: {e}") from e
             finally:
@@ -284,10 +287,10 @@ class Category:
             if speech:
                 note_activity()
 
-    async def unload(self) -> None:
+    async def unload(self, why: str = "") -> None:
         async with self.lock:
             if self.current is not None:
-                await self.current.stop()
+                await self.current.stop(why)
                 self.current = None
 
 
@@ -347,9 +350,9 @@ class Group:
         async with slot.use(name) as w:
             yield w
 
-    async def unload(self) -> None:
+    async def unload(self, why: str = "") -> None:
         for c in self.slots.values():
-            await c.unload()
+            await c.unload(why)
 
 
 GROUPS = ("stt", "tts", "llm", "decision", "embed")
@@ -540,7 +543,7 @@ async def evict(units: list[Unit], why: str) -> None:
     for u in units:
         SCHED.log("evicted", u.name, why)
         log(f"evicting {u.name} ({u.vram / scheduler.GB:.1f} GB): {why}")
-        await u.evict()
+        await u.evict(why)
     expect = before - int(sum(u.vram for u in units) * 0.8)
     for _ in range(20):  # freed memory shows up a moment after the processes exit
         if ((await GPU.read(fresh=True)).get("used") or 0) <= expect:
@@ -681,7 +684,7 @@ async def idle_reaper() -> None:
             if w and w.ttl > 0 and w.inflight == 0 and time.monotonic() - w.last_used > w.ttl:
                 log(f"{w.name} idle for {w.ttl:.0f}s, unloading")
                 SCHED.log("unloaded", w.name, f"idle for {w.ttl / 60:.0f} min")
-                await cat.unload()
+                await cat.unload(f"idle for {w.ttl:.0f}s")
 
 
 async def preload() -> None:
@@ -830,6 +833,8 @@ async def note_failure(w: Worker, detail: str) -> None:
     """Mark a worker broken after a failed request, so the next request restarts it: when it lost its GPU (a
     driver reset leaves CUDA processes running but useless) or stopped answering. Ordinary errors (a bad
     voice, say) don't count: they say nothing about the worker, and a reload can take a minute."""
+    if w.proc is None:  # stopped on purpose (an unload or swap) while the request ran: its stop line says why
+        return
     broken = "cuda" in detail.lower() or not w.alive()
     if not broken:
         try:

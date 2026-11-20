@@ -15,7 +15,7 @@ from typing import Any
 
 
 def log(msg: str) -> None:
-    print(f"[memorize] {msg}", flush=True)
+    print(f"[memorize] {time.strftime('%H:%M:%S')} {msg}", flush=True)
 
 
 # --------------------------------------------------------------------------- #

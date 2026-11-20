@@ -207,7 +207,7 @@ async def llm_front(request: Request, path: str | None = None, group: str = "llm
             key = auth.require(request, group)
             for slot in container.slots.values():
                 if slot.current is not None and key.allows(group, slot.current.name) and not slot.current.inflight:
-                    await slot.unload()
+                    await slot.unload(f"{group} /unload by key {key.name}")
             return JSONResponse({"msg": "ok"})
         body = await request.body()
         requested = await requested_model(request, path, body)

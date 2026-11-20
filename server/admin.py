@@ -260,7 +260,7 @@ async def admin_unload(body: AdminModel, request: Request) -> dict:
     p = auth.require_admin(request, "models", "included")
     cat, name = admin_category(body.model, p)
     if cat.is_loaded(name):
-        await cat.unload()
+        await cat.unload(f"unloaded from the {p.who}")
         SCHED.log("unloaded", cat.worker_name(name), f"from the {p.who}")
     return {"unloaded": cat.worker_name(name)}
 

@@ -40,7 +40,7 @@ async def lifespan(_: FastAPI):
             t.cancel()
         core.WARMER.stop()
         for cat in ALL_CATEGORIES:
-            await cat.unload()
+            await cat.unload("server shutting down")
         core.SCHED.checkpoint()
         auth.KEYS.save_if_dirty()
         core.save_stats()
@@ -142,7 +142,7 @@ async def unload(request: Request, category: str | None = None) -> dict:
     for cat in ALL_CATEGORIES:  # "stt" also unloads the stt slots ("stt:<slot>"); "stt:<slot>" just that one
         if category is None or cat.name == category or cat.name.split(":")[0] == category:
             if cat.current is not None and p.covers("models", core.group_of(cat.current.name), cat.current.name):
-                await cat.unload()
+                await cat.unload(f"POST /unload by the {p.who}")
     return health()
 
 

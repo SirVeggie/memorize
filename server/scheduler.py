@@ -31,7 +31,7 @@ class Unit:
     vram: int  # bytes, measured now
     ram: int
     inflight: int
-    evict: Callable[[], Awaitable[None]]
+    evict: Callable[[str], Awaitable[None]]  # takes the reason, for the log
 
 
 @dataclass
