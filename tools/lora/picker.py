@@ -1,18 +1,21 @@
-"""Clip picker for a VoxCPM2 voice LoRA: listen to each clip from prepare.py, fix its transcript, keep or reject it,
-then export VoxCPM's training manifest.
+"""Clip picker for a VoxCPM2 voice LoRA: listen to each clip from prepare.py, fix its transcript, score it
+(1 bad .. 4 great), skip it, or put it on the special list, then export VoxCPM's training manifest.
 
     python tools/lora/picker.py <data dir> [--port 6381]      the page, at http://127.0.0.1:6381
     python tools/lora/picker.py <data dir> --export           only write the manifest
 
-Standard library only. Decisions and edited transcripts go to <data dir>/review.json as you make them.
-Export writes <data dir>/train.jsonl ({audio, text, duration}, plus ref_audio on --ref of the rows): short kept
+Standard library only. Scores, flags and edited transcripts go to <data dir>/review.json as you make them
+(per clip: score 1-4, special, skipped, text). Export writes <data dir>/train.jsonl from the clips scored
+--min-score or better and not special ({audio, text, duration}, plus ref_audio on --ref of the rows): short kept
 lines that follow each other in the source are joined into clips of --join to --join-max seconds (they keep the
 0.3 s of silence around each line), since a 1-2 s line teaches little about pacing. Joined audio goes to train/.
+The special list (heavy breathing and other sounds to try later) goes to special.jsonl.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
 import threading
@@ -33,9 +36,17 @@ def load(data: Path) -> tuple[list[dict], dict]:
     return clips, review
 
 
+FIELDS = ("score", "special", "skipped", "text")
+API = 2  # the page checks it: an older server would drop these fields
+
+
 def save_review(data: Path, review: dict) -> None:
+    """Written to a temp file and swapped in, so a crash mid-write leaves the previous version."""
     tmp = data / "review.json.tmp"
-    tmp.write_text(json.dumps(review, indent=1, ensure_ascii=False), encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(review, indent=1, ensure_ascii=False))
+        f.flush()
+        os.fsync(f.fileno())
     tmp.replace(data / "review.json")
 
 
@@ -49,16 +60,23 @@ def read_pcm(path: Path) -> tuple[bytes, int]:
         return w.readframes(w.getnframes()), w.getframerate()
 
 
-def export(data: Path, join: float = 4.0, join_max: float = 12.0, ref: float = 0.4, seed: int = 0) -> dict:
-    """Writes train.jsonl from the kept clips. Returns counts for the page."""
+def export(data: Path, join: float = 4.0, join_max: float = 12.0, ref: float = 0.4, min_score: int = 2,
+           seed: int = 0) -> dict:
+    """Writes train.jsonl from the clips scored min_score or better (not special), and special.jsonl. Returns counts
+    for the page."""
     clips, review = load(data)
-    kept = []
+    kept, special = [], []
     for c in clips:
         r = review.get(c["id"], {})
-        if r.get("status") == "keep":
-            text = " ".join((r.get("text") if r.get("text") is not None else c.get("text", "")).split())
-            if text:
-                kept.append({**c, "text": text})
+        text = " ".join((r.get("text") if r.get("text") is not None else c.get("text", "")).split())
+        if r.get("special"):
+            special.append({"audio": str((data / c["file"]).resolve()), "text": text, "duration": c["duration"],
+                            "score": r.get("score")})
+        elif (r.get("score") or 0) >= min_score and text:
+            kept.append({**c, "text": text})
+    with open(data / "special.jsonl", "w", encoding="utf-8", newline="\n") as f:
+        for row in special:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
     # Groups of lines that follow each other in the source, each at least `join` s (when there are enough) and at
     # most join_max s. A line that is long enough stays on its own.
     groups: list[list[dict]] = []
@@ -109,7 +127,7 @@ def export(data: Path, join: float = 4.0, join_max: float = 12.0, ref: float = 0
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     minutes = sum(r["duration"] for r in rows) / 60
     return {"lines": len(kept), "rows": len(rows), "joined": sum(len(g) > 1 for g in groups), "with_ref": with_ref,
-            "minutes": round(minutes, 1), "path": str((data / "train.jsonl").resolve())}
+            "minutes": round(minutes, 1), "special": len(special), "path": str((data / "train.jsonl").resolve())}
 
 
 def samples_page(data: Path) -> str:
@@ -186,7 +204,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_file(HERE / "picker.html", "text/html; charset=utf-8")
         elif path == "/api/clips":
             clips, review = load(self.data)
-            self.send_json({"name": self.data.name, "clips": clips, "review": review})
+            self.send_json({"api": API, "name": self.data.name, "clips": clips, "review": review})
         elif path.startswith("/clips/") and re.fullmatch(r"/clips/[\w.+-]+\.wav", path):
             self.send_file(self.data / path.lstrip("/"), "audio/wav")
         elif path == "/samples":
@@ -207,12 +225,13 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         if self.path == "/api/review":
-            # {ids: [...], status?: keep | reject | null, text?: str | null}; a null text goes back to Whisper's
+            # {ids: [...], score?, special?, skipped?, text?}; null removes the field (a null text goes back to
+            # Whisper's)
             with lock:
                 _, review = load(self.data)
                 for cid in body["ids"]:
                     r = review.setdefault(cid, {})
-                    for key in ("status", "text"):
+                    for key in FIELDS:
                         if key in body:
                             if body[key] is None:
                                 r.pop(key, None)
@@ -225,7 +244,7 @@ class Handler(SimpleHTTPRequestHandler):
         elif self.path == "/api/export":
             with lock:
                 self.send_json(export(self.data, float(body.get("join", 4.0)), float(body.get("join_max", 12.0)),
-                                      float(body.get("ref", 0.4))))
+                                      float(body.get("ref", 0.4)), int(body.get("min_score", 2))))
         else:
             self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -239,9 +258,10 @@ def main() -> None:
     ap.add_argument("--join", type=float, default=4.0)
     ap.add_argument("--join-max", type=float, default=12.0)
     ap.add_argument("--ref", type=float, default=0.4, help="share of rows with a ref_audio")
+    ap.add_argument("--min-score", type=int, default=2, help="lowest score exported (1 bad, 2 decent, 3 good, 4 great)")
     args = ap.parse_args()
     if args.export:
-        print(json.dumps(export(args.data, args.join, args.join_max, args.ref), indent=1))
+        print(json.dumps(export(args.data, args.join, args.join_max, args.ref, args.min_score), indent=1))
         return
     Handler.data = args.data
     print(f"clip picker for {args.data} on http://127.0.0.1:{args.port}", flush=True)

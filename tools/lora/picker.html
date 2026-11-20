@@ -11,7 +11,8 @@ html,body{height:100%}
 body{display:flex;flex-direction:column;overflow:hidden}
 .topbar .stats{display:flex;gap:14px;align-items:center;color:var(--muted)}
 .topbar .stats b{color:var(--text);font-weight:600}
-.layout{flex:1;min-height:0;display:grid;grid-template-columns:minmax(320px,440px) 1fr;gap:14px;padding:14px 16px}
+.save-state{font-size:11.5px} .save-state.bad{color:var(--danger)}
+.layout{flex:1;min-height:0;display:grid;grid-template-columns:minmax(340px,460px) 1fr;gap:14px;padding:14px 16px}
 .list-panel{min-height:0}
 .filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .list{flex:1;min-height:0;overflow:auto;margin:0 -8px;padding:0 4px}
@@ -21,24 +22,33 @@ body{display:flex;flex-direction:column;overflow:hidden}
 .row .txt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row .len{font-family:var(--mono);font-size:11px;text-align:right}
 .row .dot{background:rgba(255,255,255,.15)}
-.row.keep .dot{background:var(--sage)} .row.reject .dot{background:var(--danger)}
-.row.reject .txt{text-decoration:line-through;opacity:.6}
+.s1 .dot{background:var(--danger)} .s2 .dot{background:var(--warn)} .s3 .dot{background:var(--sage)} .s4 .dot{background:var(--sky)}
+.row.special .dot{background:var(--lilac);box-shadow:0 0 0 2px rgba(196,155,216,.25)}
+.row.skipped .dot{background:transparent;box-shadow:inset 0 0 0 1px var(--muted)}
+.row.s1 .txt{text-decoration:line-through;opacity:.6}
 .row .edited{color:var(--sky)}
 .clip-panel{min-height:0;overflow:auto}
 .clip-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .clip-head h2{font-family:var(--mono);font-size:12.5px}
 .status-tag{font-size:11.5px;padding:2px 9px;border-radius:10px;background:rgba(255,255,255,.07);color:var(--muted)}
-.status-tag.keep{color:#14251a;background:var(--sage)} .status-tag.reject{color:#2a1414;background:var(--danger)}
+.status-tag.s1{color:#2a1414;background:var(--danger)} .status-tag.s2{color:#2a2210;background:var(--warn)}
+.status-tag.s3{color:#14251a;background:var(--sage)} .status-tag.s4{color:#122030;background:var(--sky)}
+.status-tag.special{color:#24152c;background:var(--lilac)}
 .wave{position:relative;height:120px;border-radius:10px;background:rgba(0,0,0,.28);box-shadow:inset 0 1px 2px rgba(0,0,0,.4);cursor:pointer;overflow:hidden}
 .wave canvas{width:100%;height:100%;display:block}
 .playhead{position:absolute;top:0;bottom:0;width:1px;background:var(--ember);pointer-events:none}
 .player{display:flex;align-items:center;gap:10px}
 .player .time{font-family:var(--mono);font-size:11.5px;color:var(--muted)}
+.volume{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:12px}
+.volume input[type=range]{width:110px;accent-color:var(--accent)}
 textarea.input{height:auto;min-height:84px;padding:8px 10px;line-height:1.5;resize:vertical;font-size:14px;width:100%}
-.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+textarea.input:not(:focus){cursor:default}
+.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-start}
 kbd{font-family:var(--mono);font-size:10.5px;color:var(--muted);background:rgba(0,0,0,.3);border-radius:4px;padding:0 4px;margin-left:2px}
-.btn-keep{background:rgba(157,184,164,.16);color:var(--sage)} .btn-keep:hover{background:rgba(157,184,164,.26)}
-.btn-reject{background:rgba(255,138,138,.12);color:var(--danger)} .btn-reject:hover{background:rgba(255,138,138,.2)}
+.score{min-width:84px;justify-content:center}
+.score.on.s1{background:rgba(255,138,138,.2);color:var(--danger)} .score.on.s2{background:rgba(217,182,111,.2);color:var(--warn)}
+.score.on.s3{background:rgba(157,184,164,.24);color:var(--sage)} .score.on.s4{background:rgba(143,179,217,.24);color:var(--sky)}
+.btn.on-special{background:rgba(196,155,216,.2);color:var(--lilac)}
 .whisper{font-size:12px;color:var(--muted)}
 .empty{padding:40px;text-align:center;color:var(--muted)}
 .toggle{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:12px}
@@ -50,11 +60,18 @@ kbd{font-family:var(--mono);font-size:10.5px;color:var(--muted);background:rgba(
   <div class="brand"><span class="logo"></span>Clip picker <span class="muted" id="name"></span></div>
   <div class="stats">
     <span><b id="st-reviewed">0</b> / <span id="st-total">0</span> reviewed</span>
-    <span><b id="st-kept">0</b> kept · <b id="st-min">0</b> min</span>
+    <span><b id="st-kept">0</b> to export · <b id="st-min">0</b> min</span>
+    <span class="save-state" id="save-state"></span>
   </div>
   <div class="head-right">
     <span class="small muted" id="export-result"></span>
     <a class="btn btn-ghost" style="text-decoration:none" href="/samples">Samples</a>
+    <span class="menu-title">Export scores</span>
+    <div class="seg" id="f-min">
+      <button class="seg-btn on" data-v="2">2+</button>
+      <button class="seg-btn" data-v="3">3+</button>
+      <button class="seg-btn" data-v="4">4</button>
+    </div>
     <button class="btn btn-primary" id="export">Export train.jsonl</button>
   </div>
 </header>
@@ -64,10 +81,16 @@ kbd{font-family:var(--mono);font-size:10.5px;color:var(--muted);background:rgba(
     <div class="filters">
       <div class="seg" id="f-status">
         <button class="seg-btn on" data-v="todo">To review</button>
-        <button class="seg-btn" data-v="keep">Kept</button>
-        <button class="seg-btn" data-v="reject">Rejected</button>
+        <button class="seg-btn" data-v="skipped">Skipped</button>
+        <button class="seg-btn" data-v="special">Special</button>
+        <button class="seg-btn" data-v="1">1</button>
+        <button class="seg-btn" data-v="2">2</button>
+        <button class="seg-btn" data-v="3">3</button>
+        <button class="seg-btn" data-v="4">4</button>
         <button class="seg-btn" data-v="all">All</button>
       </div>
+    </div>
+    <div class="filters">
       <div class="seg" id="f-len">
         <button class="seg-btn on" data-v="0">Any length</button>
         <button class="seg-btn" data-v="2">2 s+</button>
@@ -96,49 +119,115 @@ kbd{font-family:var(--mono);font-size:10.5px;color:var(--muted);background:rgba(
 const $ = s => document.querySelector(s);
 let clips = [], review = {}, view = [], sel = null;
 const filter = { status: 'todo', len: 0, sort: 'order', q: '' };
+let minScore = 2;
 const audio = new Audio();
 let autoplay = true, peaks = null, drawn = null;
+const SCORES = { 1: 'Bad', 2: 'Decent', 3: 'Good', 4: 'Great' };
+const DOUBLE_MS = 350;  // a second Space or Enter within this undoes the first one's action and does the double's
 
-const statusOf = c => (review[c.id] || {}).status || null;
-const textOf = c => { const r = review[c.id] || {}; return r.text != null ? r.text : (c.text || ''); };
-const edited = c => (review[c.id] || {}).text != null;
+const store = {  // per-browser conveniences and the unsent-changes queue; works without storage too
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+audio.volume = store.get('picker-volume', 1);
+
+const rev = c => review[c.id] || {};
+const textOf = c => rev(c).text != null ? rev(c).text : (c.text || '');
+const edited = c => rev(c).text != null;
+const todo = c => { const r = rev(c); return !r.score && !r.special && !r.skipped; };
+const exported = c => (rev(c).score || 0) >= minScore && !rev(c).special;
 const fmt = s => s.toFixed(1) + ' s';
+const esc = s => s.replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+
+// Saving: every change is queued in localStorage first and sent in order, retried until the server has it, so
+// nothing is lost if the server restarts or the page reloads in between.
+let pending = store.get('picker-pending', []), flushing = false, outdated = false;
+function post(body) {
+  pending.push(body);
+  store.set('picker-pending', pending);
+  flush();
+}
+async function flush() {
+  if (flushing || outdated) return;
+  flushing = true;
+  while (pending.length) {
+    try {
+      const r = await fetch('/api/review', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(pending[0]) });
+      if (!r.ok) throw new Error(r.status);
+      pending.shift();
+      store.set('picker-pending', pending);
+      if (!outdated) saveState('');
+    } catch {
+      saveState(`${pending.length} change${pending.length > 1 ? 's' : ''} not saved yet: server offline, retrying`, true);
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+  flushing = false;
+}
+function saveState(text, bad) { const el = $('#save-state'); el.textContent = text; el.classList.toggle('bad', !!bad); }
+addEventListener('beforeunload', e => { saveTextNow(); if (pending.length) e.preventDefault(); });
+
+function patch(c, fields) {
+  const r = { ...rev(c) };
+  for (const [k, v] of Object.entries(fields)) v == null ? delete r[k] : r[k] = v;
+  if (Object.keys(r).length) review[c.id] = r; else delete review[c.id];
+  post({ ids: [c.id], ...fields });
+}
 
 async function load() {
-  const r = await (await fetch('/api/clips')).json();
+  let r;
+  for (;;) {
+    try { r = await (await fetch('/api/clips')).json(); break; }
+    catch { saveState('Server offline, retrying', true); await new Promise(res => setTimeout(res, 2000)); }
+  }
+  if (r.api !== 2) {  // an older picker.py would drop scores: keep them queued here until it's restarted
+    saveState('The picker server is out of date: restart lora-clip-picker in Keeper, then reload', true);
+    outdated = true;
+  }
   clips = r.clips; review = r.review;
+  for (const p of pending) for (const id of p.ids) {  // changes the server hasn't got yet
+    const x = { ...(review[id] || {}) };
+    for (const [k, v] of Object.entries(p)) if (k !== 'ids') v == null ? delete x[k] : x[k] = v;
+    review[id] = x;
+  }
   $('#name').textContent = r.name;
   document.title = 'Clip picker · ' + r.name;
   refresh(true);
+  flush();
 }
 
 function stats() {
-  const kept = clips.filter(c => statusOf(c) === 'keep');
+  const kept = clips.filter(exported);
   $('#st-total').textContent = clips.length;
-  $('#st-reviewed').textContent = clips.filter(c => statusOf(c)).length;
+  $('#st-reviewed').textContent = clips.filter(c => !todo(c)).length;
   $('#st-kept').textContent = kept.length;
   $('#st-min').textContent = (kept.reduce((a, c) => a + c.duration, 0) / 60).toFixed(1);
 }
 
+function matches(c) {
+  const r = rev(c), f = filter.status;
+  if (f === 'todo' ? !todo(c) : f === 'skipped' ? !r.skipped : f === 'special' ? !r.special
+      : f !== 'all' && (r.score !== +f || r.special)) return false;
+  if (c.duration < filter.len) return false;
+  return !filter.q || textOf(c).toLowerCase().includes(filter.q.toLowerCase());
+}
+
 function computeView() {
-  const q = filter.q.toLowerCase();
-  view = clips.filter(c => {
-    const s = statusOf(c);
-    if (filter.status === 'todo' ? s : filter.status !== 'all' && s !== filter.status) return false;
-    if (c.duration < filter.len) return false;
-    return !q || textOf(c).toLowerCase().includes(q);
-  });
+  view = clips.filter(matches);
   const key = { snr: c => c.snr, band: c => c.bandwidth, logprob: c => c.logprob ?? 0 }[filter.sort];
   if (key) view.sort((a, b) => key(a) - key(b));
 }
 
-function rowHtml(c) {
-  const s = statusOf(c);
-  return `<div class="row ${s || ''} ${c === sel ? 'sel' : ''}" data-id="${c.id}"><span class="dot"></span>` +
-    `<span class="len">${c.duration.toFixed(1)}</span><span class="txt">${edited(c) ? '<span class="edited">✎ </span>' : ''}` +
-    `${esc(textOf(c)) || '<i>no transcript yet</i>'}</span></div>`;
+function classes(c) {
+  const r = rev(c);
+  return [r.score ? 's' + r.score : '', r.special ? 'special' : '', r.skipped ? 'skipped' : ''].join(' ');
 }
-const esc = s => s.replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+function rowHtml(c) {
+  return `<div class="row ${classes(c)} ${c === sel ? 'sel' : ''}" data-id="${c.id}"><span class="dot"></span>` +
+    `<span class="len">${c.duration.toFixed(1)}</span><span class="txt">${edited(c) ? '<span class="edited">✎ </span>' : ''}` +
+    `${esc(textOf(c)) || '<i>no transcript</i>'}</span></div>`;
+}
+const rowEl = c => document.querySelector(`.row[data-id="${CSS.escape(c.id)}"]`);
 
 function refresh(pickFirst) {
   computeView();
@@ -147,18 +236,11 @@ function refresh(pickFirst) {
   if (pickFirst || !sel || !view.includes(sel)) select(view[0] || null, false);
   else scrollToSel();
 }
-
-function updateRow(c) {
-  const el = document.querySelector(`.row[data-id="${CSS.escape(c.id)}"]`);
-  if (el) el.outerHTML = rowHtml(c);
-}
-
-function scrollToSel() {
-  const el = sel && document.querySelector(`.row[data-id="${CSS.escape(sel.id)}"]`);
-  if (el) el.scrollIntoView({ block: 'nearest' });
-}
+function updateRow(c) { const el = rowEl(c); if (el) el.outerHTML = rowHtml(c); }
+function scrollToSel() { const el = sel && rowEl(sel); if (el) el.scrollIntoView({ block: 'nearest' }); }
 
 function select(c, play = autoplay) {
+  saveTextNow();
   const prev = sel;
   sel = c;
   if (prev) updateRow(prev);
@@ -171,24 +253,41 @@ function select(c, play = autoplay) {
   loadWave(c);
 }
 
+// Moves on from c: to the clip after it in the list, dropping c from the list if it no longer belongs there.
+function moveOn(c) {
+  let i = view.indexOf(c);
+  if (i < 0) return;
+  const next = view[i + 1] || null;
+  if (!matches(c)) { view.splice(i, 1); rowEl(c)?.remove(); i = Math.min(i, view.length - 1); }
+  select(next || view[i] || null);
+}
+
 function quality(c) {
-  const out = [];
-  out.push(['', fmt(c.duration)]);
-  out.push([c.snr < 18 ? 'bad' : c.snr < 24 ? 'warn' : 'ok', `SNR ${Math.round(c.snr)} dB`]);
-  out.push([c.bandwidth < 4500 ? 'bad' : c.bandwidth < 6500 ? 'warn' : 'ok', `${(c.bandwidth / 1000).toFixed(1)} kHz`]);
+  const out = [['', fmt(c.duration)],
+    [c.snr < 18 ? 'bad' : c.snr < 24 ? 'warn' : 'ok', `SNR ${Math.round(c.snr)} dB`],
+    [c.bandwidth < 4500 ? 'bad' : c.bandwidth < 6500 ? 'warn' : 'ok', `${(c.bandwidth / 1000).toFixed(1)} kHz`]];
   if (c.logprob != null) out.push([c.logprob < -0.6 ? 'bad' : c.logprob < -0.3 ? 'warn' : 'ok', `Whisper ${c.logprob.toFixed(2)}`]);
   if (c.clipped > 0.0005) out.push(['bad', 'clipping']);
   return out.map(([k, t]) => `<span class="chip ghost ${k}">${t}</span>`).join('');
 }
 
+function tagText(c) {
+  const r = rev(c);
+  const parts = [];
+  if (r.score) parts.push(`${r.score} · ${SCORES[r.score]}`);
+  if (r.special) parts.push('Special');
+  if (r.skipped) parts.push('Skipped');
+  return parts.join(' · ') || 'Not reviewed';
+}
+
 function renderClip() {
   const c = sel;
   if (!c) { $('#clip').innerHTML = '<div class="empty">Nothing in this list.</div>'; return; }
-  const s = statusOf(c);
+  const r = rev(c);
   $('#clip').innerHTML = `
     <div class="clip-head">
       <h2>${esc(c.id)}</h2>
-      <span class="status-tag ${s || ''}">${s === 'keep' ? 'Kept' : s === 'reject' ? 'Rejected' : 'Not reviewed'}</span>
+      <span class="status-tag ${r.special ? 'special' : r.score ? 's' + r.score : ''}" id="tag">${tagText(c)}</span>
       <div class="chips">${quality(c)}</div>
       <span class="small muted" style="margin-left:auto">${view.indexOf(c) + 1} / ${view.length}</span>
     </div>
@@ -196,86 +295,107 @@ function renderClip() {
     <div class="player">
       <button class="icon-btn" id="play"><span class="icon"><svg viewBox="0 0 16 16"><path d="M5 3.5v9l7-4.5z"/></svg></span></button>
       <span class="time" id="time">0.0 / ${c.duration.toFixed(1)} s</span>
-      <label class="toggle" style="margin-left:auto">Autoplay
+      <span class="small muted">Replay<kbd>Ctrl+Space</kbd></span>
+      <label class="volume" style="margin-left:auto">Volume <input type="range" id="volume" min="0" max="1" step="0.01" value="${audio.volume}"></label>
+      <label class="toggle">Autoplay
         <span class="pill"><input type="checkbox" id="autoplay" ${autoplay ? 'checked' : ''}><span class="pill-track"><span class="pill-knob"></span></span></span>
       </label>
     </div>
-    <textarea class="input" id="text" spellcheck="true">${esc(textOf(c))}</textarea>
+    <textarea class="input" id="text" spellcheck="true" readonly>${esc(textOf(c))}</textarea>
     <div class="actions">
+      <span class="small muted">Edit<kbd>Space</kbd> Done<kbd>Enter</kbd></span>
+      <span style="margin-left:auto"></span>
       <button class="btn btn-ghost" data-tag="[laughing]">[laughing]<kbd>Alt+L</kbd></button>
       <button class="btn btn-ghost" data-tag="[sigh]">[sigh]<kbd>Alt+S</kbd></button>
       ${edited(c) ? `<button class="btn btn-ghost" id="reset">Back to Whisper's</button>` : ''}
     </div>
     ${edited(c) ? `<div class="whisper">Whisper: ${esc(c.text || '')}</div>` : ''}
+    <div class="actions" id="scores">
+      ${[1, 2, 3, 4].map(n => `<button class="btn score s${n} ${r.score === n ? 'on' : ''}" data-score="${n}">${SCORES[n]}<kbd>${n}</kbd></button>`).join('')}
+    </div>
     <div class="actions">
-      <button class="btn btn-keep" id="keep">Keep<kbd>K</kbd></button>
-      <button class="btn btn-reject" id="reject">Reject<kbd>X</kbd></button>
-      <button class="btn" id="clear" ${s ? '' : 'disabled'}>Undecide<kbd>U</kbd></button>
+      <button class="btn" id="skip">Skip<kbd>Space Space</kbd></button>
+      <button class="btn ${r.special ? 'on-special' : ''}" id="special">Special<kbd>Enter Enter</kbd></button>
       <span style="margin-left:auto"></span>
       <button class="btn btn-ghost" id="prev">Previous<kbd>↑</kbd></button>
       <button class="btn btn-ghost" id="next">Next<kbd>↓</kbd></button>
     </div>`;
   $('#play').onclick = togglePlay;
   $('#autoplay').onchange = e => { autoplay = e.target.checked; };
-  $('#keep').onclick = () => decide('keep');
-  $('#reject').onclick = () => decide('reject');
-  $('#clear').onclick = () => decide(null);
+  $('#volume').oninput = e => { audio.volume = +e.target.value; store.set('picker-volume', audio.volume); };
+  $('#scores').onclick = e => { const b = e.target.closest('[data-score]'); if (b) score(+b.dataset.score, !editing()); };
+  $('#skip').onclick = () => skip(c);
+  $('#special').onclick = () => special(c, !rev(c).special);
   $('#prev').onclick = () => step(-1);
   $('#next').onclick = () => step(1);
-  if ($('#reset')) $('#reset').onclick = () => setText(null, true);
+  if ($('#reset')) $('#reset').onclick = () => { setText(c, null); renderClip(); };
   document.querySelectorAll('[data-tag]').forEach(b => b.onclick = () => insertTag(b.dataset.tag));
   const ta = $('#text');
-  ta.oninput = () => { clearTimeout(ta._t); ta._t = setTimeout(() => setText(ta.value), 500); };
-  ta.onblur = () => { clearTimeout(ta._t); setText(ta.value); };
+  ta.onclick = () => { if (!editing()) startEdit(); };
+  ta.oninput = () => { clearTimeout(textTimer); textTimer = setTimeout(saveTextNow, 500); };
+  ta.onblur = () => endEdit();
   $('#wave').onclick = e => {
-    const r = e.currentTarget.getBoundingClientRect();
-    audio.currentTime = (e.clientX - r.left) / r.width * (audio.duration || c.duration);
+    const b = e.currentTarget.getBoundingClientRect();
+    audio.currentTime = (e.clientX - b.left) / b.width * (audio.duration || c.duration);
     audio.play().catch(() => {});
   };
   drawWave();
 }
 
-async function post(body) {
-  await fetch('/api/review', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-}
-
-function apply(c, patch) {
-  const r = { ...(review[c.id] || {}) };
-  for (const [k, v] of Object.entries(patch)) v == null ? delete r[k] : r[k] = v;
-  if (Object.keys(r).length) review[c.id] = r; else delete review[c.id];
-}
-
-function setText(value, rerender) {
-  const c = sel;
-  if (!c) return;
-  const v = value == null || value.trim() === (c.text || '').trim() ? null : value.trim();
-  if (((review[c.id] || {}).text ?? null) === v && !rerender) return;
-  apply(c, { text: v });
-  post({ ids: [c.id], text: v });
-  updateRow(c);
-  if (rerender) renderClip();
-}
-
-function decide(status) {
-  const c = sel;
-  if (!c) return;
+// Transcript editing. The box is read-only until Space (or a click) starts an edit; Enter or Esc ends it.
+let textTimer = null, editStart = null, editClip = null;
+const editing = () => document.activeElement === $('#text') && !$('#text').readOnly;
+function startEdit() {
   const ta = $('#text');
-  if (ta) setText(ta.value);
-  apply(c, { status });
-  post({ ids: [c.id], status });
-  stats();
-  const i = view.indexOf(c);
-  const stays = filter.status === 'all' || (filter.status === 'todo' ? !status : status === filter.status);
-  if (!stays) {
-    view.splice(i, 1);
-    document.querySelector(`.row[data-id="${CSS.escape(c.id)}"]`)?.remove();
-    select(view[Math.min(i, view.length - 1)] || null);
-  } else if (status) {
-    updateRow(c);
-    select(view[i + 1] || c, !!view[i + 1] && autoplay);
-  } else {
-    updateRow(c); renderClip();
-  }
+  editStart = ta.value; editClip = sel;
+  ta.readOnly = false;
+  ta.focus();
+  ta.selectionStart = ta.selectionEnd = ta.value.length;
+}
+function endEdit() {
+  const ta = $('#text');
+  saveTextNow();
+  if (ta) { ta.readOnly = true; if (document.activeElement === ta) ta.blur(); }
+  editStart = editClip = null;
+}
+function saveTextNow() {
+  clearTimeout(textTimer);
+  const ta = $('#text');
+  if (ta && editClip && !ta.readOnly) setText(editClip, ta.value);
+}
+function setText(c, value) {
+  const v = value == null || value.trim() === (c.text || '').trim() ? null : value.trim();
+  if ((rev(c).text ?? null) === v) return;
+  patch(c, { text: v });
+  updateRow(c);
+}
+
+function setTag(c) {
+  if (c !== sel) return;
+  const tag = $('#tag'), r = rev(c);
+  tag.textContent = tagText(c);
+  tag.className = `status-tag ${r.special ? 'special' : r.score ? 's' + r.score : ''}`;
+  document.querySelectorAll('[data-score]').forEach(b => b.classList.toggle('on', +b.dataset.score === r.score));
+  $('#special').classList.toggle('on-special', !!r.special);
+}
+
+function score(n, move) {
+  const c = sel;
+  if (!c) return;
+  patch(c, { score: n, skipped: null });
+  updateRow(c); setTag(c); stats();
+  if (move) moveOn(c);
+}
+function skip(c) {
+  patch(c, { skipped: true });
+  updateRow(c); stats();
+  if (c === sel) moveOn(c);
+}
+function special(c, on) {
+  patch(c, { special: on ? true : null, skipped: null });
+  updateRow(c); setTag(c); stats();
+  if (on && c === sel) moveOn(c);
+  else if (!matches(c) && c !== sel) { const i = view.indexOf(c); if (i >= 0) { view.splice(i, 1); rowEl(c)?.remove(); } }
 }
 
 function step(d) {
@@ -283,26 +403,21 @@ function step(d) {
   const c = view[Math.max(0, Math.min(view.length - 1, i + d))];
   if (c && c !== sel) select(c);
 }
-
 function togglePlay() {
   if (audio.paused) { if (audio.ended) audio.currentTime = 0; audio.play().catch(() => {}); } else audio.pause();
 }
+function replay() { audio.currentTime = 0; audio.play().catch(() => {}); }
 
-let lastCaret = null;
 function insertTag(tag) {
+  if (!editing()) startEdit();
   const ta = $('#text');
-  const pos = document.activeElement === ta ? ta.selectionStart : (lastCaret ?? ta.value.length);
+  const pos = ta.selectionStart;
   const before = ta.value.slice(0, pos), after = ta.value.slice(pos);
   const pad = (before && !/\s$/.test(before) ? ' ' : '') + tag + (after && !/^\s/.test(after) ? ' ' : '');
   ta.value = before + pad + after;
-  ta.focus();
   ta.selectionStart = ta.selectionEnd = before.length + pad.length;
-  setText(ta.value);
+  saveTextNow();
 }
-document.addEventListener('selectionchange', () => {
-  const ta = $('#text');
-  if (ta && document.activeElement === ta) lastCaret = ta.selectionStart;
-});
 
 // Waveform
 const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -311,11 +426,11 @@ async function loadWave(c) {
   try {
     const buf = await ctx.decodeAudioData(await (await fetch('/' + c.file)).arrayBuffer());
     if (drawn !== c.id) return;
-    const data = buf.getChannelData(0), n = 800, step = Math.max(1, Math.floor(data.length / n));
+    const data = buf.getChannelData(0), n = 800, stepN = Math.max(1, Math.floor(data.length / n));
     peaks = new Float32Array(n * 2);
     for (let i = 0; i < n; i++) {
       let lo = 0, hi = 0;
-      for (let j = i * step; j < Math.min(data.length, (i + 1) * step); j++) { const v = data[j]; if (v < lo) lo = v; if (v > hi) hi = v; }
+      for (let j = i * stepN; j < Math.min(data.length, (i + 1) * stepN); j++) { const v = data[j]; if (v < lo) lo = v; if (v > hi) hi = v; }
       peaks[i * 2] = lo; peaks[i * 2 + 1] = hi;
     }
     drawWave();
@@ -343,49 +458,80 @@ audio.ontimeupdate = () => {
   const t = $('#time'); if (t) t.textContent = `${audio.currentTime.toFixed(1)} / ${d.toFixed(1)} s`;
 };
 
-// Keys: only outside the transcript box, except Esc, Ctrl+Enter and the tag keys
+// Keys. Doubles act at once on the first press; a second press within DOUBLE_MS undoes that and does the double:
+//   Space        start editing;               Space Space: put the transcript back as it was before this edit, skip
+//   Enter        (editing) finish, and move on if the clip has a score;  Enter Enter: put the clip on the special list
+//   1-4          score; moves on unless editing
+//   Ctrl/Shift+Space  replay from the start
+let lastSpace = null, lastEnter = null;
 document.addEventListener('keydown', e => {
-  const inText = e.target.id === 'text', inSearch = e.target.id === 'search';
+  const inSearch = e.target.id === 'search';
+  if (inSearch) { if (e.key === 'Escape' || e.key === 'Enter') e.target.blur(); return; }
+  if (!sel) return;
+  const isEditing = editing(), now = performance.now();
   if (e.altKey && (e.key === 'l' || e.key === 's')) { e.preventDefault(); insertTag(e.key === 'l' ? '[laughing]' : '[sigh]'); return; }
-  if (inText) {
-    if (e.key === 'Escape') e.target.blur();
-    else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.target.blur(); decide('keep'); }
+  if (e.key === ' ' && (e.ctrlKey || e.shiftKey)) { e.preventDefault(); replay(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+  if (e.key === ' ') {
+    if (lastSpace && lastSpace.clip === sel && now - lastSpace.at < DOUBLE_MS) {
+      e.preventDefault();
+      lastSpace = null;
+      const c = sel, ta = $('#text');
+      if (editClip === c && ta) ta.value = editStart;  // drops the space the first press typed, and any edits
+      endEdit();
+      skip(c);
+      return;
+    }
+    lastSpace = { clip: sel, at: now };
+    if (!isEditing) { e.preventDefault(); startEdit(); }
+    return;  // while editing, the space is typed
+  }
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    const double = lastEnter && now - lastEnter.at < DOUBLE_MS;
+    if (double) { const c = lastEnter.clip; lastEnter = null; special(c, true); return; }
+    lastEnter = { clip: sel, at: now };
+    if (isEditing) {
+      const c = sel;
+      endEdit();
+      if (rev(c).score) moveOn(c);
+    }
     return;
   }
-  if (inSearch) { if (e.key === 'Escape' || e.key === 'Enter') e.target.blur(); return; }
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (/^[1-4]$/.test(e.key)) { e.preventDefault(); score(+e.key, !isEditing); return; }
+  if (isEditing) { if (e.key === 'Escape') endEdit(); return; }
   const k = e.key.toLowerCase();
-  if (k === ' ') togglePlay();
-  else if (k === 'k') decide('keep');
-  else if (k === 'x') decide('reject');
-  else if (k === 'u') decide(null);
-  else if (k === 'arrowdown' || k === 'j') step(1);
+  if (k === 'arrowdown') step(1);
   else if (k === 'arrowup') step(-1);
-  else if (k === 'r') { audio.currentTime = 0; audio.play().catch(() => {}); }
-  else if (k === 'enter' || k === 'e') { const ta = $('#text'); if (ta) { ta.focus(); ta.selectionStart = ta.value.length; } }
-  else if (k === '/') { $('#search').focus(); }
+  else if (k === '/') $('#search').focus();
   else return;
   e.preventDefault();
 });
 
 // Filters
-for (const [id, key] of [['#f-status', 'status'], ['#f-len', 'len'], ['#f-sort', 'sort']]) {
+for (const [id, key] of [['#f-status', 'status'], ['#f-len', 'len'], ['#f-sort', 'sort'], ['#f-min', 'min']]) {
   $(id).addEventListener('click', e => {
     const b = e.target.closest('.seg-btn'); if (!b) return;
     $(id).querySelectorAll('.seg-btn').forEach(x => x.classList.toggle('on', x === b));
-    filter[key] = key === 'len' ? +b.dataset.v : b.dataset.v;
     b.blur();
+    if (key === 'min') { minScore = +b.dataset.v; stats(); return; }
+    filter[key] = key === 'len' ? +b.dataset.v : b.dataset.v;
     refresh(true);
   });
 }
 $('#search').oninput = e => { filter.q = e.target.value; refresh(false); };
+document.addEventListener('click', e => e.target.closest('button')?.blur());  // so Space never re-clicks it
 $('#list').onclick = e => { const r = e.target.closest('.row'); if (r) select(clips.find(c => c.id === r.dataset.id)); };
 $('#export').onclick = async () => {
   $('#export').disabled = true;
   try {
-    const r = await (await fetch('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
-    $('#export-result').textContent = `${r.rows} rows (${r.lines} lines, ${r.joined} joined), ${r.minutes} min, ${r.with_ref} with a reference`;
-  } finally { $('#export').disabled = false; }
+    await flush();
+    const r = await (await fetch('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ min_score: minScore }) })).json();
+    $('#export-result').textContent = `${r.rows} rows (${r.lines} lines, ${r.joined} joined), ${r.minutes} min, ${r.with_ref} with a reference · ${r.special} special`;
+  } catch { $('#export-result').textContent = 'Export failed: server offline'; }
+  finally { $('#export').disabled = false; }
 };
 load();
 </script>

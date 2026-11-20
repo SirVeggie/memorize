@@ -29,16 +29,19 @@ a source.
 & $py tools\lora\picker.py D:\tts-lora\narrator        # http://127.0.0.1:6381
 ```
 
-Each clip plays when selected. **K** keeps it, **X** rejects it (both move on), **U** undoes, **↑/↓** move,
-**Space** plays or pauses, **R** replays, **E** or **Enter** edits the transcript (**Esc** leaves the box,
-**Ctrl+Enter** keeps), and **Alt+L** / **Alt+S** insert `[laughing]` / `[sigh]` where the sound is. The sorts bring
-the likely bad ones to the top (noisiest, most muffled, Whisper unsure). Decisions save as you go (`review.json`).
+Each clip plays when selected. Score it with **1** bad, **2** decent, **3** good, **4** great (it moves on).
+**Space** edits the transcript and **Enter** finishes (and moves on if the clip has a score); the number keys score
+while editing too, without moving. **Space Space** skips the clip, putting back any edit; **Enter Enter** puts it
+on the special list (heavy breathing and other sounds to try later), keeping its score. **Ctrl+Space** or
+**Shift+Space** replays it, **↑/↓** move, and **Alt+L** / **Alt+S** insert `[laughing]` / `[sigh]`. The sorts bring
+the likely bad ones to the top (noisiest, most muffled, Whisper unsure). Every change is saved to `review.json` as
+you go; if the server is down, the page keeps the changes and sends them when it's back.
 
 What to keep: clean lines of her alone that are transcribed exactly. Reject music, effects, other voices, reverb
 and lines where the words don't match. Keep the emotional ones (laughs, shouts, whispers, sighs) if they're clean:
 that range is the point. A few hundred good lines (20–40 min) is plenty; more isn't better if it's worse.
 
-**Export train.jsonl** writes the manifest. Short kept lines that follow each other in the source are joined into
+**Export train.jsonl** writes the manifest from the clips scored 2+ (or 3+, or 4 only), leaving out special ones, which go to `special.jsonl`. Short kept lines that follow each other in the source are joined into
 4–12 s rows, and 40% of the rows get another clip as `ref_audio`, so the LoRA also works with a reference clip.
 
 ## 3. Train
