@@ -19,7 +19,7 @@ model's group whatever the path, so clients that reached a decision model as an 
 
 ### Decision models
 
-Decision models (`decision:` in `config.yaml`) emulate TypeSafe's Jev: instead of writing text, they answer typed
+Decision models (`decision:` in `local.yaml`) emulate TypeSafe's Jev: instead of writing text, they answer typed
 questions about a `state` (`noul`: a yes probability; `choice`: one of named options with probabilities; `score`: a
 level on an ordered scale) in one non-streamed request to `/decision/v1/systemone`. Memorize passes the request to the
 model's own llama-server build, which implements the API. Keys get access to them as their own group.
@@ -42,8 +42,10 @@ Start it with `serve.cmd` (Windows) or `serve.sh` (Linux).
   decisions), `speech.py` (STT/TTS API), `converse.py` (speech-to-speech conversations), `fronts.py` (the LLM,
   decision and embedding APIs), `auth.py` and `admin.py` (keys, login, web UI API), `machine.py` (what's Windows-specific),
   `gpu_warmer.py` (keep-warm), `ui/` (the web UI, and `talk.html`, the conversation demo).
-- `config.yaml`: models, memory budget, sets and the port. `llm.yaml`: the LLM models (included from `config.yaml`).
-  `local.yaml` (not in git, optional): this machine's macros, e.g. `macros: {models: D:/gguf}`; they override `config.yaml`'s.
+- `config.yaml`: the speech models, memory budget, sets and the port. It includes two per-machine files (not in
+  git, both optional): `llm.yaml`, the LLM models, and `local.yaml`: paths (macros), decision and embedding models,
+  their sets and footprints, the conversation LLM; it overrides `config.yaml`. Start from `llm.example.yaml` and
+  `local.example.yaml`.
 - `workers/`: the speech workers, each with its own venv: `stt/` (Moonshine on the CPU, Qwen3-ASR through
   llama.cpp's `llama-server`), `tts/` (Kokoro, Chatterbox, VoxCPM2, ZONOS3-Mini), `post/` (LavaSR upsampling).
 - `guides/`: Markdown guides for each speech model, served by `/stt|tts/v1/models/{id}`.
@@ -51,8 +53,8 @@ Start it with `serve.cmd` (Windows) or `serve.sh` (Linux).
 - `tools/lora/`: making a VoxCPM2 voice LoRA from a character's voice lines (download, split, pick clips, train); see its README.
 - `state/` (not in git): learned footprints, pinned sets, API keys and the login.
 
-The LLMs run llama.cpp's `llama-server` with models in the folder the `models` macro names (the per-machine macros at the top of
-`config.yaml`); the embedding server is sv-embed, a separate project checked out next to this one (`../sv-embed`, its own venv). Runs on Windows and Linux.
+The LLMs run llama.cpp's `llama-server` with models in the folder the `models` macro names (set it in `local.yaml`);
+embedding servers are separate projects with their own venv. Runs on Windows and Linux.
 
 ## Web UI and access
 
@@ -86,10 +88,10 @@ Before any model loads, `scheduler.py` checks that its footprint fits under the 
    reload first. Models with requests in flight, or in a **live** set, are never evicted. A model that is another
    choice for the same role in a set (one big LLM for another, one voice LLM for another) may replace it.
 2. If that isn't enough, the set's `on_full` decides: `fallback` (the model's `fallback`, e.g. `zonos3-mini-cpu`,
-   `sv-embed-cpu`, `moonshine-medium` for `qwen-asr-0.6b`), `wait` (up to `wait_s`), or `refuse` (503 with `Retry-After`).
+   `moonshine-medium` for `qwen-asr-0.6b`), `wait` (up to `wait_s`), or `refuse` (503 with `Retry-After`).
 
-Sets (`sets:` in `config.yaml`) group models that work together, with a priority: realtime-voice (90) >
-large-llm (70) > image-processing (50); models in no set get 30. A set is:
+Sets (`sets:` in `config.yaml` and `local.yaml`) group models that work together, with a priority, e.g.
+realtime-voice (90) > a big-LLM set (70) > image-processing (50); models in no set get 30. A set is:
 - `live` while speech runs: a stream open on one of its `live` models, or a request to one in the last 60 s. A live
   set's models are protected, so for example a large LLM is refused during a conversation.
 - `active` when any member was used in the last 5 minutes: only a higher priority may evict its models.
@@ -106,7 +108,7 @@ context is assumed. When something outside Memorize (a game) pushes the card pas
 
 ## LLMs (`/llm/v1`)
 
-Each LLM in `llm.yaml` (and `llm:` in `config.yaml`) is a `llama-server` that Memorize starts on a free local port.
+Each LLM in `llm.yaml` (and `llm:` in `local.yaml`) is a `llama-server` that Memorize starts on a free local port.
 Unlike llama-swap, each LLM has its own slot: several stay loaded side by side when they fit, and the scheduler
 decides. The config reads like llama-swap's: `${name}` macros (top-level `macros:` or a model's own, also nested),
 a `cmd` string, `ttl`, `aliases`, `env`; `${PORT}` is the model's port. `llm.defaults` applies to every LLM.
@@ -126,10 +128,10 @@ and `type`),
 
 ## Embeddings (`/embed/v1`)
 
-sv-embed runs as a worker: `sv-embed` on the GPU, or `sv-embed-cpu` when there's no room. Every path goes through to
-it: OpenAI's `POST /v1/embeddings` (text), its own `POST /embed` (text and images) and llama.cpp's `POST /embedding`
-(so `/embed/v1/embeddings`, `/embed/embed`, `/embed/embedding`). `GET /v1/models` lists the
-embedding models. `/health` answers without loading it. The worker runs without its own key (`EMBED_API_KEY` is set empty); Memorize checks the client's.
+An embedding server (`embed:` in `local.yaml`) runs as a worker, e.g. on the GPU with a CPU `fallback` for when
+there's no room. Every path goes through to it: OpenAI's `POST /v1/embeddings` (text), its own `POST /embed` (text and images) and llama.cpp's `POST /embedding`
+(so `/embed/v1/embeddings`, `/embed/embed`, `/embed/embedding`, as far as the server has them). `GET /v1/models` lists the
+embedding models. `/health` answers without loading it. Memorize checks the client's key, so the worker can run without one.
 
 ## Speech endpoints (`/stt/v1`, `/tts/v1`)
 
@@ -217,7 +219,8 @@ Audio is sent faster than real time, so a client should buffer it and, on cancel
 Speech in, speech out, in one connection: Memorize runs the STT model, the LLM and the TTS model itself, so a client
 only streams its microphone and plays what comes back (also at `/s2s/v1/conversation`). A demo client is at
 `/ui/talk.html` (behind the web UI's login). The models are settings, so a smaller LLM or a faster TTS model can be
-tried for less latency; the defaults are `converse:` in `config.yaml` (Qwen3-ASR, `qwen3.5-9b-voice`, VoxCPM2). The key
+tried for less latency; the defaults are `converse:` in `config.yaml` (Qwen3-ASR, VoxCPM2) and `local.yaml` (the LLM; else the LLM
+group's default). The key
 must be allowed all three.
 
 A conversation outlives its connection: a client that passes the same `conversation` id (any text it picks) when it
@@ -350,8 +353,8 @@ python tools/setup.py              # every venv; or name some: kokoro zonos3. --
 ./serve.sh                         # serve.cmd on Windows
 ```
 
-- **Per-machine paths** are the macros at the top of `config.yaml`, each with a `windows:` and a `linux:` value: the
-  GGUF folder (`models`), llama.cpp (`llama_cpp`, `llama_server`) and the h2o fork's build (`h2o_server`).
+- **Per-machine paths** are macros, each with a `windows:` and a `linux:` value: the GGUF folder (`models`) and
+  llama.cpp (`llama_cpp`, `llama_server`). `config.yaml` has defaults; set yours in `local.yaml`.
   `${python}` in a command is the worker's own venv Python on either system.
 - **Linux workers** run in their own process group and get SIGKILL if Memorize dies; GPU memory comes from NVML
   (`nvidia-ml-py`). On Windows they're in a job object, and GPU memory comes from the performance counters.
@@ -363,7 +366,7 @@ python tools/setup.py              # every venv; or name some: kokoro zonos3. --
 
 ## Adding a model
 
-Add an entry to `config.yaml` (speech, embeddings) or `llm.yaml` and restart Memorize.
+Add an entry to `config.yaml` (speech), `llm.yaml` (LLMs) or `local.yaml` (decision, embeddings) and restart Memorize.
 A TTS worker needs to provide `GET /health`, `GET /voices` and `POST /synthesize`. The request is `{"chunks": [...], "voice", "speed", "options"}` and the response is streamed int16 PCM with an `X-Sample-Rate` header.
 With `streaming: native`, `chunks` holds the whole input as one string and the worker should send audio as it generates it.
 Give a TTS model `voices` and/or `voicesDir` so voice queries don't have to load it.

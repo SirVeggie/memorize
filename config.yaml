@@ -40,8 +40,11 @@
 # A group's `defaults:` apply to each of its models; `default:` is the model for requests that name none.
 # A request with no or an unknown "model" uses the default model's slot: its loaded model, else the default.
 
-include: [llm.yaml, local.yaml]   # the LLM models (converted from llama-swap by tools/import_llama_swap.py), and
-                                  # this machine's own macros (local.yaml, not in git; overrides the ones below)
+# This machine's own models and settings, not in git (either may be missing): llm.yaml, the LLMs (converted from
+# llama-swap by tools/import_llama_swap.py; see llm.example.yaml), and local.yaml: macros, decision and embedding
+# models, their sets and footprints, converse.llm (see local.example.yaml). Their macros, sets, footprints and
+# models override this file's.
+include: [llm.yaml, local.yaml]
 
 # What differs per machine (set yours in local.yaml). A macro may be {windows: ..., linux: ...}; ~ is the home folder. Use / in paths.
 macros:
@@ -49,8 +52,6 @@ macros:
   llama_cpp: {windows: C:/llama.cpp, linux: ~/llama.cpp}
   llama_server: {windows: "${llama_cpp}/releases/b11574-v264/bin/llama-server.exe",
                  linux: "${llama_cpp}/build/bin/llama-server"}
-  h2o_server: {windows: "${llama_cpp}/releases/h2o-sm86-6245df8/llama-server.exe",   # the h2o fork
-               linux: "${llama_cpp}/h2o/build/bin/llama-server"}
 
 listen: 0.0.0.0:6366   # MEMO on a phone keypad
 swapWait: 30          # seconds a swap waits for in-flight requests (live STT streams) before cutting them
@@ -571,7 +572,7 @@ tts:
 # --------------------------------------------------------------------------- #
 converse:
   stt: qwen-asr-0.6b
-  llm: qwen3.5-9b-voice   # qwen3.5-9b-fast without vision and with 8k context: ~2 GB less, so all three fit
+  # llm: the LLM, set in local.yaml (else the LLM group's default)
   tts: voxcpm2
   defaults: {}
 
@@ -594,7 +595,7 @@ budget:
 # warm: requests for these models load the set's other members in the background (into free or idle room only).
 # A set can be pinned from the web UI: it then counts as active until released.
 sets:
-  realtime-voice:
+  realtime-voice:   # local.yaml redefines it with an LLM role, e.g. - small-llm-a | small-llm-b
     description: Talking to an assistant - speech in, a small LLM, speech out
     priority: 90
     live: [qwen-asr-0.6b, moonshine-*, zonos3-*, kokoro*, voxcpm2, chatterbox-*]   # speech in or out makes it live
@@ -602,23 +603,7 @@ sets:
     warm: [moonshine-medium, moonshine-small, qwen-asr-0.6b]   # speech input starts a conversation
     members:
       - qwen-asr-0.6b | moonshine-medium | moonshine-small
-      - lfm2.5-8b-a1b-fast | gemma-e4b-fast | qwen3.5-9b-voice | gemma-12b-voice | qwen3.5-9b-fast | lfm2.5-8b-a1b
       - zonos3-mini | kokoro | kokoro-clean | voxcpm2 | chatterbox-turbo | chatterbox-turbo-clean | chatterbox-nano | chatterbox-nano-clean | zonos3-mini-cpu | kokoro-cpu
-      - h2o-lightning-4b?
-  large-llm:
-    description: A big LLM using nearly the whole card
-    priority: 70
-    on_full: refuse
-    vram_ceiling_gb: 23.0   # alone on the card a 27B at ~20 GB ran fine; the 19.5 GB limit is about many processes sharing it
-    members:
-      - qwen3.8-* | qwen-neo | qwen-heretic-mtp* | qwen-fast-heretic-mtp | qwen-coder | gemma-4-x | gemma-4-mtp-x | gemma-4-fast* | gembrain-mtp | meromero-*
-  image-processing:
-    description: Image understanding and embeddings
-    priority: 50
-    on_full: fallback
-    members:
-      - gemma-12b-fast | gemma-12b-x | gemma-12b-mtp-x | gemma-12b-pp | gemma-e4b-fast | gemma-e4b | gemma-e4b-mtp
-      - sv-embed | sv-embed-cpu
 
 # Footprints to assume until a model has been measured (state/footprints.json then takes over). Measured on the 3090.
 footprints:
@@ -635,46 +620,6 @@ footprints:
   moonshine-small: {vram_gb: 0, ram_gb: 1.0}
   kokoro-cpu: {vram_gb: 0, ram_gb: 1.8}
   zonos3-mini-cpu: {vram_gb: 0, ram_gb: 2.0}
-  gemma-e4b-fast: {vram_gb: 5.0, ram_gb: 1.5}
-  lfm2.5-8b-a1b-fast: {vram_gb: 5.6, ram_gb: 1.5}
-  lfm2.5-8b-a1b: {vram_gb: 5.6, ram_gb: 1.5}
-  qwen3.5-9b-fast: {vram_gb: 7.9, ram_gb: 1.5}
-  gemma-12b-fast: {vram_gb: 10.6, ram_gb: 1.5}
-  h2o-lightning-4b: {vram_gb: 5.6, ram_gb: 1.5}
-  sv-embed: {vram_gb: 4.0, ram_gb: 2.5}
-  sv-embed-cpu: {vram_gb: 0, ram_gb: 4.0}
 
-# Fronts: other ports Memorize answers on, in place of the servers it replaced (clients keep their URLs).
-# LLMs: llama-server workers, reached at /llm/v1 (or /v1) by model name. Most are in llm.yaml; this file's
-# llm section is merged with it.
-llm:
-  default: gemma-e4b-fast      # for requests that name no model while none (or several) are loaded
-
-# Decision models: Jev-style models that answer typed questions about a state (noul, choice, score) with
-# probabilities, reached at /decision/v1/systemone (or /v1/systemone). Like LLMs, each has its own slot.
-decision:
-  default: h2o-lightning-4b
-  models:
-    h2o-lightning-4b:
-      description: H2O Lightning 4B (its own llama.cpp build, /v1/systemone) · 8k context · vision
-      cwd: ${llama_cpp}
-      cmd: ["${h2o_server}", -m, "${models}/h2o/h2o-lightning-4b-Q8_0.gguf",
-            --mmproj, "${models}/h2o/mmproj-lightning-f16.gguf", --alias, h2o-lightning-4b, -ngl, "99",
-            -c, "8192", -np, "1", --no-kv-unified, --image-max-tokens, "1024", -fa, "on",
-            --host, 127.0.0.1, --port, "${PORT}"]
-
-# Embedding servers, reached at /embed/v1 (or /v1/embeddings).
-embed:
-  default: sv-embed
-  models:
-    sv-embed:
-      description: SigLIP so400m image/text embeddings (sv-embed, checked out next to Memorize) on the GPU
-      fallback: sv-embed-cpu
-      cwd: ../sv-embed
-      cmd: ["${python}", -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
-      env: {EMBED_DEVICE: cuda, EMBED_API_KEY: ""}   # Memorize checks the key; the worker runs without one
-    sv-embed-cpu:
-      description: The same on the CPU (about half the speed, no VRAM)
-      cwd: ../sv-embed
-      cmd: ["${python}", -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
-      env: {EMBED_DEVICE: cpu, EMBED_API_KEY: ""}
+# LLMs (llm:, /llm/v1), decision models (decision:, /decision/v1/systemone) and embedding servers (embed:,
+# /embed/v1) depend on what's installed, so they're in llm.yaml and local.yaml (see the includes above).

@@ -1,0 +1,60 @@
+# This machine's settings, included from config.yaml. Copy to local.yaml (not in git) and keep what you need: its
+# macros, sets, footprints, converse settings and models override config.yaml's (a set replaces the one of the same name).
+
+macros:
+  models: {windows: D:/gguf, linux: ~/gguf}   # the GGUF files
+  llama_cpp: {windows: C:/tools/llama.cpp, linux: ~/llama.cpp}
+
+converse:
+  llm: qwen3-8b-voice   # the conversation LLM (from llm.yaml)
+
+sets:
+  realtime-voice:   # config.yaml's, with an LLM role
+    description: Talking to an assistant - speech in, a small LLM, speech out
+    priority: 90
+    live: [qwen-asr-0.6b, moonshine-*, zonos3-*, kokoro*, voxcpm2, chatterbox-*]
+    on_full: fallback
+    warm: [moonshine-medium, moonshine-small, qwen-asr-0.6b]
+    members:
+      - qwen-asr-0.6b | moonshine-medium | moonshine-small
+      - qwen3-8b-voice | qwen3-8b
+      - zonos3-mini | kokoro | voxcpm2 | chatterbox-turbo | chatterbox-nano | zonos3-mini-cpu | kokoro-cpu
+  image-processing:
+    description: Image understanding and embeddings
+    priority: 50
+    on_full: fallback
+    members:
+      - my-embed | my-embed-cpu
+
+# Footprints to assume until a model has been measured (state/footprints.json then takes over).
+footprints:
+  qwen3-8b-voice: {vram_gb: 6.5, ram_gb: 1.5}
+  my-embed: {vram_gb: 2.0, ram_gb: 2.0}
+  my-embed-cpu: {vram_gb: 0, ram_gb: 3.0}
+
+# Decision models: Jev-style models that answer typed questions about a state (noul, choice, score) with
+# probabilities, reached at /decision/v1/systemone (or /v1/systemone). They need a llama-server build that implements
+# that API. Like LLMs, each has its own slot.
+# decision:
+#   default: my-decider
+#   models:
+#     my-decider:
+#       cwd: ${llama_cpp}
+#       cmd: ["${llama_server}", -m, "${models}/my-decider.gguf", -c, "8192", --host, 127.0.0.1, --port, "${PORT}"]
+
+# Embedding servers, reached at /embed/v1 (or /v1/embeddings): any server with OpenAI's POST /v1/embeddings and
+# GET /health. Memorize checks the client's key, so the worker itself can run without one.
+embed:
+  default: my-embed
+  models:
+    my-embed:
+      description: Image/text embeddings on the GPU
+      fallback: my-embed-cpu   # when there's no room on the GPU
+      cwd: ../my-embed
+      cmd: ["${python}", -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
+      env: {EMBED_DEVICE: cuda}
+    my-embed-cpu:
+      description: The same on the CPU
+      cwd: ../my-embed
+      cmd: ["${python}", -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
+      env: {EMBED_DEVICE: cpu}

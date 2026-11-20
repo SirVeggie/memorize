@@ -1,6 +1,7 @@
 # Secrets and per-machine environments
 .env
 /local.yaml
+/llm.yaml
 .venv/
 __pycache__/
 *.pyc

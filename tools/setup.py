@@ -7,7 +7,7 @@
 
 Needs uv (https://docs.astral.sh/uv/; pacman -S uv), which also fetches the Python versions. The PyTorch workers use
 the CUDA 12.4 wheels (requirements.txt's extra index), which exist for both systems. Not covered: building
-llama.cpp and the Zonos C++ server (workers/tts/zonos3/build-cuda.*), and sv-embed, which has its own repo.
+llama.cpp and the Zonos C++ server (workers/tts/zonos3/build-cuda.*), and embedding servers, which have their own.
 """
 from __future__ import annotations
 

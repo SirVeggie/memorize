@@ -377,7 +377,7 @@ def read_config(path: Path) -> dict[str, Any]:
                         section[sub] = {**(section.get(sub) or {}), **v}
                     else:
                         section.setdefault(sub, v)
-            elif key in ("macros", "footprints", "sets") and isinstance(value, dict):
+            elif isinstance(value, dict) and isinstance(raw.get(key) or {}, dict):  # macros, sets, converse, ...
                 raw[key] = {**(raw.get(key) or {}), **value}
             else:
                 raw.setdefault(key, value)
