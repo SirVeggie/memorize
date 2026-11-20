@@ -46,16 +46,20 @@ that range is the point. A few hundred good lines (20–40 min) is plenty; more 
 
 ## 3. Train
 
-Unload VoxCPM2 and the other GPU models in Memorize first (it needs ~20 GB).
+Unload VoxCPM2 and the other GPU models in Memorize first (it needs ~21 GB).
 
 ```powershell
 & $py tools\lora\train.py D:\tts-lora\narrator --name run1
 ```
 
-Defaults: r 32, α 32, LoRA on the LM and the DiT, lr 1e-4, batch 16, 600 steps with a checkpoint every 100 (it
-prints how many epochs that is). It uses VoxCPM's own trainer (`vendor\`, from VoxCPM 2.0.3, Apache-2.0).
-Out of memory: `--batch 8 --grad-accum 2`, or `--tokens 4096`. Ctrl+C saves a checkpoint, and the same `--name`
-resumes. Loss curves: `tensorboard --logdir D:\tts-lora\narrator\runs`.
+Defaults: r 32, α 32, LoRA on the LM and the DiT, lr 1e-4, batch 4 × 2 accumulation, 600 steps with a checkpoint
+every 100 (it prints how many epochs that is). Batch 8 spills past 24 GB into system RAM, which is slow and can stall
+the PC. With ~4 min of clips, 600 steps (~70 epochs) still improved on 240. It uses VoxCPM's own trainer (`vendor\`,
+from VoxCPM 2.0.3, Apache-2.0). Out of memory: `--batch 2 --grad-accum 4`, or `--tokens 4096`.
+
+Each run trains on its own copy of `train.jsonl` (in `runs\<name>\data\`), so exporting again while it trains is
+safe. Ctrl+C saves a checkpoint, and the same `--name` resumes on the data it started with; a higher `--steps`
+carries a finished run on (`--steps 900` after 600). Loss curves: `tensorboard --logdir D:\tts-lora\narrator\runs`.
 
 ## 4. Listen
 

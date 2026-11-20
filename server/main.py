@@ -20,6 +20,7 @@ import time
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 
 import admin
 import auth
@@ -48,6 +49,9 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Memorize", lifespan=lifespan)
+if RAW_CONFIG.get("cors"):  # browser pages on other origins calling the API with a key (no cookies)
+    app.add_middleware(CORSMiddleware, allow_methods=["*"], allow_headers=["*"],
+                       allow_origin_regex="|".join(re.escape(o).replace(r"\*", "[^/]*") for o in RAW_CONFIG["cors"]))
 app.include_router(admin.router)
 app.include_router(speech.router)
 app.include_router(converse.router)

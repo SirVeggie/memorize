@@ -56,6 +56,7 @@ swapWait: 30          # seconds a swap waits for in-flight requests (live STT st
 startTimeout: 300
 ttl: 7200            # default idle unload in seconds for every model (2 hours); a model's own ttl overrides it
 preload: []          # models to load at startup; empty = load on first request, so the VRAM is free until then
+cors: ["http://*.localhost:4747"]   # browser origins that may call the API with a key (* = any part of a host); Scribe pages
 
 # The GPU drops to idle clocks a few seconds after a request; the next request then runs slowly until it clocks
 # back up (VoxCPM2's first audio: ~330 ms instead of ~100 ms on the 3090). While a conversation is active (a speech

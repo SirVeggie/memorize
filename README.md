@@ -71,6 +71,8 @@ Five wrong passwords from one address lock it out for 10 minutes. Sessions last 
 
 Clients send a key as `Authorization: Bearer <key>` (or `X-Api-Key`; WebSockets can use `?token=`). Keys are stored
 hashed in `state/keys.json`. A key without access to a group or model gets 403; no key or an unknown one, 401.
+Browser pages on other origins (Scribe pages) can call the API with a key when their origin is in `cors` in
+`config.yaml` (cookies are never sent cross-origin, so they still need the key).
 The logged-in web UI needs no key: its session (the `X-Memorize-Session` header, or `?session=` on a WebSocket) may use
 every model, which is how the talk page works.
 
