@@ -1,6 +1,6 @@
 """Access: API keys for clients and a password login for the web UI.
 
-API keys are created in the web UI. Each one says which groups (stt, tts, llm, embed) it may use, optionally limited to
+API keys are created in the web UI. Each one says which groups (stt, tts, llm, decision, embed) it may use, optionally limited to
 some models, and how much of the admin API (what the web UI does) it may use, in three areas (ADMIN_LEVELS):
   stats   none | included | all    status, stats, recent requests and decisions: of the key's own models, or all
   models  none | included | all    load, unload and idle timers: of the key's own models, or all (and pin sets)
@@ -28,7 +28,7 @@ from typing import Any
 from fastapi import HTTPException, Request
 
 STATE = Path(__file__).resolve().parent.parent / "state"
-GROUPS = ("stt", "tts", "llm", "embed")
+GROUPS = ("stt", "tts", "llm", "decision", "embed")
 LOCAL = {"127.0.0.1", "::1", "localhost"}
 DAYS_KEPT = 60
 
@@ -105,19 +105,24 @@ class Key:
 
 
 class KeyStore:
+    VERSION = 2  # 2: the decision group (split from llm)
+
     def __init__(self, path: Path) -> None:
         self.path = path
         self.keys: dict[str, Key] = {}
-        for item in _read(path, {"keys": []}).get("keys", []):
+        saved = _read(path, {"keys": [], "version": self.VERSION})
+        for item in saved.get("keys", []):
             item["stats"] = {**new_stats(), **(item.get("stats") or {})}
             item["admin"] = clean_admin(item.get("admin"))  # keys from before the levels had admin: true/false
+            if saved.get("version", 1) < 2 and "llm" in item.get("access", {}):
+                item["access"]["decision"] = list(item["access"]["llm"])  # decision models used to be LLMs
             key = Key(**item)
             self.keys[key.id] = key
         self.by_hash = {k.hash: k for k in self.keys.values()}
-        self.dirty = False
+        self.dirty = saved.get("version", 1) < self.VERSION
 
     def save(self) -> None:
-        _write(self.path, {"keys": [asdict(k) for k in self.keys.values()]})
+        _write(self.path, {"version": self.VERSION, "keys": [asdict(k) for k in self.keys.values()]})
         self.dirty = False
 
     def save_if_dirty(self) -> None:
@@ -194,6 +199,8 @@ class KeyStore:
 
 
 KEYS = KeyStore(STATE / "keys.json")
+# The logged-in web UI (the talk page) using models: every model, no key needed. Its usage isn't saved.
+WEB = Key(id="web", name="Web UI", prefix="", hash="", created=0.0, access={g: ["*"] for g in GROUPS})
 
 
 # --------------------------------------------------------------------------- #
@@ -227,9 +234,17 @@ def token_of(request: Request, query: bool = False) -> str | None:
     return token
 
 
-def check(token: str | None, group: str, model: str | None = None, ip: str | None = None) -> Key:
-    """The key for `token` if it may use `group` (and `model`); else 401 (no or unknown key) or 403."""
-    key = KEYS.find(token)
+def session_token(request: Request, query: bool = False) -> str | None:
+    """The web UI session a model request carries instead of a key: the X-Memorize-Session header (other sites
+    can't set it, so no CSRF), or ?session= on a WebSocket. Not the cookie, which other sites' requests may carry."""
+    return request.headers.get(SESSION_HEADER) or (request.query_params.get("session") if query else None)
+
+
+def check(token: str | None, group: str, model: str | None = None, ip: str | None = None,
+          session: str | None = None) -> Key:
+    """The key for `token` (or, without one, WEB for a logged-in web UI `session`) if it may use `group` (and
+    `model`); else 401 (no or unknown key) or 403."""
+    key = KEYS.find(token) if token else WEB if LOGIN.valid(session) else None
     if key is None:
         raise HTTPException(401, "Invalid or missing API key", headers={"WWW-Authenticate": "Bearer"})
     if not key.allows(group, model):
@@ -242,7 +257,7 @@ def check(token: str | None, group: str, model: str | None = None, ip: str | Non
 
 
 def require(request: Request, group: str, model: str | None = None) -> Key:
-    return check(token_of(request), group, model, client_ip(request))
+    return check(token_of(request), group, model, client_ip(request), session_token(request))
 
 
 def require_any(request: Request) -> Key:

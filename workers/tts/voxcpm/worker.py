@@ -1,4 +1,6 @@
-"""VoxCPM2 TTS worker for Memorize (Memorize).
+"""VoxCPM2 TTS worker for Memorize (Memorize). Also runs VoxCPM 1 checkpoints
+(VOXCPM_MODEL=openbmb/VoxCPM-0.5B): those have no voice design or style descriptions (instructions and [tags] are
+dropped) and clone only from a clip with a transcript.
 
 Streams natively: audio is sent while a sentence is still being generated, so Memorize
 passes the whole text in one piece (streaming: native in config.yaml).
@@ -34,6 +36,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from voxcpm import VoxCPM
+from voxcpm.model.voxcpm2 import VoxCPM2Model
 
 MODEL_ID = os.environ.get("VOXCPM_MODEL", "openbmb/VoxCPM2")
 DEVICE = os.environ.get("VOXCPM_DEVICE", "cuda")
@@ -68,6 +71,8 @@ with no_random_init():
     model = VoxCPM.from_pretrained(MODEL_ID, load_denoiser=False, optimize=OPTIMIZE, device=DEVICE,
                                    local_files_only=os.environ.get("VOXCPM_OFFLINE", "1") == "1")
 SAMPLE_RATE = int(model.tts_model.sample_rate)
+# VoxCPM 1 (0.5B): no "(description)" styles (it would read them out) and no reference-only clips.
+V2 = isinstance(model.tts_model, VoxCPM2Model)
 # generate/generate_streaming only declare *args/**kwargs, so list the tuning options they accept.
 GEN_PARAMS = {"cfg_value", "inference_timesteps", "normalize", "min_len", "max_len",
               "retry_badcase", "retry_badcase_max_times", "retry_badcase_ratio_threshold"}
@@ -75,7 +80,10 @@ lock = threading.Lock()
 
 
 def voice_files() -> dict[str, Path]:
-    return {p.stem: p for p in sorted(VOICES_DIR.glob("*.wav"))} if VOICES_DIR.exists() else {}
+    files = {p.stem: p for p in sorted(VOICES_DIR.glob("*.wav"))} if VOICES_DIR.exists() else {}
+    if not V2:  # VoxCPM 1 clones only by continuing a clip, which needs its transcript
+        files = {k: p for k, p in files.items() if p.with_suffix(".txt").exists()}
+    return files
 
 
 _warned: set[str] = set()
@@ -93,7 +101,8 @@ def transcript_of(path: Path) -> str | None:
     if path.name not in _warned:
         _warned.add(path.name)
         print(f"[voxcpm] {transcript.name} doesn't end a sentence; cut {path.name} after a full sentence and match "
-              f"the transcript. Using the clip without it.", flush=True)
+              f"the transcript. " + ("Using the clip without it." if V2 else "Using the default voice instead."),
+              flush=True)
     return None
 
 
@@ -126,12 +135,18 @@ def voice_cache(name: str) -> dict | None:
     if path is None:
         return None
     transcript = transcript_of(path)
+    if transcript is None and not V2:
+        return None
     txt = path.with_suffix(".txt")
     key = (str(path), path.stat().st_mtime, transcript, txt.stat().st_mtime if txt.exists() else 0)
     if key not in _caches:
         for old in [k for k in _caches if k[0] == key[0]]:
             del _caches[old]
         with lock, torch.inference_mode():
+            if not V2:  # continuation only
+                _caches[key] = model.tts_model.build_prompt_cache(prompt_text=transcript,
+                                                                  prompt_wav_path=str(padded_clip(path)))
+                return _caches[key]
             _caches[key] = model.tts_model.build_prompt_cache(
                 reference_wav_path=str(path),
                 **({"prompt_wav_path": str(padded_clip(path)), "prompt_text": transcript} if transcript else {}))
@@ -400,12 +415,15 @@ def voices() -> dict:
 @app.post("/synthesize")
 def synthesize(req: SynthRequest) -> StreamingResponse:
     base = voice_cache(req.voice or "default")  # unknown names use the default voice
-    style = (req.instructions or "").strip().strip("()")
+    style = (req.instructions or "").strip().strip("()") if V2 else ""
     # Options: tags (default on) turns [tag] into a style (off: the model reads the brackets itself); chain (default
     # on) continues each piece from the previous one; styled_prompt picks how styled pieces are prompted (see
     # piece_prompt).
     tags = flag(req.options, "tags", True)
-    segments = [s for chunk in req.chunks for s in styled_segments(chunk, style, tags)]
+    if V2:
+        segments = [s for chunk in req.chunks for s in styled_segments(chunk, style, tags)]
+    else:  # no styles: drop the tags, else it reads them out
+        segments = [s for chunk in req.chunks for s in styled_segments(TAG.sub(" ", chunk), "", False)]
     chain = flag(req.options, "chain", True)
     styled_prompt = str(req.options.get("styled_prompt", "context"))
     if styled_prompt not in STYLED_PROMPTS:

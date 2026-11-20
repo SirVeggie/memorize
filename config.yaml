@@ -504,6 +504,54 @@ tts:
         TORCHINDUCTOR_CACHE_DIR: .inductor-cache
         # Also cache the AOTAutograd stage (off by default in torch 2.6, on from 2.7), so a load redoes less of the compile
         TORCHINDUCTOR_AUTOGRAD_CACHE: "1"
+    voxcpm-0.5b: &voxcpm1
+      description: VoxCPM 0.5B (GPU, ~2 GB). Native streaming, 16 kHz upsampled to 48 kHz with LavaSR, cloning from workers/tts/voxcpm/voices/*.wav with a .txt transcript. No voice design or style tags.
+      aliases: [vox-0.5b]
+      streaming: native
+      guide: guides/voxcpm-0.5b.md
+      post: lavasr
+      features:
+        {languages: [en, zh], speed: false, voice_cloning: true, voice_design: false, voice_blending: false, tags: false,
+         phoneme_overrides: false, options: [cfg_value, inference_timesteps, normalize, chain]}
+      settings:
+        type: object
+        properties:
+          cfg_value: {type: number, title: Guidance, default: 2.0, minimum: 1.0, maximum: 3.0, x-step: 0.1,
+                      description: "How closely it follows the text and voice prompt; higher is stricter but can sound forced.",
+                      x-control: slider, x-ends: [Looser, Stricter], x-group: Quality, x-order: 2}
+          inference_timesteps: {type: integer, title: Quality steps, default: 10, minimum: 4, maximum: 30,
+                                description: "More steps sound finer and take longer.",
+                                x-control: slider, x-ends: [Faster, Finer], x-group: Quality, x-order: 3}
+          normalize: {type: boolean, title: Read numbers and abbreviations, default: false,
+                      description: "Spells out numbers, dates and abbreviations before speaking.",
+                      x-control: toggle, x-group: Quality, x-order: 4}
+          chain: {type: boolean, title: Continuous voice, default: true,
+                  description: "Each sentence continues from the previous one, so the voice and intonation carry on.",
+                  x-control: toggle, x-group: Quality, x-advanced: true, x-order: 5}
+      defaultVoice: default
+      voices: [default]                   # no reference: the model picks a voice
+      voicesDir: workers/tts/voxcpm/voices     # the VoxCPM2 clips; only those with a <name>.txt transcript clone
+      startTimeout: 900                   # startup includes a torch.compile pass
+      cwd: workers/tts/voxcpm
+      cmd: ["${python}", worker.py]
+      env:
+        VOXCPM_MODEL: openbmb/VoxCPM-0.5B
+        VOXCPM_DEVICE: cuda
+        VOXCPM_OPTIMIZE: "1"
+        TORCHINDUCTOR_CACHE_DIR: .inductor-cache
+        TORCHINDUCTOR_AUTOGRAD_CACHE: "1"
+    voxcpm1.5:
+      <<: *voxcpm1                        # same settings and clips, own worker (other weights)
+      description: VoxCPM 1.5 (0.8B, GPU, ~3 GB). Native streaming, 44.1 kHz, cloning from workers/tts/voxcpm/voices/*.wav with a .txt transcript. No voice design or style tags.
+      aliases: [vox-1.5]
+      guide: guides/voxcpm1.5.md
+      post: null                          # 44.1 kHz already (LavaSR would pass it through)
+      env:
+        VOXCPM_MODEL: openbmb/VoxCPM1.5
+        VOXCPM_DEVICE: cuda
+        VOXCPM_OPTIMIZE: "1"
+        TORCHINDUCTOR_CACHE_DIR: .inductor-cache
+        TORCHINDUCTOR_AUTOGRAD_CACHE: "1"
 
 # --------------------------------------------------------------------------- #
 # Conversations (WS /v1/audio/conversation, server/converse.py): speech in, an LLM, speech out, in one connection.
@@ -543,7 +591,7 @@ sets:
     warm: [moonshine-medium, moonshine-small, qwen-asr-0.6b]   # speech input starts a conversation
     members:
       - qwen-asr-0.6b | moonshine-medium | moonshine-small
-      - lfm2.5-8b-a1b-fast | gemma-e4b-fast | qwen3.5-9b-voice | qwen3.5-9b-fast | lfm2.5-8b-a1b
+      - lfm2.5-8b-a1b-fast | gemma-e4b-fast | qwen3.5-9b-voice | gemma-12b-voice | qwen3.5-9b-fast | lfm2.5-8b-a1b
       - zonos3-mini | kokoro | kokoro-clean | voxcpm2 | chatterbox-turbo | chatterbox-turbo-clean | chatterbox-nano | chatterbox-nano-clean | zonos3-mini-cpu | kokoro-cpu
       - h2o-lightning-4b?
   large-llm:
@@ -567,6 +615,8 @@ footprints:
   kokoro: {vram_gb: 1.1, ram_gb: 1.8}
   zonos3-mini: {vram_gb: 2.5, ram_gb: 1.0}
   voxcpm2: {vram_gb: 7.4, ram_gb: 4.0}
+  voxcpm-0.5b: {vram_gb: 2.5, ram_gb: 2.5}   # a guess until measured
+  voxcpm1.5: {vram_gb: 3.5, ram_gb: 3.0}     # a guess until measured
   chatterbox-turbo: {vram_gb: 3.3, ram_gb: 2.5}
   chatterbox-nano: {vram_gb: 1.5, ram_gb: 2.0}
   lavasr: {vram_gb: 0.4, ram_gb: 1.1}
@@ -588,9 +638,14 @@ footprints:
 # llm section is merged with it.
 llm:
   default: gemma-e4b-fast      # for requests that name no model while none (or several) are loaded
+
+# Decision models: Jev-style models that answer typed questions about a state (noul, choice, score) with
+# probabilities, reached at /decision/v1/systemone (or /v1/systemone). Like LLMs, each has its own slot.
+decision:
+  default: h2o-lightning-4b
   models:
     h2o-lightning-4b:
-      description: H2O Lightning 4B decision model (its own llama.cpp build) · 8k context · vision
+      description: H2O Lightning 4B (its own llama.cpp build, /v1/systemone) · 8k context · vision
       cwd: ${llama_cpp}
       cmd: ["${h2o_server}", -m, "${models}/h2o/h2o-lightning-4b-Q8_0.gguf",
             --mmproj, "${models}/h2o/mmproj-lightning-f16.gguf", --alias, h2o-lightning-4b, -ngl, "99",

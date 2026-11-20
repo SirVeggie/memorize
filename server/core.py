@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import json
 import os
 import socket
 import subprocess
@@ -351,8 +352,9 @@ class Group:
             await c.unload()
 
 
-GROUPS = ("stt", "tts", "llm", "embed")
+GROUPS = ("stt", "tts", "llm", "decision", "embed")
 SECTIONS = (*GROUPS, "post")
+OWN_SLOTS = ("llm", "decision")  # llama-server groups: a slot per model
 
 
 def read_config(path: Path) -> dict[str, Any]:
@@ -434,9 +436,9 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
                     raise ValueError(f"{name}: base '{m['base']}' must be a non-variant model in {cat}")
                 # Inherit everything from the base except its names (so also its slot: they share a worker).
                 m = {**{k: v for k, v in parent.items() if k != "aliases"}, **m}
-                m.setdefault("slot", parent.get("slot") or (m["base"] if cat == "llm" else cat))
+                m.setdefault("slot", parent.get("slot") or (m["base"] if cat in OWN_SLOTS else cat))
             # LLMs each get their own slot unless they name one: the scheduler decides which fit side by side.
-            slot = str(m.get("slot") or (name if cat == "llm" else cat))
+            slot = str(m.get("slot") or (name if cat in OWN_SLOTS else cat))
             by_slot.setdefault(slot, {})[name] = build(cat, name, m)
         default = section.get("default")
         slots = {slot: Category(cat if slot == cat else f"{cat}:{slot}", models,
@@ -454,6 +456,7 @@ CATEGORIES, POST, RAW_CONFIG = load_config(CONFIG_PATH)
 STT = CATEGORIES["stt"]
 TTS = CATEGORIES["tts"]
 LLM = CATEGORIES["llm"]
+DECISION = CATEGORIES["decision"]
 EMBED = CATEGORIES["embed"]
 ALL_CATEGORIES = [*(c for g in CATEGORIES.values() for c in g.slots.values()), *POST.values()]
 
@@ -464,7 +467,7 @@ def category_of(name: str) -> Category | None:
 
 
 def group_of(name: str) -> str | None:
-    """stt, tts, llm, embed or post."""
+    """stt, tts, llm, decision, embed or post."""
     for g, group in CATEGORIES.items():
         if name in group.models:
             return g
@@ -650,6 +653,7 @@ async def monitor() -> None:
             if ticks % 10 == 0:
                 SCHED.checkpoint()
                 auth.KEYS.save_if_dirty()
+                save_stats()
             ceiling = max([SCHED.ceiling(u.name) for u in units] or [SCHED.vram_ceiling])  # a big LLM may go higher
             over = (gpu.get("used") or 0) - ceiling
             if over > 512 * 2**20 and not LOAD_LOCK.locked():
@@ -750,16 +754,33 @@ async def keep_warm() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Stats (web UI)
+# Stats (web UI), kept in state/stats.json across restarts with the recent requests and scheduler decisions
 # --------------------------------------------------------------------------- #
+_saved = SCHED._read("stats.json", {})
 STATS: dict[str, dict[str, Any]] = {}
-RECENT: collections.deque = collections.deque(maxlen=200)  # last requests, newest first
+RECENT: collections.deque = collections.deque(_saved.get("recent") or [], maxlen=200)  # last requests, newest first
+SCHED.decisions.extend(_saved.get("decisions") or [])
+_stats_saved = ""
 
 
 def stats(name: str) -> dict[str, Any]:
     return STATS.setdefault(name, {"loads": 0, "load_s": None, "requests": 0, "errors": 0, "busy_s": 0.0,
                                    "audio_s": 0.0, "first_sum": 0.0, "first_n": 0, "last_used": None,
                                    "tokens_in": 0, "tokens_out": 0, "gen_ms": 0.0, "gen_tokens": 0})
+
+
+for _name, _s in (_saved.get("models") or {}).items():
+    stats(_name).update(_s)
+
+
+def save_stats() -> None:
+    """Write the stats if they changed since the last save."""
+    global _stats_saved
+    data = {"models": STATS, "recent": list(RECENT), "decisions": list(SCHED.decisions)}
+    text = json.dumps(data, sort_keys=True)
+    if text != _stats_saved:
+        SCHED._write("stats.json", data)
+        _stats_saved = text
 
 
 def record(name: str, kind: str, ok: bool, start: float, ready: float | None = None, audio_s: float | None = None,

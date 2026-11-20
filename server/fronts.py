@@ -1,11 +1,14 @@
-"""The LLM and embedding APIs, mounted under /llm and /embed (and reached through /v1, see main.py).
+"""The LLM, decision and embedding APIs, mounted under /llm, /decision and /embed (and reached through /v1, see
+main.py).
 
-  llm    OpenAI-compatible API for the llama-server workers in the llm group. The model comes from the JSON body's
-         "model", a form field, ?model=, or the path /upstream/<model>/...; without one, the loaded LLM (if exactly one
-         is loaded), else llm.default. Also llama-swap's /running and /unload.
-  embed  the embedding server, as a worker (GPU, or its CPU variant when there's no room): embed.default.
+  llm       OpenAI-compatible API for the llama-server workers in the llm group. The model comes from the JSON body's
+            "model", a form field, ?model=, or the path /upstream/<model>/...; without one, the loaded LLM (if exactly
+            one is loaded), else llm.default. Also llama-swap's /running and /unload.
+  decision  the same for the decision group: Jev-style models that answer typed questions about a state with
+            probabilities (noul, choice, score) rather than chat, through the worker's own /v1/systemone.
+  embed     the embedding server, as a worker (GPU, or its CPU variant when there's no room): embed.default.
 
-Both check the client's API key (llm or embed access) before anything loads.
+Each checks the client's API key (llm, decision or embed access) before anything loads.
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 import auth
-from core import EMBED, LLM, client, record
+from core import DECISION, EMBED, LLM, client, record
 
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
                "transfer-encoding", "upgrade", "host", "content-length",
@@ -35,8 +38,8 @@ def front_error(status: int, message: str, headers: dict | None = None) -> JSONR
 
 
 class Usage:
-    """Token counts and timings from a llama-server answer: `usage` (OpenAI) and `timings` (llama.cpp), streamed
-    (server-sent events) or not."""
+    """Token counts and timings from a llama-server answer: `usage` (OpenAI's, or the decision API's input_tokens and
+    output_tokens) and `timings` (llama.cpp), streamed (server-sent events) or not."""
 
     def __init__(self, streamed: bool) -> None:
         self.streamed = streamed
@@ -52,8 +55,8 @@ class Usage:
             return
         u = obj.get("usage")
         if isinstance(u, dict):
-            self.tokens_in = u.get("prompt_tokens", self.tokens_in)
-            self.tokens_out = u.get("completion_tokens", self.tokens_out)
+            self.tokens_in = u.get("prompt_tokens", u.get("input_tokens", self.tokens_in))
+            self.tokens_out = u.get("completion_tokens", u.get("output_tokens", self.tokens_out))
         t = obj.get("timings")
         if isinstance(t, dict):
             self.tokens_in = t.get("prompt_n", self.tokens_in) if self.tokens_in is None else self.tokens_in
@@ -82,7 +85,7 @@ class Usage:
 
 
 def kind_of(path: str) -> str:
-    for part, kind in (("chat/completions", "chat"), ("completions", "completion"), ("completion", "completion"),
+    for part, kind in (("systemone", "decision"), ("decisions", "decision"), ("chat/completions", "chat"), ("completions", "completion"), ("completion", "completion"),
                        ("embeddings", "embeddings"), ("embed", "embed"), ("rerank", "rerank")):
         if path.rstrip("/").endswith(part):
             return kind
@@ -133,22 +136,23 @@ def upstream_path(path: str) -> str:
     return "/" + parts[3] if len(parts) > 3 else "/"
 
 
-def model_list(key: auth.Key) -> dict:
-    data = []
-    for name, m in LLM.models.items():
-        if key.allows("llm", name):
-            data.append(model_entry("llm", name))
-    return {"object": "list", "data": data}
+CONTAINERS = {"llm": LLM, "decision": DECISION, "embed": EMBED}
+
+
+def model_list(key: auth.Key, group: str = "llm") -> dict:
+    return {"object": "list",
+            "data": [model_entry(group, n) for n in CONTAINERS[group].models if key.allows(group, n)]}
 
 
 def model_entry(group: str, name: str) -> dict:
-    """An LLM or embedding model as /v1/models lists it. `type` isn't OpenAI's: it says which API serves the model."""
-    container = LLM if group == "llm" else EMBED
+    """An LLM, decision or embedding model as /v1/models lists it. `type` isn't OpenAI's: it says which API serves
+    the model."""
+    container = CONTAINERS[group]
     m = container.models[name]
     entry = {"id": name, "object": "model", "owned_by": "memorize", "created": int(time.time()), "type": group,
              "name": name, "description": m.description, "aliases": m.aliases, "default": name == container.default,
              "loaded": container.is_loaded(name)}
-    if group == "llm" and (ctx := context_of(m.cmd)):
+    if group != "embed" and (ctx := context_of(m.cmd)):
         entry["context_length"] = ctx  # what llama-server is started with (-c), so clients needn't load it for /props
     return entry
 
@@ -159,10 +163,6 @@ def context_of(cmd: list[str]) -> int | None:
             with contextlib.suppress(ValueError):
                 return int(cmd[i + 1]) or None
     return None
-
-
-def embed_model_list(key: auth.Key) -> dict:
-    return {"object": "list", "data": [model_entry("embed", n) for n in EMBED.models if key.allows("embed", n)]}
 
 
 def route_path(request: Request) -> str:
@@ -188,42 +188,50 @@ async def requested_model(request: Request, path: str, body: bytes) -> str | Non
     return None
 
 
-async def llm_front(request: Request, path: str | None = None) -> Response:
+async def llm_front(request: Request, path: str | None = None, group: str = "llm",
+                    also: tuple[str, ...] = ()) -> Response:
+    """A llama-server group's API. A named model of one of the `also` groups is served too (/v1 serves both LLMs
+    and decision models); the rest (the default model, /running, /unload) is `group`'s."""
     path = path or route_path(request)
     method = request.method
+    container = CONTAINERS[group]
     try:
         if path == "/health":
             return JSONResponse({"status": "ok"})
         if path in ("/v1/models", "/models") and method == "GET":
-            return JSONResponse(model_list(auth.require(request, "llm")))
+            return JSONResponse(model_list(auth.require(request, group), group))
         if path == "/running":
-            auth.require(request, "llm")
-            return JSONResponse({"running": [{"model": n, "state": "ready"} for n in LLM.loaded()]})
-        if path == "/unload":  # llama-swap's: unload every LLM this key may use
-            key = auth.require(request, "llm")
-            for slot in LLM.slots.values():
-                if slot.current is not None and key.allows("llm", slot.current.name) and not slot.current.inflight:
+            auth.require(request, group)
+            return JSONResponse({"running": [{"model": n, "state": "ready"} for n in container.loaded()]})
+        if path == "/unload":  # llama-swap's: unload every model of the group this key may use
+            key = auth.require(request, group)
+            for slot in container.slots.values():
+                if slot.current is not None and key.allows(group, slot.current.name) and not slot.current.inflight:
                     await slot.unload()
             return JSONResponse({"msg": "ok"})
         body = await request.body()
         requested = await requested_model(request, path, body)
         if requested:
-            name = LLM.lookup.get(requested.lower())
+            name = None
+            for g in (group, *also):
+                if (name := CONTAINERS[g].lookup.get(requested.lower())) is not None:
+                    group, container = g, CONTAINERS[g]
+                    break
             if name is None:
-                auth.require(request, "llm")
+                auth.require(request, group)
                 return front_error(404, f"unknown model '{requested}'; see /v1/models")
         else:
-            loaded = LLM.loaded()
-            name = loaded[0] if len(loaded) == 1 else LLM.default
+            loaded = container.loaded()
+            name = loaded[0] if len(loaded) == 1 else container.default
             if name is None:
                 return front_error(400, "say which model to use")
-        key = auth.require(request, "llm", name)  # before anything loads
+        key = auth.require(request, group, name)  # before anything loads
     except HTTPException as e:
         return front_error(e.status_code, str(e.detail), e.headers)
     t0 = time.monotonic()
     stack = contextlib.AsyncExitStack()
     try:
-        w = await stack.enter_async_context(LLM.use(name))
+        w = await stack.enter_async_context(container.use(name))
         target = upstream_path(path) if path.startswith("/upstream/") else path
         return await forward(w.base, target, request, body, stack, w.name, key, t0, time.monotonic())
     except HTTPException as e:
@@ -239,7 +247,7 @@ async def embed_front(request: Request, path: str | None = None) -> Response:
     path = path or route_path(request)
     if path in ("/v1/models", "/models") and request.method == "GET":
         try:
-            return JSONResponse(embed_model_list(auth.require(request, "embed")))
+            return JSONResponse(model_list(auth.require(request, "embed"), "embed"))
         except HTTPException as e:
             return front_error(e.status_code, str(e.detail), e.headers)
     loaded = bool(EMBED.loaded())
@@ -272,4 +280,8 @@ def front_app(handler) -> Starlette:
     return Starlette(routes=[Route("/{path:path}", handler, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])])
 
 
-FRONT_APPS = {"llm": front_app(llm_front), "embed": front_app(embed_front)}
+async def decision_front(request: Request) -> Response:
+    return await llm_front(request, group="decision")
+
+
+FRONT_APPS = {"llm": front_app(llm_front), "decision": front_app(decision_front), "embed": front_app(embed_front)}

@@ -28,7 +28,7 @@ code{background:rgba(255,255,255,.07);padding:1px 4px;border-radius:4px}
 
 .topbar{display:flex;align-items:center;gap:16px;padding:10px 16px;background:var(--chrome);border-bottom:1px solid var(--border);backdrop-filter:blur(12px)}
 .brand{display:flex;align-items:center;gap:9px;font-weight:650;color:var(--heading);font-size:14px}
-.logo{width:18px;height:18px;border-radius:6px;background:conic-gradient(from 200deg,var(--ember),var(--sage),var(--sky),var(--ember));box-shadow:0 0 14px rgba(208,165,120,.35),inset 0 0 0 1px rgba(255,255,255,.2)}
+.logo{width:18px;height:18px;background:url(/ui/icon.svg) center/contain no-repeat}
 .panel{background:var(--panel);border:0;border-radius:16px;box-shadow:var(--panel-shadow);padding:14px 16px 16px;display:flex;flex-direction:column;gap:12px}
 .panel-head{display:flex;align-items:center;gap:10px;min-height:var(--control-h)}
 .head-right{margin-left:auto;display:flex;gap:8px;align-items:center}

@@ -17,8 +17,8 @@
   const ms = (v) => v == null ? "–" : v >= 10000 ? (v / 1000).toFixed(1) + " s" : v + " ms";
   const time = (t) => new Date(t * 1000).toLocaleTimeString();
   const ttlLabel = (t) => t > 0 ? dur(t) : "never";
-  const GROUP_LABEL = { stt: "Speech to text", tts: "Text to speech", llm: "LLMs", embed: "Embeddings", post: "Post processors" };
-  const GROUP_SHORT = { stt: "STT", tts: "TTS", llm: "LLM", embed: "Embed", post: "Post" };
+  const GROUP_LABEL = { stt: "Speech to text", tts: "Text to speech", llm: "LLMs", decision: "Decision models", embed: "Embeddings", post: "Post processors" };
+  const GROUP_SHORT = { stt: "STT", tts: "TTS", llm: "LLM", decision: "Decision", embed: "Embed", post: "Post" };
   const PALETTE = ["var(--sky)", "var(--sage)", "var(--lilac)", "var(--ember)", "var(--accent)", "#9fc7c0", "#d8a6b8", "#b5b98f"];
   const TIMERS = [["", "Default"], ["900", "15 min"], ["3600", "1 h"], ["7200", "2 h"], ["28800", "8 h"], ["0", "Never"], ["custom", "Custom…"]];
   const ICON_TRASH = '<span class="icon"><svg viewBox="0 0 16 16"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/></svg></span>';
@@ -220,6 +220,7 @@
   function groupTable(g) {
     const speech = g.group === "stt" || g.group === "tts" || g.group === "post";
     const llm = g.group === "llm";
+    const tokens = llm || g.group === "decision";
     let models = g.models;
     if (llm) {
       const q = llmFilter.q.toLowerCase();
@@ -227,20 +228,20 @@
     }
     const head = `<tr><th>Model</th><th>State</th><th class="num">VRAM</th><th class="num">RAM</th><th>Idle</th><th class="num">Requests</th>` +
       (speech ? `<th class="num">First audio</th><th class="num">RTF</th><th class="num">Audio</th>` : "") +
-      (llm ? `<th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Tok/s</th><th class="num">First token</th>` : "") + `<th></th></tr>`;
+      (tokens ? `<th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Tok/s</th><th class="num">First token</th>` : "") + `<th></th></tr>`;
     const rows = models.map((m) => {
       const s = m.stats;
       return `<tr><td class="model">${modelCell(m)}</td><td>${stateCell(m)}</td>
         <td class="num">${memCell(m, "vram")}</td><td class="num">${memCell(m, "ram")}</td><td class="wrap">${idleCell(m)}</td>
         <td class="num">${s.requests || 0}${s.errors ? ` <span class="err">(${s.errors})</span>` : ""}</td>` +
         (speech ? `<td class="num">${ms(s.first_ms)}</td><td class="num">${s.rtf != null ? s.rtf.toFixed(2) + "×" : "–"}</td><td class="num">${s.audio_s ? dur(s.audio_s) : "–"}</td>` : "") +
-        (llm ? `<td class="num">${s.tokens_in ? num(s.tokens_in) : "–"}</td><td class="num">${s.tokens_out ? num(s.tokens_out) : "–"}</td><td class="num">${s.tok_s ?? "–"}</td><td class="num">${ms(s.first_ms)}</td>` : "") +
+        (tokens ? `<td class="num">${s.tokens_in ? num(s.tokens_in) : "–"}</td><td class="num">${s.tokens_out ? num(s.tokens_out) : "–"}</td><td class="num">${s.tok_s ?? "–"}</td><td class="num">${ms(s.first_ms)}</td>` : "") +
         `<td>${actions(m)}</td></tr>`;
     }).join("");
     const tools = llm ? `<div class="head-right"><input class="input" id="llm-q" placeholder="Filter" value="${esc(llmFilter.q)}" style="width:180px">
       <span class="small muted">Loaded only</span><label class="pill"><input type="checkbox" id="llm-loaded" ${llmFilter.loadedOnly ? "checked" : ""}><span class="pill-track"><span class="pill-knob"></span></span></label></div>` : "";
     const note = { stt: "models in one slot swap; other slots stay loaded", tts: "one loaded at a time; variants share their base's worker",
-      llm: "each has its own slot: several stay loaded when they fit", embed: "the CPU variant takes over when there's no room",
+      llm: "each has its own slot: several stay loaded when they fit", decision: "Jev-style API: /decision/v1/systemone", embed: "the CPU variant takes over when there's no room",
       post: "load with the TTS models that use them" }[g.group];
     return `<div class="panel"><div class="panel-head"><h2>${GROUP_LABEL[g.group]}</h2><span class="small muted">${note}</span>${tools}</div>
       <div class="scroll"><table>${head}${rows || `<tr><td colspan="12" class="sub">No models match.</td></tr>`}</table></div></div>`;
@@ -333,7 +334,7 @@
 
   // ---------------------------------------------------------------- API keys
   let keys = [], catalog = {}, selected = null, draft = null, newSecret = null;
-  const GROUPS = ["stt", "tts", "llm", "embed"];
+  const GROUPS = ["stt", "tts", "llm", "decision", "embed"];
 
   async function loadKeys() {
     try {

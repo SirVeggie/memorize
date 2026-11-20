@@ -1,19 +1,28 @@
 # Memorize
 
-One server for the local AI models on this machine: speech to text, text to speech, LLMs and embeddings. It starts
+One server for the local AI models on this machine: speech to text, text to speech, LLMs, decision models and
+embeddings. It starts
 each model as its own worker process when a request needs it, unloads it when idle, and decides what may hold GPU
 memory at the same time, so that loading too much never cripples the machine.
 
 Everything is on one port, 6366 (MEMO on a phone keypad; `listen` in `config.yaml`): one base per type (`/stt/v1`, `/tts/v1`, `/llm/v1`,
-`/embed/v1`), all of them under `/v1`, and the web UI at `/ui`.
+`/decision/v1`, `/embed/v1`), all of them under `/v1`, and the web UI at `/ui`.
 
 ### One base per type, or `/v1` for all
 
 Like OpenAI's API, `/v1` tells the kinds apart by the path: `/v1/chat/completions` (and every other LLM
-path) goes to the LLMs, `/v1/embeddings` to the embedding server, `/v1/audio/transcriptions` to STT and
+path) goes to the LLMs, `/v1/systemone` to the decision models, `/v1/embeddings` to the embedding server, `/v1/audio/transcriptions` to STT and
 `/v1/audio/speech` and `/v1/audio/voices` to TTS. The streaming WebSockets are `/v1/audio/transcriptions/stream` and
-`/v1/audio/speech/stream`. `GET /v1/models` lists every model the key may use, each with a `type` (`llm`, `embed`,
-`stt`, `tts`; not an OpenAI field), and `?type=stt,tts` narrows it.
+`/v1/audio/speech/stream`. `GET /v1/models` lists every model the key may use, each with a `type` (`llm`, `decision`,
+`embed`, `stt`, `tts`; not an OpenAI field), and `?type=stt,tts` narrows it. A request that names a model goes to that
+model's group whatever the path, so clients that reached a decision model as an LLM keep working.
+
+### Decision models
+
+Decision models (`decision:` in `config.yaml`) emulate TypeSafe's Jev: instead of writing text, they answer typed
+questions about a `state` (`noul`: a yes probability; `choice`: one of named options with probabilities; `score`: a
+level on an ordered scale) in one non-streamed request to `/decision/v1/systemone`. Memorize passes the request to the
+model's own llama-server build, which implements the API. Keys get access to them as their own group.
 
 Clients that fill a model menu from `/v1/models` (Open WebUI, say) would show every kind there, so give such a client
 a per-type base (`/llm/v1`, `/tts/v1`, ...), whose lists hold only that type (also with `type`), or a key that may only
@@ -30,8 +39,8 @@ Keeper template: `audio` (named memorize). Start by hand with `serve.cmd`.
 ## Layout
 
 - `server/`: Memorize itself. `main.py` (entry), `core.py` (config, workers, admission), `scheduler.py` (memory
-  decisions), `speech.py` (STT/TTS API), `converse.py` (speech-to-speech conversations), `fronts.py` (the LLM and
-  embedding APIs), `auth.py` and `admin.py` (keys, login, web UI API), `machine.py` (what's Windows-specific),
+  decisions), `speech.py` (STT/TTS API), `converse.py` (speech-to-speech conversations), `fronts.py` (the LLM,
+  decision and embedding APIs), `auth.py` and `admin.py` (keys, login, web UI API), `machine.py` (what's Windows-specific),
   `gpu_warmer.py` (keep-warm), `ui/` (the web UI, and `talk.html`, the conversation demo).
 - `config.yaml`: models, memory budget, sets and the port. `llm.yaml`: the LLM models (included from `config.yaml`).
 - `workers/`: the speech workers, each with its own venv: `stt/` (Moonshine on the CPU, Qwen3-ASR through
@@ -54,13 +63,15 @@ Five wrong passwords from one address lock it out for 10 minutes. Sessions last 
 - **Models**: every model by group, with state, VRAM and RAM, idle timer, and stats (requests, errors; first audio,
   real-time factor and audio for speech; tokens in and out, tokens per second and first token for LLMs). Load with a
   custom idle timer, unload, or change a loaded model's timer. Unloaded LLMs show their expected VRAM (`~`).
-- **API keys**: create keys and pick what each may use: per group (STT, TTS, LLM, embeddings) all models or a chosen
+- **API keys**: create keys and pick what each may use: per group (STT, TTS, LLM, decision, embeddings) all models or a chosen
   few, and admin levels for three areas (below). A new key is shown once. Keys can be disabled,
   renamed, re-scoped or deleted, and each shows its usage: requests, errors, tokens, audio, per model and per day.
 - **Activity**: recent requests (with the key that made them) and every scheduler decision.
 
 Clients send a key as `Authorization: Bearer <key>` (or `X-Api-Key`; WebSockets can use `?token=`). Keys are stored
 hashed in `state/keys.json`. A key without access to a group or model gets 403; no key or an unknown one, 401.
+The logged-in web UI needs no key: its session (the `X-Memorize-Session` header, or `?session=` on a WebSocket) may use
+every model, which is how the talk page works.
 
 ## Memory scheduling
 
@@ -201,8 +212,13 @@ Audio is sent faster than real time, so a client should buffer it and, on cancel
 
 Speech in, speech out, in one connection: Memorize runs the STT model, the LLM and the TTS model itself, so a client
 only streams its microphone and plays what comes back (also at `/s2s/v1/conversation`). A demo client is at
-`/ui/talk.html`. The models are settings, so a smaller LLM or a faster TTS model can be tried for less latency; the
-defaults are `converse:` in `config.yaml` (Qwen3-ASR, `qwen3.5-9b-voice`, VoxCPM2). The key must be allowed all three.
+`/ui/talk.html` (behind the web UI's login). The models are settings, so a smaller LLM or a faster TTS model can be
+tried for less latency; the defaults are `converse:` in `config.yaml` (Qwen3-ASR, `qwen3.5-9b-voice`, VoxCPM2). The key
+must be allowed all three.
+
+A conversation outlives its connection: a client that passes the same `conversation` id (any text it picks) when it
+connects again goes on with the same history, for 12 hours after the last connection closed (in memory, per key). A
+reply cut off by closing stays in the history as far as it was heard.
 
 What it does to answer sooner (`server/converse.py`):
 - **End of speech**: a voice detector (loudness over the tracked noise floor; use a headset or an echo-cancelled mic).
@@ -224,9 +240,10 @@ What it does to answer sooner (`server/converse.py`):
   `filler_wait_ms` after the turn ended, one plays (a question gets "Hmm."-like ones, a statement "Okay."-like ones), then `filler_gap_ms` of silence before
   the reply, as a person would pause.
 - **Backchannels** (off by default): "Mm-hm." in a long pause while the user is still talking.
-- **Barge-in**: the user talking over a reply pauses the client's playback. If the utterance was only "yeah",
-  "mm-hm" or noise, playback resumes; when it has real words, the client drops its audio and the reply stays in the
-  LLM's history only as far as it was heard.
+- **Barge-in**: the reply plays on while the user talks over it. After `barge_ms` of their speech it's transcribed
+  (and again at every partial); once the transcript is a real interruption (two words besides "yeah", "mm-hm" and the
+  like, or a word like "stop" or "wait"), the client drops its audio and the reply stays in the LLM's history only as
+  far as it was heard. "Hmm", "yeah" or noise over a reply isn't a turn and doesn't stop it.
 - **Keep-warm** holds the GPU clocks up for the whole conversation (see below).
 
 Settings, as query parameters (`?token=...&voice=narrator&end_ms=500`) or `{"type":"config", ...}`: `stt`, `llm`,
@@ -237,7 +254,7 @@ model, e.g. `en`; empty detects it), `rate` (the microphone's sample rate, defau
 back, default 24000), `vad_db` (10), `gate` (true), `gate_db` (18), `speech_db` (see below), `end_ms` (600), `end_ms_long`
 (1200), `speculate` (true), `speculate_ms` (240), `partials` (true), `partial_ms` (700), `early_clause` (true),
 `barge_in` (true), `barge_ms` (300), `deaf` (false: ignore the mic while speaking, for a speaker without echo
-cancellation), `min_sound_ms` (250: the continuous sound an utterance needs; knocks are shorter), `fillers` (true),
+cancellation; it turns barge-in off), `min_sound_ms` (250: the continuous sound an utterance needs; knocks are shorter), `fillers` (true),
 `filler_wait_ms` (300), `filler_gap_ms` (600: silence between a filler and the reply), `filler_phrases` (`{"question": [...], "statement": [...]}`),
 `backchannel` (false), `backchannel_ms` (460), `backchannel_phrases`, `max_history` (40 messages). TTS and STT
 options are checked against those models' `settings`; a bad value closes the handshake (4400), or is an error message
@@ -249,7 +266,7 @@ Client → server:
 - `{"type":"interrupt"}`: stop speaking. `{"type":"reset"}`: forget the conversation. `{"type":"config", ...}`.
 
 Server → client:
-- `{"type":"ready","stt","llm","tts",...}`, then `{"type":"status","loading":model}` while models load and
+- `{"type":"ready","stt","llm","tts","turn","history",...}` (`history`: the kept conversation's messages), then `{"type":"status","loading":model}` while models load and
   `{"type":"status","ready":true}` once the fillers are rendered.
 - `{"type":"speech","speaking":true|false}` from the voice detector.
 - `{"type":"transcript","text","final":false}` (partials), then `"final":true,"turn":n` for the turn; `"ignored":true`
@@ -258,8 +275,7 @@ Server → client:
 - `{"type":"audio","turn","kind":"reply"|"filler"|"backchannel","text","rate"}` before each piece of audio, then
   binary frames: PCM16 mono at `out_rate`, faster than real time (the client queues them).
 - `{"type":"reply","turn","delta"}`: the reply's text as the LLM writes it.
-- `{"type":"pause"}` / `{"type":"resume"}`: stop and continue playback, keeping what's queued.
-  `{"type":"clear"}`: drop everything queued at once.
+- `{"type":"clear"}`: drop everything queued at once.
 - `{"type":"reply_done","turn","text","timings"}`; with `"interrupted":true,"heard"` after a barge-in, `"silent":true`
   when the LLM chose not to answer. `timings` are milliseconds after the end of the user's speech: `end_detected`,
   `stt`, `start` (when the reply began; negative when speculated), `llm` (first token), `chunk` (first text for the
@@ -300,6 +316,8 @@ resumes after. It costs ~120 W while it runs (the card at working clocks), 225 M
 | `chatterbox-nano` (alias `nano`) | tts | `workers/tts/chatterbox` | GPU. Voice `default`, or any `voices/<name>.wav` (5-10 s clean clip). Supports `[laugh]`, `[sigh]`, `[chuckle]`. |
 | `chatterbox-turbo` (alias `turbo`) | tts | `workers/tts/chatterbox` | GPU, ~3.3 GB. Larger Chatterbox (350M): better quality, ~1 s first audio. Same voices folder and tags as Nano. |
 | `voxcpm2` (alias `vox`, `voxcpm`) | tts | `workers/tts/voxcpm` | GPU, ~7.4 GB, 48 kHz, `streaming: native`. Voice design via the `instructions` field, cloning from `voices/<name>.wav` (+ optional `<name>.txt` transcript). Uses `torch.compile` through triton-windows; loading takes ~75 s. |
+| `voxcpm-0.5b` (alias `vox-0.5b`) | tts | `workers/tts/voxcpm` | The first VoxCPM (0.5B, English and Chinese) in the same worker (`VOXCPM_MODEL`): 16 kHz, upsampled by LavaSR, `streaming: native`. Cloning from the same `voices/<name>.wav` clips, only those with a `<name>.txt` transcript; no voice design or style tags. |
+| `voxcpm1.5` (alias `vox-1.5`) | tts | `workers/tts/voxcpm` | VoxCPM 1.5 (0.8B), the same as `voxcpm-0.5b` but 44.1 kHz, so no LavaSR. |
 | `zonos3-mini` (alias `zonos`, `zonos3`) | tts | `workers/tts/zonos3` | GPU, ~2.5 GB, 44.1 kHz, first audio ~60 ms. The worker runs Zyphra's C++ server (`repo/servers/ggml`, built by `build-cuda.cmd` against the CUDA 12.9 toolkit unpacked in `cuda/`; weights in `repo/servers/ggml/gguf`) and adapts it: style tags become steering controls, `speed` sets the speaking-rate condition. 10 English voices, cloning from `voices/<name>.wav`. CPU fallback. |
 | `zonos3-mini-cpu` (alias `zonos-cpu`) | tts | `workers/tts/zonos3` | The same on the CPU (`build-cpu.cmd`): no VRAM, first audio ~0.7 s, ~1.6× real time. |
 | `kokoro-clean`, `chatterbox-nano-clean` (`nano-clean`), `chatterbox-turbo-clean` (`turbo-clean`) | tts | variants | The base model's output upsampled to 48 kHz by LavaSR (~50 ms extra first audio). They share the base model's worker, so switching between e.g. `kokoro` and `kokoro-clean` never reloads. |

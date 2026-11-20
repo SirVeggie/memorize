@@ -17,9 +17,11 @@ What happens to a turn, and where it saves time:
                   audio isn't there within `filler_wait_ms` of the end of the turn, one that fits the turn (a
                   question or a statement) plays while it comes
   backchannels    optionally "Mm-hm." in a long pause while the user is still talking
-  barge-in        the user talking over a reply pauses it (`pause`: the client stops playing but keeps its audio).
-                  When the utterance was only "yeah", "mm-hm" or noise, `resume` plays on; when it has real words,
-                  `clear` drops the audio and the reply stays in the history only as far as it was heard
+  barge-in        the reply plays on while the user talks over it, and stops (`clear`: the client drops its audio)
+                  only once a transcript of what they said is a real interruption: two words that aren't "yeah",
+                  "mm-hm" or the like, or a word like "stop" or "wait". The reply stays in the history only as far as
+                  it was heard
+A conversation outlives its connection: a client that sends the same `conversation` id again goes on with it.
 Every turn reports its timings, measured from the end of the user's speech. Messages are described in README.md.
 """
 from __future__ import annotations
@@ -113,9 +115,11 @@ MODEL_DEFAULTS = {t: _cfg.get(t) for t in ("stt", "llm", "tts")}
 # Words that carry no meaning of their own: a transcript that changed only by these still fits a speculative reply.
 HESITATIONS = {"um", "uh", "umm", "uhh", "erm", "er", "hmm", "hm", "mm", "mmm", "ah", "eh",
                "嗯", "嗯嗯", "啊", "呃", "额", "哦", "唔", "えー", "あの"}  # what a multilingual STT makes of a murmur
-# An interruption made only of these resumes the reply instead.
+# An utterance over a reply made only of these isn't a turn: the reply plays on.
 ACK_WORDS = HESITATIONS | {"mm-hm", "mhm", "uh-huh", "yeah", "yes", "yep", "right", "okay", "ok", "sure", "i", "see",
                            "go", "on", "got", "it", "alright", "cool", "nice", "wow", "oh"}
+# Any of these over a reply stops it, though it's one word.
+STOP_WORDS = {"stop", "wait", "hold", "hang", "pause", "quiet", "enough", "shush"}
 # A turn ending with one of these is probably unfinished.
 CONTINUES = {"and", "but", "so", "because", "or", "like", "the", "a", "an", "to", "of", "with", "if", "that", "which",
              "then", "my", "your", "is", "are", "was", "for", "in", "on", "at", "when", "while", "about", "um", "uh"}
@@ -137,6 +141,12 @@ def meaning(text: str) -> list[str]:
 def only_ack(text: str) -> bool:
     w = words(text)
     return bool(w) and len(w) <= 4 and all(x in ACK_WORDS for x in w)
+
+
+def stops(text: str) -> bool:
+    """Is this, said over a reply, a real interruption? Two words of substance, or a word like "stop"."""
+    w = words(text)
+    return len([x for x in w if x not in ACK_WORDS]) >= 2 or any(x in STOP_WORDS for x in w)
 
 
 def finished(text: str) -> bool:
@@ -205,6 +215,22 @@ class EnergyVad:
 
 # Fillers and backchannels, rendered once per voice: clip_key() -> PCM at out_rate
 CLIPS: dict[tuple, bytes] = {}
+# Conversations kept between connections, so a client that stops talking (or reloads) and connects again with the same
+# `conversation` id goes on with it: (key id, conversation id) -> {"history", "turn", "closed"}. Dropped KEEP_S after
+# their last connection closed.
+KEPT: dict[tuple[str, str], dict[str, Any]] = {}
+KEEP_S = 12 * 3600
+
+
+def kept(key: auth.Key, conversation: str | None) -> dict[str, Any]:
+    now = time.time()
+    for k in [k for k, c in KEPT.items() if c["closed"] and now - c["closed"] > KEEP_S]:
+        del KEPT[k]
+    if not conversation:
+        return {"history": [], "turn": 0, "closed": None}
+    c = KEPT.setdefault((key.id, conversation[:64]), {"history": [], "turn": 0, "closed": None})
+    c["closed"] = None
+    return c
 
 
 class Reply:
@@ -379,6 +405,7 @@ class Session:
         self.partial_at = 0  # utterance frames at the last partial transcript
         self.stt_lock = asyncio.Lock()  # one transcription at a time (the worker would queue them anyway)
         self.barge = 0  # voiced frames over our own speech
+        self.over = False  # the utterance was (partly) said over our own speech
         self.last_backchannel = 0.0
         self.ending = False
         # replies and playback
@@ -391,9 +418,6 @@ class Session:
         self.audible = ""  # the kind of segment sent last (reply, filler, backchannel)
         self.last_seg: tuple[str, int] | None = None  # ... and its turn
         self.speaker_task = self.spawn(self.speaker())
-        # Barge-in pauses the client's playback until the utterance shows whether it was a real interruption:
-        # (reply playing, seconds of it played, when paused)
-        self.held: tuple[Reply | None, float, float] | None = None
 
     # ---- plumbing ----
     def spawn(self, coro: Awaitable) -> asyncio.Task:
@@ -592,6 +616,7 @@ class Session:
             if sum(self.onset) >= 3:  # 60 ms of speech in the last 100 ms
                 self.utt = list(self.pre)
                 self.voiced, self.silence, self.partial_at, self.barge = 3, 0, 0, 0
+                self.over = self.speaking() and self.audible != "backchannel"
                 self.run = self.max_run = 3
                 self.utt_db = [self.vad.db]
                 self.pause += 1
@@ -611,12 +636,18 @@ class Session:
             self.max_run = max(self.max_run, self.run)
             self.silence = 0
             self.speech_end = time.monotonic()
-            if cfg["barge_in"] and self.speaking() and self.audible != "backchannel" and self.held is None:
-                self.barge += 1
-                if self.barge * FRAME_MS >= cfg["barge_ms"]:
-                    self.barge = -100_000  # once per utterance
-                    self.spawn(self.hold())
-            if cfg["partials"] and (n - self.partial_at) * FRAME_MS >= cfg["partial_ms"] and not self.stt_lock.locked():
+            if self.speaking() and self.audible != "backchannel":
+                self.over = True
+                if cfg["barge_in"]:
+                    self.barge += 1
+                    if self.barge * FRAME_MS >= cfg["barge_ms"]:
+                        # Enough talking over us to look at what it is: the reply plays on unless it's an interruption
+                        self.barge = -100_000  # once per utterance; the partials after it check again
+                        self.partial_at = n
+                        self.spawn(self.partial())
+                        return
+            if ((cfg["partials"] or (self.over and cfg["barge_in"])) and not self.stt_lock.locked()
+                    and (n - self.partial_at) * FRAME_MS >= cfg["partial_ms"]):
                 self.partial_at = n
                 self.spawn(self.partial())
             return
@@ -649,9 +680,10 @@ class Session:
                 log(f"conversation partial: {e}")
                 return
         if self.utt is not None and text:
-            await self.send({"type": "transcript", "text": text, "final": False})
-            if self.held is not None and len([w for w in meaning(text) if w not in ACK_WORDS]) >= 2:
-                await self.interrupt("barge-in")  # real words: no need to wait for the end of the utterance
+            if self.cfg["partials"]:
+                await self.send({"type": "transcript", "text": text, "final": False})
+            if self.over and self.cfg["barge_in"] and stops(text):
+                await self.interrupt("barge-in")  # a real interruption: no need to wait for the end of the utterance
 
     def long_enough(self) -> bool:
         return self.max_run * FRAME_MS >= self.cfg["min_sound_ms"]
@@ -698,7 +730,6 @@ class Session:
                 self.drop_spec("too short")
                 await self.send({"type": "transcript", "text": "", "final": True, "ignored": True,
                                  "why": f"a short sound ({self.max_run * FRAME_MS} ms)"})
-                await self.resume()
                 return
             if self.candidate_task is not None and not self.candidate_task.done():
                 with contextlib.suppress(Exception):
@@ -742,14 +773,13 @@ class Session:
                 {"role": "user", "content": text}]
 
     async def user_turn(self, text: str, marks: dict[str, float], typed: bool = False) -> None:
-        if not typed and (not meaning(text) or (self.held is not None and only_ack(text))):
-            # Noise, a hesitation, or "yeah" / "mm-hm" over a reply: not a turn. A paused reply plays on.
+        if not typed and (not meaning(text) or (self.over and only_ack(text))):
+            # Noise, a hesitation, or "yeah" / "mm-hm" over a reply: not a turn, and the reply plays on.
             self.drop_spec("nothing to answer")
             if text:
                 await self.send({"type": "transcript", "text": text, "final": True, "ignored": True})
-            await self.resume()
             return
-        if self.held is not None:
+        if not typed and self.over and self.cfg["barge_in"]:
             await self.interrupt("barge-in")
         self.turn += 1
         n = self.turn
@@ -866,29 +896,10 @@ class Session:
         out["speculated"] = "used" in m
         return out
 
-    async def hold(self) -> None:
-        """The user started talking over us: pause the client's playback (it keeps what it has) until it's clear
-        whether they're interrupting or only saying "mm-hm"."""
-        if self.held is not None or not self.speaking():
-            return
-        now = time.monotonic()
-        r = self.reply if self.reply is not None and self.reply.play_start else None
-        self.held = (r, max(0.0, now - r.play_start) if r else 0.0, now)
-        await self.send({"type": "pause"})
-
-    async def resume(self) -> None:
-        if self.held is None:
-            return
-        _, _, paused_at = self.held
-        self.held = None
-        self.play_until += time.monotonic() - paused_at
-        await self.send({"type": "resume"})
-
     async def interrupt(self, why: str) -> None:
         """Stop speaking now: drop the queued audio here and on the client, and keep the reply only as far as heard."""
-        r, held = self.reply, self.held
-        self.held = None
-        if not self.speaking() and held is None and (r is None or r.done.is_set()):
+        r = self.reply
+        if not self.speaking() and (r is None or r.done.is_set()):
             return
         while not self.segments.empty():
             self.segments.get_nowait()
@@ -902,11 +913,7 @@ class Session:
         self.reply = None
         if r is None:
             return
-        if held is not None and held[0] is r:
-            played = held[1]  # it stopped playing when paused
-        else:
-            played = max(0.0, now - r.play_start) if r.play_start else 0.0
-        heard = r.heard(played)
+        heard = r.heard(max(0.0, now - r.play_start) if r.play_start else 0.0)
         r.cancel()
         full = r.text.strip()
         if not full or r.silent:
@@ -954,7 +961,7 @@ def apply_config(cfg: dict, data: dict) -> dict:
     models' settings); a bad value raises SettingError."""
     new = {**cfg}
     for k, v in data.items():
-        if k in ("type", "token"):
+        if k in ("type", "token", "session", "conversation"):
             continue
         if k not in DEFAULTS:
             raise SettingError(k, f"unknown setting '{k}'")
@@ -989,10 +996,10 @@ async def conversation(ws: WebSocket) -> None:
     try:
         cfg = apply_config(dict(DEFAULTS), dict(ws.query_params))
         stt, llm, tts = resolve(cfg)
-        token, ip = auth.token_of(ws, query=True), auth.client_ip(ws)
-        key = auth.check(token, "stt", stt, ip)
-        auth.check(token, "llm", llm, ip)
-        auth.check(token, "tts", tts, ip)
+        token, ip, session = auth.token_of(ws, query=True), auth.client_ip(ws), auth.session_token(ws, query=True)
+        key = auth.check(token, "stt", stt, ip, session)
+        auth.check(token, "llm", llm, ip, session)
+        auth.check(token, "tts", tts, ip, session)
     except HTTPException as e:
         await ws.close(code=4401 if e.status_code == 401 else 4403 if e.status_code == 403 else 4400,
                        reason=str(e.detail)[:120])
@@ -1002,11 +1009,14 @@ async def conversation(ws: WebSocket) -> None:
         return
     await ws.accept()
     s = Session(ws, key, cfg, stt, llm, tts)
+    conv = kept(key, ws.query_params.get("conversation"))
+    s.history, s.turn = conv["history"], conv["turn"]  # the same list: a reset clears the kept one too
     live = (stt, llm, tts)
     for m in live:
         SCHED.stream_opened(m)  # a live conversation: its set's models are protected while it lasts
     await s.send({"type": "ready", "stt": stt, "llm": llm, "tts": tts, "voice": cfg["voice"], "rate": cfg["rate"],
-                  "out_rate": cfg["out_rate"]})
+                  "out_rate": cfg["out_rate"], "turn": s.turn,
+                  "history": [m for m in s.history if m["role"] in ("user", "assistant") and m["content"] != "<silent>"]})
     s.spawn(s.prepare())
     log(f"conversation opened: {stt} -> {llm} -> {tts}")
     try:
@@ -1071,5 +1081,8 @@ async def conversation(ws: WebSocket) -> None:
     finally:
         for m in live:
             SCHED.stream_closed(m)
+        with contextlib.suppress(Exception):
+            await s.interrupt("closed")  # the client stopped playing: keep a reply in the history as far as heard
         await s.close()
+        conv["turn"], conv["closed"] = s.turn, time.time()
         log(f"conversation closed after {s.turn} turn(s)")

@@ -1,7 +1,7 @@
 """Memorize: one server for the local AI models on this machine (speech to text, text to speech, LLMs, embeddings).
 
 It starts each model on demand, unloads it when idle, and decides what may hold GPU memory at the same time
-(core.py, scheduler.py). One port (`listen` in config.yaml, 6366): /stt/v1, /tts/v1 (speech.py), /llm/v1, /embed/v1
+(core.py, scheduler.py). One port (`listen` in config.yaml, 6366): /stt/v1, /tts/v1 (speech.py), /llm/v1, /decision/v1, /embed/v1
 (fronts.py), all of them under /v1 too, and the web UI at /ui with its API (admin.py).
 
 Run:  python server/main.py
@@ -27,7 +27,7 @@ import converse
 import core
 import fronts
 import speech
-from core import ALL_CATEGORIES, EMBED, LLM, RAW_CONFIG, STT, TTS, log
+from core import ALL_CATEGORIES, DECISION, EMBED, LLM, RAW_CONFIG, STT, TTS, log
 
 
 @contextlib.asynccontextmanager
@@ -43,6 +43,7 @@ async def lifespan(_: FastAPI):
             await cat.unload()
         core.SCHED.checkpoint()
         auth.KEYS.save_if_dirty()
+        core.save_stats()
         await core.client.aclose()
 
 
@@ -53,7 +54,7 @@ app.include_router(converse.router)
 
 
 # ---- /v1: every API in one place, told apart by the path, as in OpenAI's API ------------------------------------ #
-TYPES = ("llm", "embed", "stt", "tts")
+TYPES = ("llm", "decision", "embed", "stt", "tts")
 
 
 def typed_models(key: auth.Key, types: tuple[str, ...]) -> list[dict]:
@@ -61,16 +62,14 @@ def typed_models(key: auth.Key, types: tuple[str, ...]) -> list[dict]:
     for t in types:
         if t in ("stt", "tts"):
             data += speech.model_list(STT if t == "stt" else TTS, key)["data"]
-        elif t == "llm":
-            data += fronts.model_list(key)["data"]
         else:
-            data += fronts.embed_model_list(key)["data"]
+            data += fronts.model_list(key, t)["data"]
     return data
 
 
 @app.get("/v1/models")
 def all_models(request: Request, type: str | None = None) -> dict:
-    """Every model this key may use, each with a `type` (llm, embed, stt, tts; not OpenAI's): ?type=stt,tts lists
+    """Every model this key may use, each with a `type` (llm, decision, embed, stt, tts; not OpenAI's): ?type=stt,tts lists
     only those."""
     wanted = tuple(t for t in TYPES if t in type.split(",")) if type else TYPES
     return {"object": "list", "data": typed_models(auth.require_any(request), wanted)}
@@ -78,7 +77,7 @@ def all_models(request: Request, type: str | None = None) -> dict:
 
 @app.get("/v1/models/{model_id:path}")
 def one_model(model_id: str, request: Request) -> dict:
-    for t, container in (("llm", LLM), ("embed", EMBED), ("stt", STT), ("tts", TTS)):
+    for t, container in (("llm", LLM), ("decision", DECISION), ("embed", EMBED), ("stt", STT), ("tts", TTS)):
         name = container.lookup.get(model_id.lower())
         if name is not None:
             auth.require(request, t, name)
@@ -89,14 +88,18 @@ def one_model(model_id: str, request: Request) -> dict:
 
 @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"])
 async def v1(path: str, request: Request) -> Response:
-    """The rest of /v1: embeddings to the embedding server, everything else (chat, completions, ...) to the LLMs.
+    """The rest of /v1: embeddings to the embedding server, the decision API (systemone) to the decision models,
+    everything else (chat, completions, ...) to the LLMs. A request that names a model goes to that model's group.
     Speech has its own /v1/audio/... routes (speech.py)."""
     if path.rstrip("/") == "embeddings":
         return await fronts.embed_front(request, "/v1/embeddings")
-    return await fronts.llm_front(request, "/v1/" + path)
+    if path.rstrip("/") in ("systemone", "decisions"):
+        return await fronts.llm_front(request, "/v1/" + path, group="decision", also=("llm",))
+    return await fronts.llm_front(request, "/v1/" + path, also=("decision",))
 
 
 app.mount("/llm", fronts.FRONT_APPS["llm"])
+app.mount("/decision", fronts.FRONT_APPS["decision"])
 app.mount("/embed", fronts.FRONT_APPS["embed"])
 
 
@@ -144,12 +147,13 @@ async def unload(request: Request, category: str | None = None) -> dict:
 
 
 class RedactToken(logging.Filter):
-    """Uvicorn logs WebSocket URLs, which carry the API key as ?token=; keep it out of the log."""
+    """Uvicorn logs WebSocket URLs, which carry the API key as ?token= (or the web UI's ?session=); keep it out of
+    the log."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()
-        if "token=" in message:
-            record.msg, record.args = re.sub(r"token=[^&\s\"]+", "token=***", message), ()
+        if "token=" in message or "session=" in message:
+            record.msg, record.args = re.sub(r"(token|session)=[^&\s\"]+", r"\1=***", message), ()
         return True
 
 

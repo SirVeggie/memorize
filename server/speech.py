@@ -503,7 +503,8 @@ async def transcriptions(request: Request) -> Response:
 async def stt_stream(ws: WebSocket) -> None:
     try:
         name = STT.resolve(ws.query_params.get("model"))
-        key = auth.check(auth.token_of(ws, query=True), "stt", name, auth.client_ip(ws))
+        key = auth.check(auth.token_of(ws, query=True), "stt", name, auth.client_ip(ws),
+                         auth.session_token(ws, query=True))
     except HTTPException as e:
         await ws.close(code=4401 if e.status_code == 401 else 4403, reason=str(e.detail)[:120])
         return
@@ -1020,7 +1021,8 @@ async def run_turn(ws: WebSocket, turn: Turn, prev: asyncio.Task | None) -> None
 @router.websocket("/tts/v1/audio/speech/stream")
 async def tts_stream(ws: WebSocket) -> None:
     try:
-        key = auth.check(auth.token_of(ws, query=True), "tts", None, auth.client_ip(ws))
+        key = auth.check(auth.token_of(ws, query=True), "tts", None, auth.client_ip(ws),
+                         auth.session_token(ws, query=True))
     except HTTPException as e:
         await ws.close(code=4401 if e.status_code == 401 else 4403, reason=str(e.detail)[:120])
         return

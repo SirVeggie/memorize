@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Memorize · Talk</title>
+<link rel="icon" href="/ui/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/ui/icon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="/ui/icon-180.png">
 <link rel="stylesheet" href="/ui/app.css">
 <style>
   body{height:auto;min-height:100%;background-repeat:no-repeat} html{background:var(--bg)}  /* the page scrolls here */
@@ -47,7 +50,8 @@
   <span class="muted">Talk</span>
   <div class="head-right"><a class="btn btn-ghost" href="/ui">Web UI</a></div>
 </header>
-<main>
+<div id="auth" hidden></div>
+<main id="app" hidden>
   <div class="talk">
     <div class="panel chat">
       <div class="panel-head">
@@ -66,7 +70,6 @@
 
     <div class="panel">
       <div class="panel-head"><h2>Settings</h2><div class="head-right small muted">Apply on start</div></div>
-      <div class="field"><label for="key">API key</label><input class="input mono" id="key" type="password" autocomplete="off" placeholder="sk-mem-…"></div>
       <div class="field"><label for="mic">Microphone</label><select class="select" id="mic"><option value="">Default</option></select></div>
       <div class="field"><label for="stt">Speech to text</label><select class="select" id="stt"></select></div>
       <div class="field" id="language-field" hidden><label for="language">Spoken language</label><select class="select" id="language"></select></div>
@@ -99,7 +102,7 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const store = { get(k) { try { return localStorage.getItem("memorize-talk:" + k); } catch { return null; } },
                   set(k, v) { try { localStorage.setItem("memorize-talk:" + k, v); } catch {} } };
-  const FIELDS = ["key", "mic", "stt", "language", "gate", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf",
+  const FIELDS = ["mic", "stt", "language", "gate", "llm", "tts", "voice", "speculate", "fillers", "backchannel", "barge_in", "deaf",
                   "expressive", "end_ms", "end_ms_long", "min_sound_ms", "filler_gap_ms", "system"];
   const val = (id) => $(id).type === "checkbox" ? $(id).checked : $(id).value;
   for (const id of FIELDS) {
@@ -114,12 +117,56 @@
   $("post").addEventListener("click", (e) => { const b = e.target.closest(".seg-btn"); if (b) { setPost(b.dataset.v); store.set("post", b.dataset.v); } });
   function notice(kind, text) { $("notice").innerHTML = kind ? `<div class="notice ${kind}">${esc(text)}</div>` : ""; }
 
-  // ---- model lists ----
-  async function api(path) {
-    const r = await fetch(path, { headers: { Authorization: "Bearer " + $("key").value.trim() } });
+  // Talking over a reply can't stop it while the mic is ignored during replies
+  const bargeOff = () => { $("barge_in").disabled = $("deaf").checked; $("barge_in").closest(".opt").style.opacity = $("deaf").checked ? .45 : ""; };
+  $("deaf").addEventListener("change", bargeOff);
+  bargeOff();
+
+  // ---- login: the web UI's session (shared with /ui), sent as a header; the models need no API key ----
+  const SESSION_KEY = "memorize.session";
+  let session = "";
+  try { session = localStorage.getItem(SESSION_KEY) || ""; } catch {}
+  function keepSession(token) {
+    session = token || "";
+    try { if (session) localStorage.setItem(SESSION_KEY, session); else localStorage.removeItem(SESSION_KEY); } catch {}
+  }
+  async function api(path, body) {
+    const r = await fetch(path, { method: body ? "POST" : "GET",
+      headers: { "X-Memorize": "1", ...(session ? { "X-Memorize-Session": session } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined });
+    if (r.status === 401 && !path.startsWith("/auth/")) { keepSession(""); showAuth(); }
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
     return r.json();
   }
+  async function showAuth() {
+    if (ws) stop();
+    $("app").hidden = true;
+    const box = $("auth");
+    box.hidden = false;
+    const st = await api("/auth/state").catch(() => ({ has_password: true }));
+    if (!st.has_password) {
+      box.innerHTML = `<div class="panel"><div class="panel-head"><h2>No password yet</h2></div><div class="notice info">Set one in the <a href="/ui">web UI</a> first.</div></div>`;
+      return;
+    }
+    box.innerHTML = `<form class="panel" id="login-form"><div class="panel-head"><h2>Log in</h2></div>
+      <input class="input" type="password" id="login-pw" placeholder="Password" autocomplete="current-password">
+      <div class="notice error" id="login-err" hidden></div>
+      <button class="btn btn-primary" type="submit">Log in</button></form>`;
+    $("login-form").onsubmit = async (e) => {
+      e.preventDefault();
+      try { keepSession((await api("/auth/login", { password: $("login-pw").value })).session); begin(); }
+      catch (err) { $("login-err").hidden = false; $("login-err").textContent = err.message; $("login-pw").select(); }
+    };
+    $("login-pw").focus();
+  }
+  function begin() {
+    $("auth").hidden = true;
+    $("app").hidden = false;
+    top();
+    loadModels();
+  }
+
+  // ---- model lists ----
   let sttModels = [];
   function languages() {  // from the STT model's own settings; hidden when it takes no language
     const m = sttModels.find((x) => x.id === $("stt").value);
@@ -218,7 +265,6 @@
   }
   $("tts-cog").onclick = () => { $("tts-set").hidden = !$("tts-set").hidden; $("tts-cog").classList.toggle("on", !$("tts-set").hidden); };
   async function loadModels() {
-    if (!$("key").value.trim()) return notice("info", "Enter an API key that may use speech and LLMs.");
     try {
       await Promise.all([fill("stt", "stt"), fill("llm", "llm"), fill("tts", "tts")]);
       await voices();
@@ -235,10 +281,8 @@
   }
   mics();
   navigator.mediaDevices.addEventListener?.("devicechange", mics);
-  $("key").addEventListener("change", loadModels);
   $("tts").addEventListener("change", () => { voices(); renderTts(); });
   $("stt").addEventListener("change", languages);
-  loadModels();
 
   // ---- the log ----
   const log = $("log");
@@ -265,7 +309,15 @@
     return `<div class="times">${chip("first sound", first, first < 900 ? "ok" : first < 1500 ? "warn" : "bad")}${chip("reply", t.reply_audio_ms)}${chip("end of turn", t.end_detected_ms)}${chip("LLM", t.llm_ms)}${chip("TTS", t.tts_ms)}${t.speculated ? '<span class="chip ghost ok">speculated</span>' : ""}</div>`;
   }
 
-  // ---- audio out: Web Audio, pause = suspend (keeps what's queued) ----
+  // The conversation's id: connections with it go on with the same conversation (stopping and starting, reloading)
+  const newConversation = () => { const id = crypto.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2); store.set("conversation", id); return id; };
+  let conversation = store.get("conversation") || newConversation();
+  function showHistory(messages) {  // what the server kept, when this page shows nothing yet (after a reload)
+    if (log.querySelector(".msg")) return;
+    for (const m of messages || []) add(m.role === "user" ? "msg user" : "msg agent", esc(m.content));
+  }
+
+  // ---- audio out: Web Audio ----
   let playCtx = null, nextAt = 0, sources = [], outRate = 48000;  // VoxCPM2 and LavaSR make 48 kHz: keep it
   function play(buf) {
     if (!playCtx) return;
@@ -282,22 +334,55 @@
     src.onended = () => { sources = sources.filter((x) => x !== src); paint(); };
     paint();
   }
-  function clearAudio() { sources.forEach((s) => { try { s.stop(); } catch {} }); sources = []; nextAt = 0; if (playCtx && playCtx.state === "suspended") playCtx.resume(); paint(); }
+  function clearAudio() { sources.forEach((s) => { try { s.stop(); } catch {} }); sources = []; nextAt = 0; paint(); }
   const speaking = () => playCtx && sources.length > 0;
 
   // ---- audio in: an AudioWorklet hands 16-bit frames to the socket ----
   const WORKLET = `class Tap extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c){const o=new Int16Array(c.length);let s=0;for(let k=0;k<c.length;k++){const v=Math.max(-1,Math.min(1,c[k]));o[k]=v*32767;s+=v*v}this.port.postMessage({pcm:o.buffer,rms:Math.sqrt(s/c.length)},[o.buffer])}return true}}registerProcessor("tap",Tap)`;
+  // One connection at a time: with the microphone while talking, or text only for a typed message (it closes once
+  // it has been quiet a while, as an open one keeps the models live).
   let ws = null, micCtx = null, stream = null, userTalking = false, thinking = false;
+  let pending = null, idleTimer = null;  // a typed message waiting for the connection to open
+  const talking = () => !!stream;
   function paint() {
-    const st = !ws ? ["", "Off"] : speaking() ? ["speak", "Speaking"] : userTalking ? ["user", "You're talking"] : thinking ? ["think", "Thinking"] : ["listen", "Listening"];
+    const st = !ws ? ["", "Off"] : speaking() ? ["speak", "Speaking"] : userTalking ? ["user", "You're talking"] : thinking ? ["think", "Thinking"]
+      : talking() ? ["listen", "Listening"] : ["", "Text only"];
     $("state").className = "st " + st[0]; $("state").innerHTML = `<i></i>${st[1]}`;
-    $("start").textContent = ws ? "Stop" : "Start talking";
+    $("start").textContent = talking() ? "Stop" : "Start talking";
     $("interrupt").disabled = !speaking();
   }
 
+  function connect(rate) {
+    const q = new URLSearchParams({ session, conversation, out_rate: String(outRate) });
+    if (rate) q.set("rate", String(rate));
+    if (!$("language-field").hidden && $("language").value) q.set("language", $("language").value);
+    if (store.get("speech_db")) q.set("speech_db", store.get("speech_db"));
+    if (postChoice()) q.set("post", postChoice());  // Auto: the model's own (the -clean models keep theirs)
+    for (const id of ["stt", "llm", "tts", "voice", "gate", "speculate", "fillers", "backchannel", "barge_in", "deaf", "expressive", "end_ms", "end_ms_long", "min_sound_ms", "filler_gap_ms", "system"]) {
+      const v = val(id);
+      if (v !== "" && v != null) q.set(id, String(v));
+    }
+    // the voice model's own settings: speed and instructions are settings of the conversation, the rest options
+    const { speed, instructions, ...opts } = ttsValues();
+    if (speed != null) q.set("speed", String(speed));
+    if (instructions) q.set("instructions", instructions);
+    if (Object.keys(opts).length) q.set("tts_options", JSON.stringify(opts));
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const w = ws = new WebSocket(`${proto}//${location.host}/v1/audio/conversation?${q}`);
+    w.binaryType = "arraybuffer";
+    w.onopen = () => { if (pending) { w.send(pending); pending = null; } };
+    w.onmessage = (e) => (typeof e.data === "string" ? onEvent(JSON.parse(e.data)) : play(e.data));
+    w.onclose = (e) => {
+      if (w !== ws) return;  // closed on purpose
+      stop();
+      if (e.code === 4401) { keepSession(""); showAuth(); }
+      else if (e.code !== 1000 && e.code !== 1005) notice("error", `Disconnected: ${e.reason || e.code}`);
+    };
+    paint();
+  }
+
   async function start() {
-    const key = $("key").value.trim();
-    if (!key) return notice("error", "Enter an API key first.");
+    if (ws) stop();  // a text-only connection: this one has the mic (the conversation goes on)
     // Both contexts are made inside the click: made after the permission prompt, they may stay suspended.
     micCtx = new AudioContext();
     playCtx = new AudioContext({ sampleRate: outRate });
@@ -314,47 +399,45 @@
     mute.gain.value = 0;
     micCtx.createMediaStreamSource(stream).connect(tap);
     tap.connect(mute).connect(micCtx.destination);  // Chromium only runs nodes that lead to the output
-    const q = new URLSearchParams({ token: key, rate: String(micCtx.sampleRate), out_rate: String(outRate) });
-    if (!$("language-field").hidden && $("language").value) q.set("language", $("language").value);
-    if (store.get("speech_db")) q.set("speech_db", store.get("speech_db"));
-    if (postChoice()) q.set("post", postChoice());  // Auto: the model's own (the -clean models keep theirs)
-    for (const id of ["stt", "llm", "tts", "voice", "gate", "speculate", "fillers", "backchannel", "barge_in", "deaf", "expressive", "end_ms", "end_ms_long", "min_sound_ms", "filler_gap_ms", "system"]) {
-      const v = val(id);
-      if (v !== "" && v != null) q.set(id, String(v));
-    }
-    // the voice model's own settings: speed and instructions are settings of the conversation, the rest options
-    const { speed, instructions, ...opts } = ttsValues();
-    if (speed != null) q.set("speed", String(speed));
-    if (instructions) q.set("instructions", instructions);
-    if (Object.keys(opts).length) q.set("tts_options", JSON.stringify(opts));
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${proto}//${location.host}/v1/audio/conversation?${q}`);
-    ws.binaryType = "arraybuffer";
+    connect(micCtx.sampleRate);
     tap.port.onmessage = (e) => {
       $("level").style.width = Math.min(100, e.data.rms * 400) + "%";
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(e.data.pcm);
     };
-    ws.onmessage = (e) => (typeof e.data === "string" ? onEvent(JSON.parse(e.data)) : play(e.data));
-    ws.onclose = (e) => { if (e.code !== 1000 && e.code !== 1005) notice("error", `Disconnected: ${e.reason || e.code}`); stop(); };
-    paint();
   }
   function stop() {
+    clearTimeout(idleTimer);
+    pending = null;
     if (ws) { const w = ws; ws = null; try { w.close(); } catch {} }
     if (stream) stream.getTracks().forEach((t) => t.stop());
     if (micCtx) micCtx.close();
     stream = micCtx = null;
+    $("level").style.width = "0";
     clearAudio();
     if (playCtx) playCtx.close();
     playCtx = null;
     userTalking = thinking = false;
     paint();
   }
+  function idleClose() {
+    clearTimeout(idleTimer);
+    if (ws && !talking()) idleTimer = setTimeout(() => (ws && !talking() && !speaking() && !thinking ? stop() : idleClose()), 60000);
+  }
+  function sendTyped(text) {
+    const msg = JSON.stringify({ type: "text", text });
+    clearTimeout(idleTimer);
+    if (ws) return ws.readyState === WebSocket.OPEN ? ws.send(msg) : (pending = msg);
+    playCtx = new AudioContext({ sampleRate: outRate });  // inside the submit, so it may play
+    playCtx.resume();
+    pending = msg;
+    connect(null);
+  }
 
   function onEvent(e) {
     switch (e.type) {
-      case "ready": notice("info", `Loading ${e.stt}, ${e.llm} and ${e.tts}…`); break;
+      case "ready": showHistory(e.history); notice("info", `Loading ${e.stt}, ${e.llm} and ${e.tts}…`); break;
       case "status": if (e.ready) notice(""); else if (e.loading) notice("info", `Loading ${e.loading}…`); break;
-      case "error": notice("error", e.message); break;
+      case "error": notice("error", e.message); if (e.turn) { thinking = false; idleClose(); paint(); } break;
       case "speech": userTalking = e.speaking; paint(); break;
       case "transcript":
         if (!e.final) { partial(e.text); break; }
@@ -372,11 +455,10 @@
       case "reply":
         if (e.turn !== replyTurn || !replyEl) { replyTurn = e.turn; replyText = ""; replyEl = add("msg agent", ""); }
         replyText += e.delta; replyEl.textContent = replyText; thinking = false; paint(); break;
-      case "pause": if (playCtx) playCtx.suspend(); break;
-      case "resume": if (playCtx) playCtx.resume(); break;
       case "clear": clearAudio(); break;
       case "reply_done":
         thinking = false;
+        idleClose();
         if (e.silent) { add("event", "stays quiet"); break; }
         if (!replyEl || e.turn !== replyTurn) { replyEl = add("msg agent", ""); }
         replyEl.innerHTML = e.interrupted
@@ -389,17 +471,21 @@
     }
   }
 
-  $("start").onclick = () => (ws ? stop() : start());
+  $("start").onclick = () => (talking() ? stop() : start());
   $("interrupt").onclick = () => ws && ws.send(JSON.stringify({ type: "interrupt" }));
-  $("reset").onclick = () => ws ? ws.send(JSON.stringify({ type: "reset" })) : log.replaceChildren();
+  $("reset").onclick = () => {  // connected: the server forgets it; else the next connection starts a new one
+    if (ws) ws.send(JSON.stringify({ type: "reset" }));
+    else { conversation = newConversation(); log.replaceChildren(); }
+  };
   $("typed").onsubmit = (ev) => {
     ev.preventDefault();
     const t = $("typed-text").value.trim();
-    if (!t || !ws) return;
-    ws.send(JSON.stringify({ type: "text", text: t }));
+    if (!t) return;
+    sendTyped(t);
     $("typed-text").value = "";
   };
   paint();
+  api("/auth/state").then((st) => (st.logged_in ? begin() : showAuth()), () => showAuth());
 })();
 </script>
 </body>
