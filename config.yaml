@@ -465,7 +465,7 @@ tts:
                       description: "Spells out numbers, dates and abbreviations before speaking.",
                       x-control: toggle, x-group: Quality, x-order: 4}
           tags: {type: boolean, title: Style tags, default: true,
-                 description: "Off: [tags] stay in the text for the model to read as it likes, e.g. [laughing].",
+                 description: "Off: [tags] stay in the text for the model to read as it likes. Sound tags like [laughing] pass through either way.",
                  x-control: toggle, x-group: Style tags, x-order: 4.5}
           chain: {type: boolean, title: Continuous voice, default: true,
                   description: "Each sentence continues from the previous one, so the voice and intonation carry on.",
@@ -488,7 +488,10 @@ tts:
       # freeFormStyles: any bracketed text (up to 300 chars) is a style tag, carried over and split on like listed ones.
       # The list is what /tts/v1/models shows as examples.
       styleTags: [happy, sad, angry, excited, calm, whispering, scared, surprised, sarcastic, serious, tired, crying,
-                  laughing, nervous, cheerful, gentle, cold, playful, shouting, dramatic]
+                  nervous, cheerful, gentle, cold, playful, shouting, dramatic]
+      # The model's own non-verbal tags: passed through as written in its cookbook ([uhm] -> [Uhm], [laugh] -> [laughing]),
+      # not turned into a style. Keep in step with SOUNDS in workers/tts/voxcpm/worker.py.
+      soundTags: [laughing, sigh, Uhm, Shh, laugh]
       freeFormStyles: true
       splitAtStyles: true
       defaultVoice: default

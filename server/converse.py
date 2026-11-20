@@ -67,9 +67,8 @@ EXPRESSIVE_SOUNDS = "You can also make a sound where it happens in a sentence, w
 EXPRESSIVE_FREE = (
     "You can set the tone of voice: start a sentence with a tag in square brackets, a few words that describe how "
     "it's said (emotion, pace, energy), such as [happy], [whispering], [warm, teasing, a little smug] or "
-    "[tired, speaking slowly]. Describe the delivery, not the speaker (no gender or age). A tag isn't a sound: "
-    "write [laughing], not [laugh]. It lasts until another tag, or [normal]. Use tags sparingly, where the feeling "
-    "changes.")
+    "[tired, speaking slowly]. Describe the delivery, not the speaker (no gender or age). It lasts until another "
+    "tag, or [normal]. Use tags sparingly, where the feeling changes.")
 
 # Every setting a client may send (query parameters or a config message), with its default; config.yaml's converse:
 # defaults: overrides these.

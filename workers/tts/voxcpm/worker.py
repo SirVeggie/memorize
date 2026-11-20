@@ -158,9 +158,20 @@ def voice_cache(name: str) -> dict | None:
 # instructions. Kokoro's pronunciation links like [word](/ipa/) are left alone.
 TAG = re.compile(r"\[([^\[\]()]{1,300})\](?!\()")
 
+# VoxCPM2's own non-verbal tags (its cookbook's spelling, which works most reliably): passed to the model as they are,
+# not turned into a style. Keep in step with the voxcpm2 soundTags in config.yaml.
+SOUNDS = {"laughing": "[laughing]", "laugh": "[laughing]", "sigh": "[sigh]", "uhm": "[Uhm]", "shh": "[Shh]"}
+
+
+def sound_tags(text: str) -> str:
+    """Sound tags in their model spelling: [uhm] -> [Uhm], [laugh] -> [laughing]."""
+    return TAG.sub(lambda m: SOUNDS.get(" ".join(m.group(1).split()).lower(), m.group(0)), text)
+
 
 def styled_segments(text: str, base_style: str, tags: bool = True) -> list[tuple[str, str]]:
-    """(style, text) pieces of a chunk, split where a tag changes the style. tags=False keeps [..] as text."""
+    """(style, text) pieces of a chunk, split where a tag changes the style. tags=False keeps [..] as text.
+    Sound tags stay in the text either way."""
+    text = sound_tags(text)
     if not tags:
         text = " ".join(text.split())
         return [(base_style, text)] if text else []
@@ -168,6 +179,8 @@ def styled_segments(text: str, base_style: str, tags: bool = True) -> list[tuple
     style = base_style
     pos = 0
     for m in TAG.finditer(text):
+        if m.group(0) in SOUNDS.values():
+            continue
         before = " ".join(text[pos:m.start()].split())
         if before:
             out.append((style, before))

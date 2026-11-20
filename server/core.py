@@ -412,7 +412,7 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
                 voices_dir=(base / m["voicesDir"]).resolve() if m.get("voicesDir") else None,
                 default_voice=m.get("defaultVoice"),
                 style_tags=[str(t).strip("[] ").lower() for t in (m.get("styleTags") or [])],
-                sound_tags=[str(t).strip("[] ").lower() for t in (m.get("soundTags") or [])],
+                sound_tags=[str(t).strip("[] ") for t in (m.get("soundTags") or [])],
                 features=dict(m.get("features") or {}),
                 guide=(base / m["guide"]).resolve() if m.get("guide") else None,
                 settings=m.get("settings") or None,

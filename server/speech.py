@@ -155,7 +155,7 @@ class Styles:
     def __init__(self, style_tags: list[str] = (), free_form: bool = False, sound_tags: list[str] = ()) -> None:
         self.names = set(style_tags)
         self.free_form = free_form
-        self.sounds = set(sound_tags)
+        self.sounds = {t.lower() for t in sound_tags}
         self.pattern = FREE_TAG if free_form else TAG
 
     @staticmethod

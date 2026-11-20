@@ -27,8 +27,11 @@ Switching to it from another TTS model takes about 75 s, so pick it for a whole 
   Any words work as a tag, up to 300 characters (`[warm, teasing, a little smug]`); the server turns each into a
   style description for the text after it, until the next tag or `[normal]`, also across chunks when streaming
   text in. A single tag at the start styles the whole text, like `instructions`. Describe the delivery (emotion,
-  pace, energy), not the speaker: words like "a woman" or an age compete with the cloned voice. Sound tags like
-  `[laugh]` aren't sounds here: they become a style ("laughing"), not a laugh.
+  pace, energy), not the speaker: words like "a woman" or an age compete with the cloned voice.
+- Sound tags make a sound where they are written and aren't styles: `[laughing]`, `[sigh]`, `[Uhm]`, `[Shh]` (the
+  model's own non-verbal tags). They pass through as the model spells them, in any case (`[uhm]` becomes `[Uhm]`,
+  `[laugh]` becomes `[laughing]`), with the Style tags setting on or off. Other sounds, like `[cough]`, aren't
+  known to the model: they become a style.
 - Each tag change starts a new generation, which uses the previous piece's audio so the voice carries on
   (`chain`, default on). A style holds for its whole stretch, across sentences. How strongly it shows is a
   trade-off with how much the voice shifts at the tag (`styled_prompt`):
