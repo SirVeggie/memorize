@@ -1,4 +1,4 @@
 @echo off
-rem Memorize on port 6366: /v1 (or /stt/v1, /tts/v1, /llm/v1, /embed/v1) and the web UI at /ui. Models: config.yaml, llm.yaml
+rem Memorize on port 6366: /v1 (or /stt/v1, /tts/v1, /llm/v1, /embed/v1) and the web UI at /ui. Models: config.yaml, llm.yaml, local.yaml
 cd /d "%~dp0"
 ".venv\Scripts\python.exe" server\main.py

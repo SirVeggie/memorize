@@ -50,7 +50,7 @@ include: [llm.yaml, local.yaml]
 macros:
   models: {windows: C:/llm-models, linux: ~/llm-models}   # the GGUF files
   llama_cpp: {windows: C:/llama.cpp, linux: ~/llama.cpp}
-  llama_server: {windows: "${llama_cpp}/releases/b11574-v264/bin/llama-server.exe",
+  llama_server: {windows: "${llama_cpp}/llama-server.exe",   # where a release zip unpacks it
                  linux: "${llama_cpp}/build/bin/llama-server"}
 
 listen: 0.0.0.0:6366   # MEMO on a phone keypad

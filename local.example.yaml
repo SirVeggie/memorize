@@ -4,6 +4,7 @@
 macros:
   models: {windows: D:/gguf, linux: ~/gguf}   # the GGUF files
   llama_cpp: {windows: C:/tools/llama.cpp, linux: ~/llama.cpp}
+  llama_server: {windows: "${llama_cpp}/llama-server.exe", linux: "${llama_cpp}/build/bin/llama-server"}
 
 converse:
   llm: qwen3-8b-voice   # the conversation LLM (from llm.yaml)
