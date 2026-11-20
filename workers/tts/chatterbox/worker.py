@@ -1,4 +1,4 @@
-"""Chatterbox (Nano or Turbo) TTS worker for Memorize (Memorize).
+"""Chatterbox (Nano or Turbo) TTS worker for Memorize.
 
 Voices: "default" (the model's built-in voice) plus every .wav in ./voices
 (a 5-10 s clean clip of one speaker; the file name without .wav is the voice name).

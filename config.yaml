@@ -40,9 +40,10 @@
 # A group's `defaults:` apply to each of its models; `default:` is the model for requests that name none.
 # A request with no or an unknown "model" uses the default model's slot: its loaded model, else the default.
 
-include: [llm.yaml]   # the LLM models (converted from llama-swap by tools/import_llama_swap.py)
+include: [llm.yaml, local.yaml]   # the LLM models (converted from llama-swap by tools/import_llama_swap.py), and
+                                  # this machine's own macros (local.yaml, not in git; overrides the ones below)
 
-# What differs per machine. A macro may be {windows: ..., linux: ...}; ~ is the home folder. Use / in paths.
+# What differs per machine (set yours in local.yaml). A macro may be {windows: ..., linux: ...}; ~ is the home folder. Use / in paths.
 macros:
   models: {windows: C:/llm-models, linux: ~/llm-models}   # the GGUF files
   llama_cpp: {windows: C:/llama.cpp, linux: ~/llama.cpp}
@@ -667,7 +668,7 @@ embed:
   default: sv-embed
   models:
     sv-embed:
-      description: SigLIP so400m image/text embeddings (../sv-embed) on the GPU
+      description: SigLIP so400m image/text embeddings (sv-embed, checked out next to Memorize) on the GPU
       fallback: sv-embed-cpu
       cwd: ../sv-embed
       cmd: ["${python}", -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]

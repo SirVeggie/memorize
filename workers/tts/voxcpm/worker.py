@@ -1,4 +1,4 @@
-"""VoxCPM2 TTS worker for Memorize (Memorize). Also runs VoxCPM 1 checkpoints
+"""VoxCPM2 TTS worker for Memorize. Also runs VoxCPM 1 checkpoints
 (VOXCPM_MODEL=openbmb/VoxCPM-0.5B): those have no voice design or style descriptions (instructions and [tags] are
 dropped) and clone only from a clip with a transcript.
 

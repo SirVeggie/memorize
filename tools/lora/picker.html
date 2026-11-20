@@ -181,7 +181,7 @@ async function load() {
     catch { saveState('Server offline, retrying', true); await new Promise(res => setTimeout(res, 2000)); }
   }
   if (r.api !== 2) {  // an older picker.py would drop scores: keep them queued here until it's restarted
-    saveState('The picker server is out of date: restart lora-clip-picker in Keeper, then reload', true);
+    saveState('The picker server is out of date: restart picker.py, then reload', true);
     outdated = true;
   }
   clips = r.clips; review = r.review;

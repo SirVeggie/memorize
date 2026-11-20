@@ -213,7 +213,7 @@ def bearer(header: str | None) -> str | None:
 
 
 def client_ip(request: Request) -> str:
-    """The caller's address. Through the reverse proxy (Caddy, on this machine) it's in X-Forwarded-For."""
+    """The caller's address. Through a reverse proxy on this machine it's in X-Forwarded-For."""
     host = request.client.host if request.client else ""
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded and host in LOCAL:

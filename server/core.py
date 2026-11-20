@@ -362,9 +362,11 @@ OWN_SLOTS = ("llm", "decision")  # llama-server groups: a slot per model
 
 def read_config(path: Path) -> dict[str, Any]:
     """config.yaml plus the files it includes (e.g. llm.yaml): their model sections, macros, sets and footprints
-    are merged into it."""
+    are merged into it. An included file that doesn't exist is skipped (local.yaml is per machine)."""
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     for inc in raw.get("include") or []:
+        if not (path.parent / inc).is_file():
+            continue
         extra = yaml.safe_load((path.parent / inc).read_text(encoding="utf-8")) or {}
         for key, value in extra.items():
             if key in SECTIONS and isinstance(value, dict):

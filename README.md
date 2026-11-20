@@ -34,7 +34,7 @@ Models load on their first request (nothing is preloaded, so the VRAM stays free
 If a request fails because a worker broke (it lost the GPU after a driver reset, or stopped answering), the worker
 is marked and the next request restarts it.
 
-Keeper template: `audio` (named memorize). Start by hand with `serve.cmd`.
+Start it with `serve.cmd` (Windows) or `serve.sh` (Linux).
 
 ## Layout
 
@@ -43,6 +43,7 @@ Keeper template: `audio` (named memorize). Start by hand with `serve.cmd`.
   decision and embedding APIs), `auth.py` and `admin.py` (keys, login, web UI API), `machine.py` (what's Windows-specific),
   `gpu_warmer.py` (keep-warm), `ui/` (the web UI, and `talk.html`, the conversation demo).
 - `config.yaml`: models, memory budget, sets and the port. `llm.yaml`: the LLM models (included from `config.yaml`).
+  `local.yaml` (not in git, optional): this machine's macros, e.g. `macros: {models: D:/gguf}`; they override `config.yaml`'s.
 - `workers/`: the speech workers, each with its own venv: `stt/` (Moonshine on the CPU, Qwen3-ASR through
   llama.cpp's `llama-server`), `tts/` (Kokoro, Chatterbox, VoxCPM2, ZONOS3-Mini), `post/` (LavaSR upsampling).
 - `guides/`: Markdown guides for each speech model, served by `/stt|tts/v1/models/{id}`.
@@ -50,12 +51,12 @@ Keeper template: `audio` (named memorize). Start by hand with `serve.cmd`.
 - `tools/lora/`: making a VoxCPM2 voice LoRA from a character's voice lines (download, split, pick clips, train); see its README.
 - `state/` (not in git): learned footprints, pinned sets, API keys and the login.
 
-The LLMs run llama.cpp's `llama-server` with models in `C:\llm-models` (the per-machine macros at the top of
-`config.yaml`); the embedding server is `../sv-embed` (its own venv). Runs on Windows and Linux.
+The LLMs run llama.cpp's `llama-server` with models in the folder the `models` macro names (the per-machine macros at the top of
+`config.yaml`); the embedding server is sv-embed, a separate project checked out next to this one (`../sv-embed`, its own venv). Runs on Windows and Linux.
 
 ## Web UI and access
 
-`http://localhost:6366/ui` (or `https://memorize.example.com/ui`). Log in with the password; the first one can only be
+`http://localhost:6366/ui` (or your reverse proxy's address). Log in with the password; the first one can only be
 set on this machine itself (open the page on localhost, or run `.venv\Scripts\python.exe server\main.py set-password`).
 Five wrong passwords from one address lock it out for 10 minutes. Sessions last 30 days.
 
@@ -112,7 +113,7 @@ a `cmd` string, `ttl`, `aliases`, `env`; `${PORT}` is the model's port. `llm.def
 To re-import from a llama-swap config (then put `${llama_server}` and `${models}` back in, see Setup):
 
 ```powershell
-.venv\Scripts\python.exe tools\import_llama_swap.py C:\llama.cpp\releases\b11574-v264\swap\config.yaml --cwd C:\llama.cpp
+.venv\Scripts\python.exe tools\import_llama_swap.py <llama-swap config.yaml> --cwd <llama-swap's working directory>
 ```
 
 Endpoints: everything llama-server offers (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`,
@@ -187,7 +188,7 @@ Zonos' `steering` (`{"pace": -1, "happy": 3}`) is a set of sliders the worker ma
 Zonos' own table; Qwen3-ASR's `language` pre-fills its answer's language header, so it's a real hint.
 
 ```bash
-curl https://memorize.example.com/tts/v1/audio/speech -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+curl http://localhost:6366/tts/v1/audio/speech -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"model":"kokoro","input":"Hello there.","voice":"af_heart","response_format":"mp3","stream":true}' -o hi.mp3
 ```
 
@@ -249,7 +250,7 @@ What it does to answer sooner (`server/converse.py`):
   far as it was heard. "Hmm", "yeah" or noise over a reply isn't a turn and doesn't stop it.
 - **Keep-warm** holds the GPU clocks up for the whole conversation (see below).
 
-Settings, as query parameters (`?token=...&voice=narrator&end_ms=500`) or `{"type":"config", ...}`: `stt`, `llm`,
+Settings, as query parameters (`?token=...&voice=myvoice&end_ms=500`) or `{"type":"config", ...}`: `stt`, `llm`,
 `tts`, `voice`, `speed`, `instructions` (the TTS voice description), `post` (a post processor for the voice: `lavasr`,
 `lavasr:rebuild`, `lavasr:denoise`; `none` for none; default: the model's own), `tts_options`, `stt_options`, `llm_options`
 (objects; as JSON text in a query), `system` (the LLM's instructions), `expressive`, `language` (a hint for the STT
@@ -313,7 +314,7 @@ resumes after. It costs ~120 W while it runs (the card at working clocks), 225 M
 |---|---|---|---|
 | `moonshine-medium` (default, alias `moonshine`, `whisper-1`) | stt | `workers/stt/moonshine` | CPU. |
 | `moonshine-small` | stt | `workers/stt/moonshine` | Lighter CPU model. |
-| `qwen-asr-0.6b` (alias `qwen-asr`) | stt | `workers/stt/qwen-asr` | GPU, ~2.6 GB. Qwen3-ASR through llama.cpp's llama-server (started by the worker; model files in `C:\llm-models\asr`). More accurate than Moonshine and multilingual; whole recordings only, no live stream. Own slot `qwen-asr`, so it stays loaded next to Moonshine. Falls back to Moonshine when there's no room. |
+| `qwen-asr-0.6b` (alias `qwen-asr`) | stt | `workers/stt/qwen-asr` | GPU, ~2.6 GB. Qwen3-ASR through llama.cpp's llama-server (started by the worker; model files in `${models}/asr`). More accurate than Moonshine and multilingual; whole recordings only, no live stream. Own slot `qwen-asr`, so it stays loaded next to Moonshine. Falls back to Moonshine when there's no room. |
 | `kokoro` (default, alias `tts-1`) | tts | `workers/tts/kokoro` | GPU, CPU fallback. 28 English voices (`af_heart`, `am_michael`, `bf_emma`, ...; `a`/`b` = US/UK, `f`/`m` = female/male). `a,b` blends voices. |
 | `kokoro-cpu` | tts | `workers/tts/kokoro` | Same model on CPU. |
 | `chatterbox-nano` (alias `nano`) | tts | `workers/tts/chatterbox` | GPU. Voice `default`, or any `voices/<name>.wav` (5-10 s clean clip). Supports `[laugh]`, `[sigh]`, `[chuckle]`. |

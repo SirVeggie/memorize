@@ -1,4 +1,4 @@
-"""Qwen3-ASR-0.6B worker for Memorize (Memorize).
+"""Qwen3-ASR-0.6B worker for Memorize.
 
 Runs llama.cpp's llama-server with the model as a child process (it has no transcription endpoint of its own: audio
 goes in as a chat message) and adapts it to Memorize's STT worker contract:
@@ -33,8 +33,8 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import PlainTextResponse
 
 HERE = Path(__file__).resolve().parent
-LLAMA_SERVER = Path(os.environ.get("QWEN_ASR_SERVER", "C:/llama.cpp/releases/b11574-v264/bin/llama-server.exe")).resolve()
-MODELS = Path(os.environ.get("QWEN_ASR_MODELS", r"C:\llm-models\asr"))
+LLAMA_SERVER = Path(os.environ["QWEN_ASR_SERVER"]).resolve()
+MODELS = Path(os.environ["QWEN_ASR_MODELS"])
 MODEL = MODELS / os.environ.get("QWEN_ASR_MODEL", "Qwen3-ASR-0.6B-Q8_0.gguf")
 MMPROJ = MODELS / os.environ.get("QWEN_ASR_MMPROJ", "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf")
 CTX = int(os.environ.get("QWEN_ASR_CTX", "8192"))
