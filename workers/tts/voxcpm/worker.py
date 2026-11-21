@@ -143,6 +143,27 @@ def use_lora(name: str, scale: float) -> None:
         _lora["scale"] = scale
 
 
+# VRAM: a new voice raises PyTorch's peak (VAE-encoding its clip, prefilling a longer prompt), and the caching
+# allocator keeps those freed blocks reserved, so the worker's VRAM grew with every voice tried. Blocks it holds
+# beyond what's in use are given back after a request or a new voice once they grew by SPARE_MB since the last time
+# (some always stay, split across blocks still in use). Measured cycling 7 voices: 21 GB used before, ~10.7 GB flat
+# after. (The voice caches themselves are on the CPU; torch.compile's CUDA graphs have a pool of their own.)
+SPARE_MB = float(os.environ.get("VOXCPM_SPARE_MB", "512"))
+_spare_floor = [0]
+
+
+def release_spare_vram() -> None:
+    """Call under the lock."""
+    if not DEVICE.startswith("cuda"):
+        return
+    spare = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    if spare > _spare_floor[0] + SPARE_MB * 2 ** 20:
+        torch.cuda.empty_cache()
+        _spare_floor[0] = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+        print(f"[voxcpm] gave back {(spare - _spare_floor[0]) / 2 ** 30:.2f} GB of cached VRAM; "
+              f"{torch.cuda.memory_reserved() / 2 ** 30:.2f} GB reserved", flush=True)
+
+
 def voice_files() -> dict[str, Path]:
     files = {p.stem: p for p in sorted(VOICES_DIR.glob("*.wav"))} if VOICES_DIR.exists() else {}
     if not V2:  # VoxCPM 1 clones only by continuing a clip, which needs its transcript
@@ -211,10 +232,11 @@ def voice_cache(name: str, use_transcript: bool = True) -> dict | None:
             if not V2:  # continuation only
                 _caches[key] = model.tts_model.build_prompt_cache(prompt_text=transcript,
                                                                   prompt_wav_path=str(padded_clip(path)))
-                return _caches[key]
-            _caches[key] = model.tts_model.build_prompt_cache(
-                reference_wav_path=str(path),
-                **({"prompt_wav_path": str(padded_clip(path)), "prompt_text": transcript} if transcript else {}))
+            else:
+                _caches[key] = model.tts_model.build_prompt_cache(
+                    reference_wav_path=str(path),
+                    **({"prompt_wav_path": str(padded_clip(path)), "prompt_text": transcript} if transcript else {}))
+            release_spare_vram()
     return _caches[key]
 
 
@@ -531,6 +553,8 @@ def synthesize(req: SynthRequest) -> StreamingResponse:
             prev = (seg, torch.cat(feats, dim=0)) if feats and not stalled else None
             if not last:  # a join at a tag change: the voice's own pause for what was just said
                 yield silence(join_pause(seg, voice))
+        with lock:
+            release_spare_vram()
 
     return StreamingResponse(body(), media_type="application/octet-stream", headers={"X-Sample-Rate": str(SAMPLE_RATE)})
 
