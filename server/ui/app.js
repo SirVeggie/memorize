@@ -195,7 +195,8 @@
     const loaded = isLoaded(m);
     return `<div class="actions">${timerControl(m)}${loaded
       ? `<button class="btn" data-act="ttl" data-model="${esc(m.name)}">Set timer</button><button class="btn" data-act="unload" data-model="${esc(m.name)}">Unload</button>`
-      : `<button class="btn" data-act="load" data-model="${esc(m.name)}" ${m.state === "loading" ? "disabled" : ""}>Load</button>`}</div>`;
+      : `<button class="btn" data-act="load" data-model="${esc(m.name)}" ${m.state === "loading" ? "disabled" : ""}>Load</button>`}${
+      !loaded && m.footprint && m.footprint.source === "learned" && !m.shared_with ? `<button class="btn btn-ghost" data-act="forget" data-model="${esc(m.name)}">Reset size</button>` : ""}</div>`;
   }
 
   function idleCell(m) {
@@ -302,6 +303,7 @@
         if (act.dataset.act === "load") { await api("/admin/load", { model, ttl }); toast(`Loading ${model}`); }
         if (act.dataset.act === "unload") { await api("/admin/unload", { model }); toast(`Unloaded ${model}`); }
         if (act.dataset.act === "ttl") { await api("/admin/ttl", { model, ttl }); toast(`Timer set for ${model}`); }
+        if (act.dataset.act === "forget") { await api("/admin/footprint/reset", { model }); toast(`${model} will measure its size on the next load`); }
       }
     } catch (err) { fail(err); }
     refresh();

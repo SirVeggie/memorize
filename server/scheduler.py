@@ -167,6 +167,16 @@ class Scheduler:
         if self.preferred_dirty:
             self._save_sets()
 
+    def forget(self, model: str) -> None:
+        """Drops a learned footprint (e.g. one measured while the model leaked), so the config seed or an estimate
+        applies until the next load measures it again."""
+        entry = self.learned.get(model, {})
+        entry.pop("vram_gb", None)
+        entry.pop("ram_gb", None)
+        if model in self.peaks:
+            self.peaks[model] = {"vram": 0, "ram": 0}
+        self._write("footprints.json", self.learned)
+
     def footprint(self, model: str) -> tuple[int, int, str]:
         """(vram, ram, source): learned from earlier loads, else the config seed, else an estimate, else 4 GB."""
         live = self.peaks.get(model)
@@ -306,10 +316,15 @@ class Scheduler:
         if fits():
             return plan
         plan.ok = False
-        short = max(need_v - free_v, 0) / GB
         who = ", ".join(sorted({f"{u.name}" for u in blockers})) or "nothing loaded by Memorize"
-        plan.reason = (f"{model} needs {need_v / GB:.1f} GB VRAM ({source}); {short:.1f} GB short even after evicting "
-                       f"what may go. In use or higher priority: {who}")
+        short = []
+        if need_v and need_v > free_v:
+            short.append(f"{need_v / GB:.1f} GB VRAM ({(need_v - free_v) / GB:.1f} GB short)")
+        if need_r > free_r:
+            short.append(f"{need_r / GB:.1f} GB RAM ({(need_r - free_r) / GB:.1f} GB short, keeping "
+                         f"{self.ram_reserve / GB:g} GB free)")
+        plan.reason = (f"{model} needs {' and '.join(short)}, {source} size, even after evicting what may go. "
+                       f"In use or higher priority: {who}")
         return plan
 
     def warm_targets(self, trigger: str) -> list[tuple[SetConfig, list[list[str]]]]:

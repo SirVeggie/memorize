@@ -617,7 +617,7 @@ footprints:
   qwen-asr-0.6b: {vram_gb: 2.7, ram_gb: 1.3}
   kokoro: {vram_gb: 1.1, ram_gb: 1.8}
   zonos3-mini: {vram_gb: 2.5, ram_gb: 1.0}
-  voxcpm2: {vram_gb: 7.4, ram_gb: 4.0}
+  voxcpm2: {vram_gb: 9.5, ram_gb: 16.5}     # measured 2026-11-21: RAM peaks while loading, ~9 GB after
   voxcpm-0.5b: {vram_gb: 2.5, ram_gb: 2.5}   # a guess until measured
   voxcpm1.5: {vram_gb: 3.5, ram_gb: 3.0}     # a guess until measured
   chatterbox-turbo: {vram_gb: 3.3, ram_gb: 2.5}

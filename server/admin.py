@@ -277,6 +277,17 @@ async def admin_ttl(body: AdminModel, request: Request) -> dict:
     return {"model": cat.current.name, "ttl": cat.current.ttl}
 
 
+@router.post("/admin/footprint/reset")
+async def admin_footprint_reset(body: AdminModel, request: Request) -> dict:
+    """Forget a model's learned VRAM/RAM size; its next load measures it again."""
+    p = auth.require_admin(request, "models", "included")
+    cat, name = admin_category(body.model, p)
+    worker = cat.worker_name(name)
+    SCHED.forget(worker)
+    SCHED.log("forgot size", worker, f"from the {p.who}")
+    return {"model": worker, "footprint": SCHED.footprint(worker)[0]}
+
+
 class AdminSet(BaseModel):
     name: str
     active: bool
