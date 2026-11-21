@@ -52,7 +52,8 @@ since one big model alone on the card runs fine; the 19.5 GB limit is about many
 
 Footprints are learned: the peak VRAM and private RAM each model used while loaded, saved in `state/footprints.json`.
 Until a model has been measured, `footprints:` in `config.yaml` or, for LLMs, the size of its GGUF files plus its
-context is assumed. When something outside Memorize (a game) pushes the card past the ceiling, idle models are unloaded.
+context is assumed. **Reset size** on an unloaded model in the web UI (or `POST /admin/footprint/reset`) forgets a
+learned footprint, e.g. one measured while the model leaked. When something outside Memorize (a game) pushes the card past the ceiling, idle models are unloaded.
 
 ## LLMs
 
