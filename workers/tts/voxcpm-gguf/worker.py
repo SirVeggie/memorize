@@ -11,7 +11,7 @@ cut-off. [tag] styles still work, but each styled piece starts fresh.
 
 Setup (next to the llama.cpp checkout; config.yaml's llama_cpp_omni macro):
   git clone https://github.com/tc-mb/llama.cpp-omni && cd llama.cpp-omni
-  git apply <memorize>/workers/tts/voxcpm-gguf/llama.cpp-omni.patch   # VOXCPM2_MAX_CTX, cached clip encoding, anti-aliased clip resampling
+  git apply <memorize>/workers/tts/voxcpm-gguf/llama.cpp-omni.patch   # VOXCPM2_MAX_CTX, cached clip encodings, anti-aliased clip resampling
   cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
   cmake --build build -j --target llama-tts-server
 and into ${models}/voxcpm2-gguf: VoxCPM2-Acoustic-F16.gguf and VoxCPM2-BaseLM-Q8_0.gguf from DennisHuang648/VoxCPM2-GGUF.
@@ -177,6 +177,26 @@ for _ in speak("Ready when you are.", None, None, {}):
     pass
 print(f"[voxcpm-gguf] loaded {Path(BASE_LM).name} in {time.monotonic() - started:.1f}s, {SAMPLE_RATE} Hz, "
       f"{len(voice_files())} cloned voices", flush=True)
+
+
+def encode_voices() -> None:
+    """Have the engine encode every clip ahead (it keeps the 16 most recent), so a voice's first request starts as
+    fast as the next: a one-step take each, as reference and, with a transcript, padded for continuation. One clip at
+    a time under the lock: a request waits for one at most."""
+    for path in voice_files().values():
+        transcript = transcript_of(path)
+        for pad, prompt_text in [(0.0, None)] + ([(PROMPT_PAD, transcript)] if transcript else []):
+            body = {"input": "Hi.", "max_steps": 1, "reference_audio": clip_b64(path, pad)}
+            if prompt_text:
+                body["prompt_text"] = prompt_text
+            with lock:
+                try:
+                    client.post("/v1/audio/speech/stream", json=body).raise_for_status()
+                except httpx.HTTPError as e:
+                    print(f"[voxcpm-gguf] {path.name}: {e}", flush=True)
+
+
+threading.Thread(target=encode_voices, daemon=True).start()
 
 app = FastAPI(title="VoxCPM2 GGUF worker")
 

@@ -14,7 +14,7 @@ index b2544e3..e3a0026 100644
      cparams_local.embeddings  = true;
      cparams_local.offload_kqv = true;
 diff --git a/tools/omni/voxcpm2/voxcpm2_runtime.cpp b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
-index 1360ccd..115bd46 100644
+index 1360ccd..86ea882 100644
 --- a/tools/omni/voxcpm2/voxcpm2_runtime.cpp
 +++ b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
 @@ -1,5 +1,7 @@
@@ -33,7 +33,32 @@ index 1360ccd..115bd46 100644
  #include <stdexcept>
  #include <unordered_map>
  #include <utility>
-@@ -155,24 +158,58 @@ static bool finite_vector(const std::vector<float> & data) {
+@@ -151,28 +154,83 @@ static bool read_gguf_string(const std::string & path, const char * key, std::st
+     return ok;
+ }
+ 
++// Small LRU lists for the prompt-clip caches: least recently used first, at most kVoiceCacheSize entries
++constexpr size_t kVoiceCacheSize = 16;
++
++template <typename E, typename Match> static E * cache_find(std::vector<E> & cache, Match match) {
++    for (size_t i = 0; i < cache.size(); ++i) {
++        if (match(cache[i])) {
++            std::rotate(cache.begin() + static_cast<std::ptrdiff_t>(i), cache.begin() + static_cast<std::ptrdiff_t>(i) + 1,
++                        cache.end());
++            return &cache.back();
++        }
++    }
++    return nullptr;
++}
++
++template <typename E> static void cache_put(std::vector<E> & cache, E entry) {
++    if (cache.size() >= kVoiceCacheSize) {
++        cache.erase(cache.begin());
++    }
++    cache.push_back(std::move(entry));
++}
++
+ static bool finite_vector(const std::vector<float> & data) {
      return std::all_of(data.begin(), data.end(), [](float v) { return std::isfinite(v); });
  }
  
@@ -106,7 +131,7 @@ index 1360ccd..115bd46 100644
      }
      return output;
  }
-@@ -387,7 +424,8 @@ bool VoxCPM2ResidualLM::init_from_gguf(const std::string & path, ggml_backend_t
+@@ -387,7 +445,8 @@ bool VoxCPM2ResidualLM::init_from_gguf(const std::string & path, ggml_backend_t
      config.n_heads        = 16;
      config.n_kv_heads     = 2;
      config.head_dim       = config.hidden_size / config.n_heads;
@@ -116,12 +141,64 @@ index 1360ccd..115bd46 100644
      config.use_flash_attn = false;
  
      // Read no_rope from GGUF metadata; default to false for v0.5/v1.5 models
-@@ -1468,9 +1506,12 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
+@@ -857,24 +916,40 @@ bool VoxCPM2Runtime::prefill(const VoxCPM2PrefillInputs & inputs) {
+                     combined.data() + static_cast<size_t>(i) * static_cast<size_t>(hidden));
+     }
+ 
+-    std::vector<float> feat_embed(static_cast<size_t>(hidden) * static_cast<size_t>(seq_len), 0.0f);
++    // LocEnc encodes each audio patch on its own, so only the audio positions need it (the text positions' output
++    // was thrown away), and a voice's prompt clip gives the same result every time: keep it for the next request.
+     if (has_feat) {
+-        std::vector<float> loc_hidden = run_locenc_sequence(inputs.audio_feat, seq_len);
+-        if (loc_hidden.empty()) {
+-            return fail("LocEnc sequence forward failed");
++        std::vector<float> audio_patches;
++        for (int i = 0; i < seq_len; ++i) {
++            if (feat_mask[static_cast<size_t>(i)] != 0) {
++                const float * patch = inputs.audio_feat.data() + static_cast<size_t>(i) * static_cast<size_t>(patch_elems);
++                audio_patches.insert(audio_patches.end(), patch, patch + patch_elems);
++            }
+         }
+-        feat_embed = run_enc_to_lm(loc_hidden, seq_len);
+-        if (feat_embed.empty()) {
+-            return fail("enc_to_lm projection failed");
++        FeatCacheEntry * cached =
++            cache_find(feat_cache, [&](const FeatCacheEntry & e) { return e.patches == audio_patches; });
++        if (!cached) {
++            const int          n_audio    = static_cast<int>(audio_patches.size() / static_cast<size_t>(patch_elems));
++            std::vector<float> loc_hidden = run_locenc_sequence(audio_patches, n_audio);
++            if (loc_hidden.empty()) {
++                return fail("LocEnc sequence forward failed");
++            }
++            std::vector<float> embed = run_enc_to_lm(loc_hidden, n_audio);
++            if (embed.empty()) {
++                return fail("enc_to_lm projection failed");
++            }
++            cache_put(feat_cache, FeatCacheEntry{ std::move(audio_patches), std::move(embed) });
++            cached = &feat_cache.back();
+         }
+ 
++        size_t next = 0;
+         for (int i = 0; i < seq_len; ++i) {
+             if (feat_mask[static_cast<size_t>(i)] == 0) {
+                 continue;
+             }
+-            std::copy_n(feat_embed.data() + static_cast<size_t>(i) * static_cast<size_t>(hidden),
+-                        static_cast<size_t>(hidden),
++            std::copy_n(cached->embed.data() + next * static_cast<size_t>(hidden), static_cast<size_t>(hidden),
+                         combined.data() + static_cast<size_t>(i) * static_cast<size_t>(hidden));
++            ++next;
+         }
+     }
+ 
+@@ -1468,9 +1543,14 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
          fail("reference_wav must not be empty");
          return {};
      }
-+    if (sample_rate == ref_cache_sr && reference_wav == ref_cache_wav) {
-+        return ref_cache_feat;
++    if (const RefCacheEntry * cached = cache_find(ref_cache, [&](const RefCacheEntry & e) {
++            return e.sample_rate == sample_rate && e.wav == reference_wav;
++        })) {
++        return cached->feat;
 +    }
  
      const int          actual_sample_rate = sample_rate > 0 ? sample_rate : audio_vae.config.sample_rate;
@@ -130,28 +207,35 @@ index 1360ccd..115bd46 100644
      const int          audio_patch_len = patch_size() * audio_vae.config.hop_length();
      if (audio_patch_len <= 0) {
          fail("invalid AudioVAE hop length or patch size");
-@@ -1534,6 +1575,9 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
+@@ -1534,6 +1614,7 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
  
      auto result = tensor_to_vector(patch_major);
      ggml_gallocr_free(galloc);
-+    ref_cache_wav  = reference_wav;
-+    ref_cache_sr   = sample_rate;
-+    ref_cache_feat = result;
++    cache_put(ref_cache, RefCacheEntry{ reference_wav, sample_rate, result });
      return result;
  }
  
 diff --git a/tools/omni/voxcpm2/voxcpm2_runtime.h b/tools/omni/voxcpm2/voxcpm2_runtime.h
-index bb0cc6f..fe7adfb 100644
+index bb0cc6f..5b655b4 100644
 --- a/tools/omni/voxcpm2/voxcpm2_runtime.h
 +++ b/tools/omni/voxcpm2/voxcpm2_runtime.h
-@@ -193,6 +193,10 @@ struct VoxCPM2Runtime {
+@@ -193,6 +193,19 @@ struct VoxCPM2Runtime {
      int sample_rate() const { return audio_vae.config.output_sample_rate(); }
  
    private:
-+    // The last reference clip and its encoding: a server reuses one voice's clip for every request
-+    std::vector<float> ref_cache_wav;
-+    int                ref_cache_sr = 0;
-+    std::vector<float> ref_cache_feat;
++    // Recent prompt clips, least recently used first, so a server switching between voices encodes each once:
++    // a clip's encoding (encode_reference_audio), and its audio patches' LocEnc + enc_to_lm embeddings (prefill)
++    struct RefCacheEntry {
++        std::vector<float> wav;
++        int                sample_rate = 0;
++        std::vector<float> feat;
++    };
++    struct FeatCacheEntry {
++        std::vector<float> patches;
++        std::vector<float> embed;
++    };
++    std::vector<RefCacheEntry>  ref_cache;
++    std::vector<FeatCacheEntry> feat_cache;
      ggml_backend_t                                    backend             = nullptr;  // owned
      bool                                              is_initialized      = false;
      bool                                              state_ready         = false;
