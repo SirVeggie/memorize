@@ -109,7 +109,7 @@ class ModelConfig:
     base: str | None = None
     post: str | None = None
     # TTS: cut the text at style tags and [normal] mid-chunk, for workers that apply a style per generation
-    # (Zonos, VoxCPM2) rather than inline (Chatterbox reads tags as tokens inside one generation).
+    # (Zonos, VoxCPM2).
     split_at_styles: bool = False
     # TTS: any bracketed text is a style tag (not only style_tags), e.g. [warm, teasing, a little smug] for VoxCPM2.
     free_form_styles: bool = False

@@ -30,7 +30,7 @@
 #   soundTags     one-off tags like [laugh]. Not carried over; listed in /tts/v1/models.
 #   post          run the audio through a post processor from the post: section (e.g. lavasr)
 #   splitAtStyles cut the text at style tags and [normal] in the middle of a chunk, for workers that apply a style
-#                 per generation (Zonos, VoxCPM2). Off for Chatterbox, which reads tags inline.
+#                 per generation (Zonos, VoxCPM2).
 #   freeFormStyles any bracketed text (up to 300 characters) is a style tag, not only styleTags.
 #   settings      what a client may set besides text and voice: a JSON Schema object whose properties are request
 #                 fields (speed, instructions, model options; for STT form fields and stream query parameters), with
@@ -216,69 +216,6 @@ tts:
       env:
         KOKORO_DEVICE: cpu
         KOKORO_DEFAULT_VOICE: af_heart
-    chatterbox-nano:
-      description: Chatterbox Nano (110M, cloning from workers/tts/chatterbox/voices/*.wav, [laugh]-style tags)
-      aliases: [nano]
-      streaming: sentence
-      guide: guides/chatterbox-nano.md
-      features:
-        {languages: [en], speed: false, voice_cloning: true, voice_blending: false, tags: true, phoneme_overrides: false,
-         options: [temperature, top_p, top_k, repetition_penalty]}
-      settings: &chatterbox_settings
-        type: object
-        properties:
-          temperature: {type: number, title: Temperature, default: 0.8, minimum: 0.05, maximum: 2.0, x-step: 0.05,
-                        description: "How much the delivery varies from take to take.",
-                        x-control: slider, x-ends: [Steady, Varied], x-group: Sampling, x-order: 1}
-          top_p: {type: number, title: Top P, default: 0.95, minimum: 0.05, maximum: 1.0, x-step: 0.01,
-                  description: "Samples only from the most likely tokens that together reach this probability.",
-                  x-control: slider, x-group: Sampling, x-advanced: true, x-order: 2}
-          top_k: {type: integer, title: Top K, default: 1000, minimum: 1, maximum: 2000,
-                  description: "Samples only from this many of the most likely tokens.",
-                  x-control: number, x-group: Sampling, x-advanced: true, x-order: 3}
-          repetition_penalty: {type: number, title: Repetition penalty, default: 1.2, minimum: 1.0, maximum: 2.0, x-step: 0.05,
-                               description: "Discourages repeating sounds; too high can garble words.",
-                               x-control: slider, x-group: Sampling, x-advanced: true, x-order: 4}
-      defaultVoice: default
-      voices: [default]                       # the built-in voice
-      voicesDir: workers/tts/chatterbox/voices     # plus one voice per <name>.wav clip
-      # From the Nano tokenizer (tokenizer_config.json). Resemble only documents laugh, chuckle, sigh, cough, gasp.
-      styleTags: [happy, angry, sarcastic, surprised, fear, whispering, dramatic, narration, advertisement, crying]
-      soundTags: [laugh, chuckle, sigh, gasp, cough, clear throat, sniff, groan, shush]
-      cwd: workers/tts/chatterbox
-      cmd: ["${python}", worker.py]
-      env:
-        CHATTERBOX_DEVICE: cuda
-        CHATTERBOX_VARIANT: nano
-    chatterbox-nano-clean:
-      base: chatterbox-nano
-      post: lavasr
-      aliases: [nano-clean]
-      description: Chatterbox Nano upsampled to 48 kHz with LavaSR (same worker as chatterbox-nano)
-    chatterbox-turbo:
-      description: Chatterbox Turbo (350M, better quality than Nano; same voices folder and tags)
-      aliases: [turbo]
-      streaming: sentence
-      guide: guides/chatterbox-turbo.md
-      features:
-        {languages: [en], speed: false, voice_cloning: true, voice_blending: false, tags: true, phoneme_overrides: false,
-         options: [temperature, top_p, top_k, repetition_penalty]}
-      settings: *chatterbox_settings
-      defaultVoice: default
-      voices: [default]
-      voicesDir: workers/tts/chatterbox/voices     # shared with chatterbox-nano
-      styleTags: [happy, angry, sarcastic, surprised, fear, whispering, dramatic, narration, advertisement, crying]
-      soundTags: [laugh, chuckle, sigh, gasp, cough, clear throat, sniff, groan, shush]
-      cwd: workers/tts/chatterbox
-      cmd: ["${python}", worker.py]
-      env:
-        CHATTERBOX_DEVICE: cuda
-        CHATTERBOX_VARIANT: turbo
-    chatterbox-turbo-clean:
-      base: chatterbox-turbo
-      post: lavasr
-      aliases: [turbo-clean]
-      description: Chatterbox Turbo upsampled to 48 kHz with LavaSR (same worker as chatterbox-turbo)
     zonos3-mini: &zonos3
       description: ZONOS3-Mini (Zyphra, 800M MoE / 100M active) on the GPU via its C++ server. 44.1 kHz, 10 English voices plus cloning from workers/tts/zonos3/voices, emotion and delivery via style tags.
       aliases: [zonos3, zonos]
@@ -605,12 +542,12 @@ sets:
   realtime-voice:   # local.yaml redefines it with an LLM role, e.g. - small-llm-a | small-llm-b
     description: Talking to an assistant - speech in, a small LLM, speech out
     priority: 90
-    live: [qwen-asr-0.6b, moonshine-*, zonos3-*, kokoro*, voxcpm2, chatterbox-*]   # speech in or out makes it live
+    live: [qwen-asr-0.6b, moonshine-*, zonos3-*, kokoro*, voxcpm2]   # speech in or out makes it live
     on_full: fallback
     warm: [moonshine-medium, moonshine-small, qwen-asr-0.6b]   # speech input starts a conversation
     members:
       - qwen-asr-0.6b | moonshine-medium | moonshine-small
-      - zonos3-mini | kokoro | kokoro-clean | voxcpm2 | chatterbox-turbo | chatterbox-turbo-clean | chatterbox-nano | chatterbox-nano-clean | zonos3-mini-cpu | kokoro-cpu
+      - zonos3-mini | kokoro | kokoro-clean | voxcpm2 | zonos3-mini-cpu | kokoro-cpu
 
 # Footprints to assume until a model has been measured (state/footprints.json then takes over). Measured on the 3090.
 footprints:
@@ -620,8 +557,6 @@ footprints:
   voxcpm2: {vram_gb: 9.5, ram_gb: 16.5}     # measured 2026-11-21: RAM peaks while loading, ~9 GB after
   voxcpm-0.5b: {vram_gb: 2.5, ram_gb: 2.5}   # a guess until measured
   voxcpm1.5: {vram_gb: 3.5, ram_gb: 3.0}     # a guess until measured
-  chatterbox-turbo: {vram_gb: 3.3, ram_gb: 2.5}
-  chatterbox-nano: {vram_gb: 1.5, ram_gb: 2.0}
   lavasr: {vram_gb: 0.4, ram_gb: 1.1}
   moonshine-medium: {vram_gb: 0, ram_gb: 1.5}
   moonshine-small: {vram_gb: 0, ram_gb: 1.0}

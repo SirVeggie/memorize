@@ -84,11 +84,11 @@ Picking a model: the `model` field (form, JSON, or `?model=` on the WebSocket). 
 loaded model, else the group's default. Each response names the model that answered in `X-Model`.
 
 TTS streaming: `"stream": true` sends audio while it is being made. How depends on the model's `streaming` setting, which `/tts/v1/models` also reports:
-- `sentence`: the model can't stream by itself. Memorize splits the text into sentences, with a short first chunk, and sends each one as soon as it is done. Kokoro and Chatterbox.
+- `sentence`: the model can't stream by itself. Memorize splits the text into sentences, with a short first chunk, and sends each one as soon as it is done. Kokoro.
 - `native`: the model streams audio mid-sentence by itself, so it gets the whole text in one piece. VoxCPM2.
-`pcm` is raw 16-bit mono; its rate is in `X-Sample-Rate` (24000 for Kokoro and Chatterbox, 44100 for ZONOS3-Mini, 48000 for VoxCPM2 and the `-clean` variants).
+`pcm` is raw 16-bit mono; its rate is in `X-Sample-Rate` (24000 for Kokoro, 44100 for ZONOS3-Mini, 48000 for VoxCPM2 and the `-clean` variants).
 Tags: `/tts/v1/models` lists each model's `tags`. A style tag like `[whispering]` stays on for the rest of the input, because Memorize repeats it on every following chunk. Another style tag replaces it, and `[normal]` turns it off (`[normal]` is removed before the text reaches the model). Sound tags like `[laugh]` are one-off and not repeated.
-Extra JSON fields go to the worker as options. Chatterbox, for example, takes `temperature`, `top_p`, `top_k` and `repetition_penalty`.
+Extra JSON fields go to the worker as options. VoxCPM2, for example, takes the settings its `settings` schema lists.
 
 ### Model settings
 
@@ -97,7 +97,7 @@ JSON Schema object whose properties are request fields (`speed`, `instructions`,
 form fields and the stream's query parameters), from `settings:` in `config.yaml`. Memorize checks every request
 against it (`server/settings.py`): values are converted where unambiguous (`"0.7"` → 0.7), and an out-of-range or
 unknown setting is a 400 naming it (header `X-Memorize-Setting`; `"setting"` in a stream's error message). Standard
-OpenAI fields a model doesn't take (`speed` on Chatterbox, `language` on Moonshine) are ignored, as before.
+OpenAI fields a model doesn't take (`language` on Moonshine, for example) are ignored, as before.
 
 Keywords starting with `x-` are UI hints that never change what is accepted: `x-control` (slider, number, toggle,
 select, segmented, text, textarea), `x-step`, `x-ends` (labels at a slider's two ends), `x-unit`, `x-scale` (log),

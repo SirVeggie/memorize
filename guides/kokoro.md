@@ -28,7 +28,7 @@ An unknown voice name falls back to `af_heart`.
 
 ## Limits
 - English only.
-- No voice cloning and no emotion control. The delivery is calm and even. For expressive speech, use `chatterbox-nano`.
+- No voice cloning and no emotion control. The delivery is calm and even. For expressive speech, use `zonos3-mini` or `voxcpm2`.
 
 ## Clean variant (`kokoro-clean`)
 The same model with its output upsampled from 24 to 48 kHz by LavaSR, which adds the high frequencies the

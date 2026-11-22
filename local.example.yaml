@@ -13,13 +13,13 @@ sets:
   realtime-voice:   # config.yaml's, with an LLM role
     description: Talking to an assistant - speech in, a small LLM, speech out
     priority: 90
-    live: [qwen-asr-0.6b, moonshine-*, zonos3-*, kokoro*, voxcpm2, chatterbox-*]
+    live: [qwen-asr-0.6b, moonshine-*, zonos3-*, kokoro*, voxcpm2]
     on_full: fallback
     warm: [moonshine-medium, moonshine-small, qwen-asr-0.6b]
     members:
       - qwen-asr-0.6b | moonshine-medium | moonshine-small
       - qwen3-8b-voice | qwen3-8b
-      - zonos3-mini | kokoro | voxcpm2 | chatterbox-turbo | chatterbox-nano | zonos3-mini-cpu | kokoro-cpu
+      - zonos3-mini | kokoro | voxcpm2 | zonos3-mini-cpu | kokoro-cpu
   image-processing:
     description: Image understanding and embeddings
     priority: 50

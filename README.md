@@ -9,7 +9,7 @@ never grinds the machine to a halt.
 
 - **One port, one API**: `/v1/chat/completions`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/embeddings`,
   as OpenAI clients expect, plus streaming WebSockets for live transcription and text-to-speech.
-- **Speech models included**: Moonshine and Qwen3-ASR (STT); Kokoro, Chatterbox, VoxCPM2 and ZONOS3-Mini (TTS), with
+- **Speech models included**: Moonshine and Qwen3-ASR (STT); Kokoro, VoxCPM2 and ZONOS3-Mini (TTS), with
   voice cloning, voice design and LavaSR upsampling.
 - **Your own LLMs** through llama.cpp's `llama-server`, configured like llama-swap, several loaded side by side when
   they fit.
@@ -60,7 +60,7 @@ curl http://localhost:6366/v1/audio/transcriptions -H "Authorization: Bearer $KE
   -F file=@hello.mp3 -F model=moonshine
 ```
 
-Moonshine, Kokoro and Chatterbox download their weights on first use. A few speech models need one more step:
+Moonshine and Kokoro download their weights on first use. A few speech models need one more step:
 
 - **VoxCPM2** loads offline: download it once with `huggingface-cli download openbmb/VoxCPM2` (or set
   `VOXCPM_OFFLINE: "0"` in its `env` in `config.yaml`).

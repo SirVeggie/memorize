@@ -27,7 +27,6 @@ VENVS = {
     "memorize": (".", "3.10"),  # the server, and the Qwen3-ASR worker
     "lavasr": ("workers/post/lavasr", "3.10"),
     "moonshine": ("workers/stt/moonshine", "3.10"),
-    "chatterbox": ("workers/tts/chatterbox", "3.10"),
     "kokoro": ("workers/tts/kokoro", "3.10"),
     "voxcpm": ("workers/tts/voxcpm", "3.10"),
     "zonos3": ("workers/tts/zonos3", "3.12"),
