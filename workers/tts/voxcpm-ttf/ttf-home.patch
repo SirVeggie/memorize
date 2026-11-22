@@ -1,0 +1,593 @@
+diff --git a/engine/include/ttf.h b/engine/include/ttf.h
+index 2762637..58761f5 100644
+--- a/engine/include/ttf.h
++++ b/engine/include/ttf.h
+@@ -15,6 +15,7 @@
+ #include <set>
+ #include <unordered_map>
+ #include <memory>
++#include <functional>
+ #include <string>
+ #include <vector>
+ 
+@@ -319,6 +320,18 @@ struct SpeakParams {
+     // resamples). It is encoded once per call and put before the text as [ref_start, its patches, ref_end]; no
+     // transcript needed. Empty = zero-shot (the model's own voice).
+     const std::vector<float> * ref_audio = nullptr;
++    const std::vector<float> * ref_feat  = nullptr;  // the clip already encoded (encode_audio), in place of ref_audio
++    // continuation (VoxCPM2's continuation / ref_continuation modes): a clip's patches (encode_audio) after the text, as
++    // audio already spoken, so the take carries on in that voice. text_ids are then the clip's transcript and the target
++    // text tokenized together, target_tokens the target text's count (the length cap and the badcase check use it).
++    // With ref_audio / ref_feat as well: the closest clone.
++    const std::vector<float> * prompt_feat   = nullptr;
++    int                        target_tokens = 0;  // 0: text_ids.size()
++    // streaming: the audio as it is decoded, every stream_every patches, each piece re-decoded with up to stream_ctx
++    // patches before it as the causal VAE's left context (the pieces join to the whole decode); return false to stop.
++    // No badcase retry (the audio is out). out.wav stays empty.
++    std::function<bool(const float * wav, size_t n)> on_audio;
++    int                                              stream_every = 1, stream_ctx = 6;
+     bool     skip_vae      = false;  // latents only (out.wav empty)
+ };
+ 
+@@ -335,6 +348,9 @@ struct SpeakOut {
+ // text_ids: the tokenizer's output (the driver appends audio_start)
+ SpeakOut speak(Session & s, const std::vector<int32_t> & text_ids, const SpeakParams & p = {});
+ 
++// a clip (mono at the VAE's input rate) as latent patches [n, P, D] for SpeakParams::ref_feat / prompt_feat
++std::vector<float> encode_audio(Session & s, const std::vector<float> & wav16);
++
+ // a WAV file (PCM 8/16/24/32-bit or float 32/64, any channels: averaged to mono) resampled to sr (windowed sinc)
+ std::vector<float> load_audio(const std::string & path, int sr);
+ 
+diff --git a/engine/src/ttf_speak.cpp b/engine/src/ttf_speak.cpp
+index 751ce3e..9cdf5b2 100644
+--- a/engine/src/ttf_speak.cpp
++++ b/engine/src/ttf_speak.cpp
+@@ -6,6 +6,10 @@
+ //   per patch: mu = dit_cond(lm, res); Euler CFM over `dit` (B = 2: conditional + mu = 0, CFG-zero-star);
+ //              stop head on lm; locenc(patch) -> base step -> fsq -> residual step
+ //   then vae_decode on all patches.
++// continuation (a clip with its transcript): [ref prefix,] transcript + text, audio_start, then the clip's patches as
++// audio rows, so generation carries on from the clip (VoxCPM2._generate_with_prompt_cache's continuation modes).
++// streaming: vae_decode on each new patch with a few patches before it as left context; the decoder is causal, so the
++// pieces are the whole decode's.
+ #include "ttf.h"
+ 
+ #include <algorithm>
+@@ -43,10 +47,8 @@ std::vector<float> last_row(const Tensor & t) {  // [T, H] -> row T-1
+ 
+ }  // namespace
+ 
+-namespace {
+-
+-// the reference clip as latent patches [n, P, D] (VoxCPM2._encode_wav, padding right to whole patches)
+-std::vector<float> encode_ref(Session & s, const std::vector<float> & wav16) {
++// a clip as latent patches [n, P, D] (VoxCPM2._encode_wav, padding right to whole patches)
++std::vector<float> encode_audio(Session & s, const std::vector<float> & wav16) {
+     const json & a   = s.m.ir.at("driver").at("attr");
+     const json & gr  = s.m.ir.at("driver").at("graphs");
+     const int    P   = a.at("patch_size"), D = a.at("feat_dim"), hop = a.value("chunk_size", 640);
+@@ -80,8 +82,31 @@ std::vector<float> encode_ref(Session & s, const std::vector<float> & wav16) {
+     return out;
+ }
+ 
++namespace {
++
++// vae_decode of patches [first, end) of feat [n, P, D]; the audio of the patches from `from` on (the ones before are
++// left context for the causal decoder)
++std::vector<float> decode_patches(Session & s, const std::vector<float> & feat, int64_t first, int64_t end, int64_t from) {
++    const json &  a  = s.m.ir.at("driver").at("attr");
++    const int     P  = a.at("patch_size"), Dl = a.at("feat_dim");
++    const int64_t L  = (end - first) * P;
++    Tensor        z  = Tensor::f32({ Dl, L }, std::vector<float>(Dl * L));  // b d (t p)
++    const float * f0 = feat.data() + first * P * Dl;
++    for (int64_t tp = 0; tp < L; ++tp) {
++        for (int d = 0; d < Dl; ++d) {
++            z.f[d * L + tp] = f0[tp * Dl + d];
++        }
++    }
++    Values in;
++    in["z"]                  = z;
++    std::vector<float> w     = out1(s.run(s.m.ir.at("driver").at("graphs").at("vae_decode").get<std::string>(), in)).f;
++    const size_t       per   = w.size() / (size_t) (end - first);
++    w.erase(w.begin(), w.begin() + (from - first) * per);
++    return w;
++}
++
+ SpeakOut speak_once(Session & s, const std::vector<int32_t> & text_ids, const SpeakParams & p,
+-                    const std::vector<float> * ref) {
++                    const std::vector<float> * ref, int target_tokens) {
+     const json & drv = s.m.ir.at("driver");
+     if (drv.at("name") != "lm_diffusion") {
+         throw std::runtime_error("speak: driver is " + drv.at("name").get<std::string>());
+@@ -99,7 +124,7 @@ SpeakOut speak_once(Session & s, const std::vector<int32_t> & text_ids, const Sp
+     const int    min_len = p.min_len >= 0 ? p.min_len : a.value("min_len", 2);
+     // VoxCPM2.generate: _inference's max_len = min(int(text tokens * ratio + 10), max_len), retry or not
+     const int    max_len = std::min(p.max_len > 0 ? p.max_len : a.value("max_len", 2000),
+-                                    (int) ((double) text_ids.size() * p.badcase_ratio + 10));
++                                    (int) ((double) target_tokens * p.badcase_ratio + 10));
+     if (a.value("solver", std::string("euler")) != "euler" || a.value("mean_mode", false)) {
+         throw std::runtime_error("speak: solver / mean_mode not supported");
+     }
+@@ -110,8 +135,10 @@ SpeakOut speak_once(Session & s, const std::vector<int32_t> & text_ids, const Sp
+     auto t0 = clk::now();
+ 
+     // prefill. Zero-shot: text ids + audio_start, all text (feat_mask 0, so feat_embed drops out). Reference mode:
+-    // [ref_start, n x 0, ref_end] + that, the n rows audio (feat_mask 1): embd from locenc, lm_out fsq(h), res feat embd
++    // [ref_start, n x 0, ref_end] + that; continuation: that + m x 0. The n and m rows are audio (feat_mask 1): embd
++    // from locenc, lm_out fsq(h), res feat embd
+     const int64_t        nr  = ref ? (int64_t) ref->size() / PD : 0;
++    const int64_t        np  = p.prompt_feat ? (int64_t) p.prompt_feat->size() / PD : 0;
+     std::vector<int32_t> ids;
+     if (nr) {
+         ids.push_back(a.value("ref_audio_start", 103));
+@@ -120,7 +147,23 @@ SpeakOut speak_once(Session & s, const std::vector<int32_t> & text_ids, const Sp
+     }
+     ids.insert(ids.end(), text_ids.begin(), text_ids.end());
+     ids.push_back(a.at("audio_start").get<int32_t>());
++    ids.insert(ids.end(), np, 0);
+     const int64_t        T = (int64_t) ids.size();
++    std::vector<int64_t> rows;  // the audio rows, in the order of their patches: ref, then prompt
++    std::vector<float>   feats;
++    for (int64_t i = 0; i < nr; ++i) {
++        rows.push_back(1 + i);
++    }
++    for (int64_t i = 0; i < np; ++i) {
++        rows.push_back(T - np + i);
++    }
++    if (nr) {
++        feats.insert(feats.end(), ref->begin(), ref->end());
++    }
++    if (np) {
++        feats.insert(feats.end(), p.prompt_feat->begin(), p.prompt_feat->end());
++    }
++    const int64_t        na = (int64_t) rows.size();
+     std::vector<int32_t> pos(T);
+     for (int64_t i = 0; i < T; ++i) {
+         pos[i] = (int32_t) i;
+@@ -136,26 +179,32 @@ SpeakOut speak_once(Session & s, const std::vector<int32_t> & text_ids, const Sp
+     }
+     const int64_t H = e.shape.back();
+     Tensor        fe = Tensor::f32({ T, H }, std::vector<float>(T * H, 0.0f));  // feat_mask * feat_embed
+-    if (nr) {
++    if (na) {
+         auto te = clk::now();
+         in.clear();
+-        in["feat"]    = Tensor::f32({ nr, P, Dl }, *ref);
+-        const Tensor ce = out1(s.run(G("locenc"), in));  // [nr, H]
++        in["feat"]    = Tensor::f32({ na, P, Dl }, feats);
++        const Tensor ce = out1(s.run(G("locenc"), in));  // [na, H]
+         out.ms_enc += ms_since(te);
+-        for (int64_t i = 0; i < nr; ++i) {  // rows 1 .. nr: the patches replace the (zero-id) text embedding
+-            std::memcpy(e.f.data() + (1 + i) * H, ce.f.data() + i * H, H * sizeof(float));
+-            std::memcpy(fe.f.data() + (1 + i) * H, ce.f.data() + i * H, H * sizeof(float));
++        for (int64_t i = 0; i < na; ++i) {  // the patches replace the (zero-id) text embedding
++            std::memcpy(e.f.data() + rows[i] * H, ce.f.data() + i * H, H * sizeof(float));
++            std::memcpy(fe.f.data() + rows[i] * H, ce.f.data() + i * H, H * sizeof(float));
+         }
+     }
+     in.clear();
+     in["embd"]      = e;
+     in["pos"]       = Tensor::i32({ T }, pos);
+     Tensor h        = out1(s.run(G("base_step"), in));  // lm_out: text rows keep h, audio rows fsq(h)
+-    if (nr) {
++    if (na) {
+         in.clear();
+-        in["h"]        = Tensor::f32({ nr, H }, std::vector<float>(h.f.begin() + H, h.f.begin() + (1 + nr) * H));
++        std::vector<float> hr(na * H);
++        for (int64_t i = 0; i < na; ++i) {
++            std::memcpy(hr.data() + i * H, h.f.data() + rows[i] * H, H * sizeof(float));
++        }
++        in["h"]        = Tensor::f32({ na, H }, hr);
+         const Tensor q = out1(s.run(G("fsq"), in));
+-        std::memcpy(h.f.data() + H, q.f.data(), nr * H * sizeof(float));
++        for (int64_t i = 0; i < na; ++i) {
++            std::memcpy(h.f.data() + rows[i] * H, q.f.data() + i * H, H * sizeof(float));
++        }
+     }
+     in.clear();
+     in["lm"]   = h;
+@@ -177,9 +226,33 @@ SpeakOut speak_once(Session & s, const std::vector<int32_t> & text_ids, const Sp
+ 
+     std::mt19937                    rng(p.seed);
+     std::normal_distribution<float> nd(0.0f, 1.0f);
+-    std::vector<float>              cond(PD, 0.0f);  // prefix_feat_cond: zero-shot starts from zeros
++    // prefix_feat_cond: the last prompt patch, else zeros
++    std::vector<float>              cond(PD, 0.0f);
++    if (np) {
++        std::copy(p.prompt_feat->end() - PD, p.prompt_feat->end(), cond.begin());
++    }
+     int64_t                         pi = (int64_t) T;
+ 
++    // the decoder's left context: the prompt's last patches (continuation), then what is generated
++    const int64_t      nctx = std::min<int64_t>(np, std::max(0, p.stream_ctx));
++    std::vector<float> dec;
++    if (nctx) {
++        dec.assign(p.prompt_feat->end() - nctx * PD, p.prompt_feat->end());
++    }
++    int64_t            done = nctx;  // patches of dec already decoded (or context)
++    bool               stopped = false;
++    auto               flush = [&](bool last) {  // streaming: decode what is pending (every stream_every patches)
++        const int64_t n = (int64_t) dec.size() / PD;
++        if (!p.on_audio || stopped || n == done || (!last && n - done < std::max(1, p.stream_every))) {
++            return;
++        }
++        auto tv = clk::now();
++        const std::vector<float> w = decode_patches(s, dec, std::max<int64_t>(0, done - std::max(0, p.stream_ctx)), n, done);
++        out.ms_vae += ms_since(tv);
++        done = n;
++        stopped = !p.on_audio(w.data(), w.size());
++    };
++
+     for (int step = 0; step < max_len; ++step) {
+         auto tc = clk::now();
+         in.clear();
+@@ -244,6 +317,11 @@ SpeakOut speak_once(Session & s, const std::vector<int32_t> & text_ids, const Sp
+         out.feat.insert(out.feat.end(), x.begin(), x.end());
+         out.n_patches++;
+         cond = x;
++        dec.insert(dec.end(), x.begin(), x.end());
++        flush(false);
++        if (stopped) {
++            break;
++        }
+ 
+         // stop head on the current lm hidden (before this patch is fed back)
+         auto tl = clk::now();
+@@ -282,23 +360,18 @@ SpeakOut speak_once(Session & s, const std::vector<int32_t> & text_ids, const Sp
+         out.ms_lm += ms_since(tl);
+     }
+ 
+-    if (p.skip_vae) {
++    out.sample_rate = a.value("out_sample_rate", 48000);
++    if (p.on_audio) {
++        flush(true);
+         return out;
+     }
+-    // vae: z [D, patches * P] (b d (t p))
+-    auto          tv = clk::now();
+-    const int64_t L  = (int64_t) out.n_patches * P;
+-    Tensor        z  = Tensor::f32({ Dl, L }, std::vector<float>(Dl * L));
+-    for (int64_t tp = 0; tp < L; ++tp) {
+-        for (int d = 0; d < Dl; ++d) {
+-            z.f[d * L + tp] = out.feat[tp * Dl + d];
+-        }
++    if (p.skip_vae) {
++        return out;
+     }
+-    in.clear();
+-    in["z"]         = z;
+-    out.wav         = out1(s.run(G("vae_decode"), in)).f;
+-    out.sample_rate = a.value("out_sample_rate", 48000);
+-    out.ms_vae      = ms_since(tv);
++    // vae on the context and the patches; the context's audio dropped (as _generate_with_prompt_cache's)
++    auto tv    = clk::now();
++    out.wav    = decode_patches(s, dec, 0, (int64_t) dec.size() / PD, nctx);
++    out.ms_vae = ms_since(tv);
+     return out;
+ }
+ 
+@@ -311,23 +384,25 @@ SpeakOut speak(Session & s, const std::vector<int32_t> & text_ids, const SpeakPa
+     SpeakParams        q = p;
+     std::vector<float> ref;
+     double             ms_ref = 0;
+-    if (p.ref_audio) {
++    if (p.ref_audio && !p.ref_feat) {
+         auto t0 = clk::now();
+-        ref     = encode_ref(s, *p.ref_audio);
++        ref     = encode_audio(s, *p.ref_audio);
+         ms_ref  = ms_since(t0);
+     }
++    const std::vector<float> * rf  = p.ref_feat ? p.ref_feat : p.ref_audio ? &ref : nullptr;
++    const int                  ntt = p.target_tokens > 0 ? p.target_tokens : (int) text_ids.size();
+     for (int k = 0;; ++k) {
+-        SpeakOut o = speak_once(s, text_ids, q, p.ref_audio ? &ref : nullptr);
++        SpeakOut o = speak_once(s, text_ids, q, rf, ntt);
+         o.ms_enc += ms_ref;
+         o.attempts = k + 1;
+         o.seed     = q.seed;
+-        if (q.noise || k + 1 >= std::max(1, p.retry_badcase) ||
+-            (double) o.n_patches < (double) text_ids.size() * p.badcase_ratio) {
++        if (q.noise || p.on_audio || k + 1 >= std::max(1, p.retry_badcase) ||
++            (double) o.n_patches < (double) ntt * p.badcase_ratio) {
+             return o;
+         }
+         if (p.verbose) {
+-            std::fprintf(stderr, "speak: badcase (%d patches for %zu text tokens), retrying with seed %u\n", o.n_patches,
+-                         text_ids.size(), q.seed + 1);
++            std::fprintf(stderr, "speak: badcase (%d patches for %d text tokens), retrying with seed %u\n", o.n_patches,
++                         ntt, q.seed + 1);
+         }
+         q.seed += 1;
+     }
+diff --git a/engine/tools/ttf_home.cpp b/engine/tools/ttf_home.cpp
+index 8630882..9739780 100644
+--- a/engine/tools/ttf_home.cpp
++++ b/engine/tools/ttf_home.cpp
+@@ -4,6 +4,7 @@
+ //
+ //   ttf-home MODEL "text" [-n N] [--temp T] [--top-k K] [--seed S]      text model: the continuation on stdout
+ //   ttf-home MODEL "text" [-o out.wav] [--seed S] [--timesteps N] [--cfg F] [--max-len N]   speech model
++//   ttf-home MODEL --serve [--host H] [--port P]   speech model: an HTTP server, the audio streamed (run_speech_serve)
+ //   ttf-home MODEL --list FILE           speech model: one load, then each line "out.wav<TAB>text[<TAB>seed[<TAB>ref.wav]]"
+ //   ttf-home MODEL --chat [--system S] [--think | --no-think] [--effort xhigh|medium|low]
+ //            text model with a chat template: one turn per stdin line, the reply streamed; the KV state is kept
+@@ -41,6 +42,7 @@
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #include <cctype>
+@@ -1096,6 +1098,56 @@ void http_reply(int fd, int code, const std::string & type, const std::string &
+                      "\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n" + body);
+ }
+ 
++// a listening socket on host:port, or -1 (after saying why)
++int listen_on(const std::string & host, int port) {
++    const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
++    int       one = 1;
++    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++    sockaddr_in addr{};
++    addr.sin_family = AF_INET;
++    addr.sin_port   = htons((uint16_t) port);
++    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1 || ::bind(lfd, (sockaddr *) &addr, sizeof(addr)) != 0 ||
++        ::listen(lfd, 8) != 0) {
++        std::fprintf(stderr, "serve: cannot listen on %s:%d\n", host.c_str(), port);
++        return -1;
++    }
++    return lfd;
++}
++
++// one HTTP request off the socket (body by Content-Length); false when it is cut off or over 64 MB
++bool read_request(int fd, std::string & method, std::string & path, std::string & body) {
++    timeval tv{ 30, 0 };
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    std::string req;
++    char        buf[65536];
++    size_t      hend = std::string::npos, need = 0;
++    for (;;) {
++        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
++        if (n <= 0) {
++            return false;
++        }
++        req.append(buf, (size_t) n);
++        if (hend == std::string::npos && (hend = req.find("\r\n\r\n")) != std::string::npos) {
++            std::string h = req.substr(0, hend);
++            std::transform(h.begin(), h.end(), h.begin(), [](unsigned char c) { return (char) std::tolower(c); });
++            const size_t cl = h.find("content-length:");
++            need            = hend + 4 + (cl == std::string::npos ? 0 : std::strtoull(h.c_str() + cl + 15, nullptr, 10));
++        }
++        if (hend != std::string::npos && req.size() >= need) {
++            break;
++        }
++        if (req.size() > (64u << 20)) {
++            return false;
++        }
++    }
++    const std::string line = req.substr(0, req.find("\r\n"));
++    method                 = line.substr(0, line.find(' '));
++    path                   = line.substr(line.find(' ') + 1);
++    path                   = path.substr(0, path.find(' '));
++    body                   = req.substr(hend + 4);
++    return true;
++}
++
+ int run_serve(const ttf::Model & m, const Args & a) {
+     const std::string graph = m.ir.at("driver").at("graphs").at("step");
+     const Text        txt   = load_text(m.kv_str("ttf.tokenizer.json"), m.kv_str("ttf.tokenizer.config"), m.ir.at("driver"));
+@@ -1111,15 +1163,8 @@ int run_serve(const ttf::Model & m, const Args & a) {
+     std::vector<int32_t> snap_ids;  // the history (no generation prompt) whose recurrent state is in snap
+     std::vector<uint8_t> snap;
+     int32_t              pos = 0;
+-    const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+-    int       one = 1;
+-    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+-    sockaddr_in addr{};
+-    addr.sin_family = AF_INET;
+-    addr.sin_port   = htons((uint16_t) a.port);
+-    if (inet_pton(AF_INET, a.host.c_str(), &addr.sin_addr) != 1 || ::bind(lfd, (sockaddr *) &addr, sizeof(addr)) != 0 ||
+-        ::listen(lfd, 8) != 0) {
+-        std::fprintf(stderr, "serve: cannot listen on %s:%d\n", a.host.c_str(), a.port);
++    const int lfd = listen_on(a.host, a.port);
++    if (lfd < 0) {
+         return 1;
+     }
+     std::fprintf(stderr, "serving %s: chat page http://%s:%d/ , API http://%s:%d/v1 (POST /v1/chat/completions, GET /v1/models)\n",
+@@ -1129,41 +1174,11 @@ int run_serve(const ttf::Model & m, const Args & a) {
+         if (fd < 0) {
+             continue;
+         }
+-        timeval tv{ 30, 0 };
+-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+-        std::string req;
+-        char        buf[65536];
+-        size_t      hend = std::string::npos, need = 0;
+-        bool        ok   = true;
+-        while (ok) {
+-            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+-            if (n <= 0) {
+-                ok = false;
+-                break;
+-            }
+-            req.append(buf, (size_t) n);
+-            if (hend == std::string::npos && (hend = req.find("\r\n\r\n")) != std::string::npos) {
+-                std::string h = req.substr(0, hend);
+-                std::transform(h.begin(), h.end(), h.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+-                const size_t cl = h.find("content-length:");
+-                need            = hend + 4 + (cl == std::string::npos ? 0 : std::strtoull(h.c_str() + cl + 15, nullptr, 10));
+-            }
+-            if (hend != std::string::npos && req.size() >= need) {
+-                break;
+-            }
+-            if (req.size() > (64u << 20)) {
+-                ok = false;
+-            }
+-        }
+-        if (!ok || hend == std::string::npos) {
++        std::string method, path, body;
++        if (!read_request(fd, method, path, body)) {
+             ::close(fd);
+             continue;
+         }
+-        const std::string line   = req.substr(0, req.find("\r\n"));
+-        const std::string method = line.substr(0, line.find(' '));
+-        std::string       path   = line.substr(line.find(' ') + 1);
+-        path                     = path.substr(0, path.find(' '));
+-        const std::string body   = req.substr(hend + 4);
+         try {
+             if (method == "OPTIONS") {
+                 http_reply(fd, 204, "text/plain", "");
+@@ -1549,6 +1564,133 @@ int run_speech(const ttf::Model & m, Args a) {
+     return 0;
+ }
+ 
++// ---- speech serve: the model loaded once, one request at a time, the audio streamed as it is decoded
++//   GET  /health            {"status": "ok", "model", "sample_rate"}
++//   POST /v1/audio/speech   {"input": "text", "ref_wav": "clip.wav", "prompt_wav": "clip.wav", "prompt_text": "its words",
++//                            "prompt_pad": 0, "seed": 0, "cfg": 2, "timesteps": 10, "max_len": 2000, "stream_every": 1}
++//     -> mono 16-bit PCM (little endian) at X-Sample-Rate, until the connection closes. ref_wav clones the voice
++//     (reference mode); prompt_wav + prompt_text continue from that clip (with ref_wav too: the closest clone);
++//     prompt_pad seconds of silence go after the prompt clip. Clips are files on this machine; their encodings are
++//     cached by path, size, mtime and pad. A client that disconnects stops the generation.
++int run_speech_serve(const ttf::Model & m, const Args & a) {
++    const json &      attr = m.ir.at("driver").at("attr");
++    const int         isr  = attr.value("in_sample_rate", 16000);
++    const int         osr  = attr.value("out_sample_rate", 48000);
++    const Text        txt  = load_text(m.kv_str("ttf.tokenizer.json"), "", m.ir.at("driver"));
++    ttf::Session      s(m, a.threads, a.ctx ? a.ctx : 4096);
++    const std::string name = a.model.substr(a.model.find_last_of('/') + 1);
++    std::map<std::string, std::vector<float>> clips;  // encoded clips
++    auto clip = [&](const std::string & path, double pad) -> const std::vector<float> & {
++        struct stat st {};
++        if (::stat(path.c_str(), &st) != 0) {
++            throw std::runtime_error("cannot read " + path);
++        }
++        const std::string key = path + "|" + std::to_string(st.st_size) + "|" + std::to_string(st.st_mtime) + "|" + std::to_string(pad);
++        auto              it  = clips.find(key);
++        if (it == clips.end()) {
++            if (clips.size() >= 64) {
++                clips.clear();
++            }
++            std::vector<float> w = ttf::load_audio(path, isr);
++            w.resize(w.size() + (size_t) std::max(0.0, pad * isr), 0.0f);
++            const double t0 = now_ms();
++            it              = clips.emplace(key, ttf::encode_audio(s, w)).first;
++            if (a.verbose) {
++                std::fprintf(stderr, "[encoded %s (+%.1f s) in %.0f ms]\n", path.c_str(), pad, now_ms() - t0);
++            }
++        }
++        return it->second;
++    };
++    const int lfd = listen_on(a.host, a.port);
++    if (lfd < 0) {
++        return 1;
++    }
++    std::fprintf(stderr, "serving %s: http://%s:%d/v1/audio/speech , %d Hz\n", name.c_str(), a.host.c_str(), a.port, osr);
++    for (;;) {
++        const int fd = ::accept(lfd, nullptr, nullptr);
++        if (fd < 0) {
++            continue;
++        }
++        std::string method, path, body;
++        if (!read_request(fd, method, path, body)) {
++            ::close(fd);
++            continue;
++        }
++        bool started = false;
++        try {
++            if (method == "GET" && path == "/health") {
++                http_reply(fd, 200, "application/json", json{ { "status", "ok" }, { "model", name }, { "sample_rate", osr } }.dump());
++            } else if (method == "POST" && path == "/v1/audio/speech") {
++                const json        q     = json::parse(body);
++                const std::string input = q.at("input");
++                ttf::SpeakParams  sp    = a.sp;
++                sp.seed                 = q.value("seed", a.seed);
++                sp.cfg                  = q.value("cfg", a.sp.cfg);
++                sp.timesteps            = q.value("timesteps", a.sp.timesteps);
++                sp.max_len              = q.value("max_len", a.sp.max_len);
++                sp.stream_every         = q.value("stream_every", 1);
++                sp.verbose              = a.verbose;
++                const std::string ref = q.value("ref_wav", std::string()), pw = q.value("prompt_wav", std::string());
++                const std::string pt  = q.value("prompt_text", std::string());
++                if (pw.empty() != pt.empty()) {
++                    throw std::runtime_error("prompt_wav and prompt_text go together");
++                }
++                if (!ref.empty()) {
++                    sp.ref_feat = &clip(ref, 0);
++                }
++                if (!pw.empty()) {
++                    sp.prompt_feat = &clip(pw, q.value("prompt_pad", 0.0));
++                }
++                std::vector<int32_t> ids = encode(txt, pt + input, false);
++                sp.target_tokens         = (int) encode(txt, input, false).size();
++                if (ids.empty() || sp.target_tokens == 0) {
++                    throw std::runtime_error("no text");
++                }
++                const double t0 = now_ms();
++                double       first = -1;
++                size_t       n_out = 0;
++                bool         left  = false;
++                std::string  pcm;
++                sp.on_audio = [&](const float * w, size_t n) {
++                    if (!started) {
++                        started = true;
++                        first   = now_ms() - t0;
++                        if (!send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Sample-Rate: " +
++                                              std::to_string(osr) + "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")) {
++                            return false;
++                        }
++                    }
++                    pcm.resize(n * 2);
++                    for (size_t i = 0; i < n; ++i) {
++                        const float   v   = w[i] > 1.0f ? 1.0f : w[i] < -1.0f ? -1.0f : w[i];
++                        const int16_t s16 = (int16_t) std::lrintf(v * 32767.0f);
++                        std::memcpy(&pcm[i * 2], &s16, 2);
++                    }
++                    n_out += n;
++                    left = !send_all(fd, pcm);
++                    return !left;
++                };
++                const ttf::SpeakOut o = ttf::speak(s, ids, sp);
++                const double        sec = (double) n_out / osr, ms = now_ms() - t0;
++                std::fprintf(stderr, "[%d patches, %.2f s audio in %.2f s (RTF %.3f), first audio %.0f ms%s]\n", o.n_patches,
++                             sec, ms / 1000, ms / 1000 / std::max(sec, 1e-9), first,
++                             left ? ", client left" : "");
++                if (!started) {
++                    http_reply(fd, 200, "application/octet-stream", "");
++                }
++            } else {
++                http_reply(fd, 404, "application/json", json{ { "error", { { "message", "not found: " + method + " " + path } } } }.dump());
++            }
++        } catch (const std::exception & e) {
++            std::fprintf(stderr, "[error: %s]\n", e.what());
++            if (!started) {
++                http_reply(fd, 400, "application/json", json{ { "error", { { "message", e.what() } } } }.dump());
++            }
++        }
++        ::close(fd);
++    }
++}
++
+ // ---- tokenizer only: no weights loaded
+ int run_tokenize(const std::string & path, bool specials, bool escapes) {
+     gguf_init_params gp = { true, nullptr };
+@@ -1591,6 +1733,7 @@ const char * USAGE =
+     "usage: ttf-home MODEL \"text\" [options]     run the model (text model: continuation; speech model: -o out.wav)\n"
+     "       ttf-home MODEL --chat [--system S] [--think | --no-think] [--effort xhigh|medium|low]   text model, stdin turns\n"
+     "       ttf-home MODEL --serve [--host 127.0.0.1] [--port 8080]   chat page at /, OpenAI-style /v1/chat/completions\n"
++    "         (speech model: POST /v1/audio/speech, streamed 16-bit PCM; see run_speech_serve)\n"
+     "       ttf-home MODEL --bench [--pp 512] [--tg 128] [--reps 3] [--depth 16]\n"
+     "       ttf-home MODEL --list FILE           speech model, one job per line: out.wav<TAB>text[<TAB>seed[<TAB>ref.wav]]\n"
+     "       ttf-home MODEL --tokenize [--specials] [--escapes] < lines\n"
+@@ -1796,6 +1939,9 @@ int main(int argc, char ** argv) {
+         if (drv == "lm") {
+             return run_lm(*m, a);
+         }
++        if (drv == "lm_diffusion" && a.serve) {
++            return run_speech_serve(*m, a);
++        }
+         if (drv == "lm_diffusion") {
+             return run_speech(*m, a);
+         }

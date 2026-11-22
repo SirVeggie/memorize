@@ -61,6 +61,7 @@ macros:
   llama_server: {windows: "${llama_cpp}/llama-server.exe",   # where a release zip unpacks it
                  linux: "${llama_cpp}/build/bin/llama-server"}
   llama_cpp_omni: "${llama_cpp}-omni"   # github.com/tc-mb/llama.cpp-omni, built with its llama-tts-server target
+  ttf_home: {windows: C:/software/ttf-home, linux: ~/software/ttf-home}   # github.com/oguzeldereli/ttf-home + workers/tts/voxcpm-ttf/ttf-home.patch
 
 listen: 0.0.0.0:6366   # MEMO on a phone keypad
 swapWait: 30          # seconds a swap waits for in-flight requests (live STT streams) before cutting them
@@ -562,6 +563,44 @@ tts:
         # The KV caches' length in tokens (workers/tts/voxcpm-gguf/llama.cpp-omni.patch; unpatched: 32768, ~3 GB more).
         # A token is ~0.16 s of audio: 4096 is ~10 minutes for a clip, the text and what it says.
         VOXCPM2_MAX_CTX: "4096"
+    voxcpm2-ttf:
+      description: VoxCPM2 as a .ttf model on ttf-home (GPU, ~3 GB, no PyTorch, loads in seconds). Native streaming, 48 kHz, voice design and cloning like voxcpm2 (clip + transcript continuation). No LoRAs or continuous voice. ttf-home is licensed for non-commercial use only.
+      aliases: [vox-ttf]
+      streaming: native
+      features:
+        {languages: [multilingual], speed: false, voice_cloning: true, voice_design: true, voice_blending: false, tags: true,
+         free_form_tags: true, phoneme_overrides: false, options: [cfg_value, inference_timesteps, tags, transcript]}
+      settings:
+        type: object
+        properties:
+          instructions: {type: string, title: Voice description, default: "", maxLength: 300,
+                         description: "Describe a voice to design one (e.g. a warm, low female voice, slightly husky), or a delivery for a cloned voice.",
+                         x-control: textarea, x-group: Voice, x-order: 1}
+          cfg_value: {type: number, title: Guidance, default: 2.0, minimum: 1.0, maximum: 3.0, x-step: 0.1,
+                      description: "How closely it follows the text and voice prompt; higher is stricter but can sound forced.",
+                      x-control: slider, x-ends: [Looser, Stricter], x-group: Quality, x-order: 2}
+          inference_timesteps: {type: integer, title: Quality steps, default: 10, minimum: 4, maximum: 30,
+                                description: "More steps sound finer and take longer.",
+                                x-control: slider, x-ends: [Faster, Finer], x-group: Quality, x-order: 3}
+          transcript: {type: boolean, title: Use the clip's transcript, default: true,
+                       description: "For a cloned voice with a <name>.txt: off uses the clip as a reference only, which follows styles more freely.",
+                       x-control: toggle, x-group: Voice, x-order: 1.2}
+          tags: {type: boolean, title: Style tags, default: true,
+                 description: "Off: [tags] stay in the text for the model to read as it likes. Sound tags like [laughing] pass through either way.",
+                 x-control: toggle, x-group: Style tags, x-order: 4.5}
+      styleTags: [happy, sad, angry, excited, calm, whispering, scared, surprised, sarcastic, serious, tired, crying,
+                  nervous, cheerful, gentle, cold, playful, shouting, dramatic]
+      soundTags: [laughing, sigh, Uhm, Shh, laugh]   # keep in step with SOUNDS in workers/tts/voxcpm-ttf/worker.py
+      freeFormStyles: true
+      splitAtStyles: true
+      defaultVoice: default
+      voices: [default]
+      voicesDir: workers/tts/voxcpm/voices     # the voxcpm2 clips
+      cwd: workers/tts/voxcpm-ttf
+      cmd: ["../../../${python}", worker.py]   # Memorize's own venv: fastapi, httpx
+      env:
+        VOXCPM_TTF_BIN: "${ttf_home}/engine/build-cuda/ttf-home"
+        VOXCPM_TTF_MODEL: "${models}/voxcpm2-ttf/ttf-VoxCPM2.ttf"   # ttf-VoxCPM2-vae-q8_0.ttf next to it
 
 # --------------------------------------------------------------------------- #
 # Conversations (WS /v1/audio/conversation, server/converse.py): speech in, an LLM, speech out, in one connection.
@@ -621,7 +660,8 @@ footprints:
   voxcpm2: {vram_gb: 9.5, ram_gb: 16.5}     # measured 2026-11-21: RAM peaks while loading, ~9 GB after
   voxcpm-0.5b: {vram_gb: 2.5, ram_gb: 2.5}   # a guess until measured
   voxcpm1.5: {vram_gb: 3.5, ram_gb: 3.0}     # a guess until measured
-  voxcpm2-gguf: {vram_gb: 6.5, ram_gb: 4.0}  # 6.0 GB VRAM peak measured 2026-11-22 (Q8_0 base LM, 4k context); RAM a guess
+  voxcpm2-gguf: {vram_gb: 6.5, ram_gb: 4.0}
+  voxcpm2-ttf: {vram_gb: 4.0, ram_gb: 3.0}   # ~3.9 GB VRAM measured with the CLI 2026-11-22; RAM a guess  # 6.0 GB VRAM peak measured 2026-11-22 (Q8_0 base LM, 4k context); RAM a guess
   lavasr: {vram_gb: 0.4, ram_gb: 1.1}
   moonshine-medium: {vram_gb: 0, ram_gb: 1.5}
   moonshine-small: {vram_gb: 0, ram_gb: 1.0}
