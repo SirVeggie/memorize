@@ -520,7 +520,7 @@ tts:
         TORCHINDUCTOR_CACHE_DIR: .inductor-cache
         TORCHINDUCTOR_AUTOGRAD_CACHE: "1"
     voxcpm2-gguf:
-      description: VoxCPM2 as GGUF on llama.cpp-omni (GPU, ~4 GB, no PyTorch, loads in seconds). Native streaming, 48 kHz, voice design and cloning like voxcpm2. No LoRAs or continuous voice; each styled piece starts fresh.
+      description: VoxCPM2 as GGUF on llama.cpp-omni (GPU, ~6 GB, no PyTorch, loads in seconds). Native streaming, 48 kHz, voice design and cloning like voxcpm2. No LoRAs or continuous voice; each styled piece starts fresh.
       aliases: [vox-gguf]
       streaming: native
       features:
@@ -621,7 +621,7 @@ footprints:
   voxcpm2: {vram_gb: 9.5, ram_gb: 16.5}     # measured 2026-11-21: RAM peaks while loading, ~9 GB after
   voxcpm-0.5b: {vram_gb: 2.5, ram_gb: 2.5}   # a guess until measured
   voxcpm1.5: {vram_gb: 3.5, ram_gb: 3.0}     # a guess until measured
-  voxcpm2-gguf: {vram_gb: 4.5, ram_gb: 4.0}  # a guess until measured
+  voxcpm2-gguf: {vram_gb: 6.5, ram_gb: 4.0}  # 6.0 GB VRAM peak measured 2026-11-22 (Q8_0 base LM, 4k context); RAM a guess
   lavasr: {vram_gb: 0.4, ram_gb: 1.1}
   moonshine-medium: {vram_gb: 0, ram_gb: 1.5}
   moonshine-small: {vram_gb: 0, ram_gb: 1.0}
