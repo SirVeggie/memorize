@@ -150,6 +150,23 @@ async def unload(request: Request, category: str | None = None) -> dict:
     return health()
 
 
+SERVER: uvicorn.Server | None = None
+RESTART = False
+
+
+@app.post("/admin/restart")
+def restart(request: Request) -> dict:
+    """Restart Memorize in place: a graceful shutdown, then serve() execs itself again (same PID, so whatever runs
+    it keeps tracking it). Workers that outlive Memorize are adopted again at start."""
+    global RESTART
+    p = auth.require_admin(request, "models", "all")
+    log(f"restart requested by the {p.who}")
+    RESTART = True
+    if SERVER is not None:
+        SERVER.should_exit = True
+    return {"ok": True}
+
+
 class RedactToken(logging.Filter):
     """Uvicorn logs WebSocket URLs, which carry the API key as ?token= (or the web UI's ?session=); keep it out of
     the log."""
@@ -170,14 +187,18 @@ def set_password() -> None:
 
 
 def serve() -> None:
+    global SERVER
     logging.getLogger("uvicorn.error").addFilter(RedactToken())
     host, _, port = str(RAW_CONFIG.get("listen", "0.0.0.0:6366")).rpartition(":")
-    server = uvicorn.Server(uvicorn.Config(app, host=os.environ.get("MEMORIZE_HOST", host or "0.0.0.0"),
+    server = SERVER = uvicorn.Server(uvicorn.Config(app, host=os.environ.get("MEMORIZE_HOST", host or "0.0.0.0"),
                                           port=int(os.environ.get("MEMORIZE_PORT", port or 6366)),
                                           log_level="info", access_log=False))
     if not auth.LOGIN.has_password:
         log(f"no web UI password yet: open http://localhost:{port or 6366}/ui on this machine to set one")
     asyncio.run(server.serve())
+    if RESTART:
+        log("restarting")
+        os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
 if __name__ == "__main__":

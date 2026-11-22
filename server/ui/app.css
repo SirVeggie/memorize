@@ -71,6 +71,7 @@ button{font:inherit;color:inherit}
 
 .tip-dot{display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;border-radius:50%;font-size:9px;font-weight:700;color:var(--muted);background:rgba(255,255,255,.07);cursor:help}
 .tooltip{max-width:320px;padding:9px 11px;border-radius:10px;background:rgba(34,34,39,.97);border:1px solid var(--border-strong);box-shadow:0 10px 30px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.06);font-size:12px;line-height:1.5;color:#d2d2d8}
+.tooltip.floating{position:fixed;z-index:20;padding:5px 9px;border-radius:8px;pointer-events:none;white-space:nowrap}
 .menu-title{font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
 
 .notice{display:flex;gap:8px;padding:8px 10px;border-radius:9px;font-size:12px;line-height:1.4}

@@ -62,7 +62,7 @@
   // ---------------------------------------------------------------- login
   async function showAuth() {
     stopPolling();
-    $("app").hidden = true; $("tabs").hidden = true; $("meter").hidden = true; $("conn").hidden = true; $("logout").hidden = true;
+    $("app").hidden = true; $("tabs").hidden = true; $("meter").hidden = true; $("conn").hidden = true; $("restart").hidden = true; $("logout").hidden = true;
     let st = { has_password: true, can_setup: false };
     try { st = await api("/auth/state"); } catch {}
     const box = $("auth");
@@ -102,6 +102,30 @@
   }
 
   $("logout").onclick = async () => { try { await api("/auth/logout", {}); } catch {} keepSession(""); showAuth(); };
+  $("restart").onclick = async () => {
+    const b = $("restart");
+    try { await api("/admin/restart", {}); } catch (e) { fail(e); return; }
+    b.disabled = true; toast("Restarting…");
+    await new Promise((r) => setTimeout(r, 1000));
+    for (let i = 0; i < 60; i++) {  // up to a minute for the server to answer again
+      try { await api("/admin/status"); toast("Server restarted"); break; } catch (e) { if (e.message === "401") break; }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    b.disabled = false; refresh();
+  };
+
+  // Hover tooltips for icon buttons: data-tip on the element.
+  const tip = document.createElement("div");
+  tip.className = "tooltip floating"; tip.hidden = true; document.body.append(tip);
+  document.addEventListener("mouseover", (e) => {
+    const el = e.target.closest?.("[data-tip]");
+    if (!el) { tip.hidden = true; return; }
+    tip.textContent = el.dataset.tip; tip.hidden = false;
+    const r = el.getBoundingClientRect(), w = tip.offsetWidth;
+    tip.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2)) + "px";
+    tip.style.top = r.bottom + 6 + "px";
+  });
+  document.addEventListener("click", () => { tip.hidden = true; });
 
   // ---------------------------------------------------------------- tabs
   let tab = "overview";
@@ -559,7 +583,7 @@
   }
   function stopPolling() { clearInterval(timer); clearInterval(keyTimer); }
   function start() {
-    $("auth").hidden = true; $("app").hidden = false; $("tabs").hidden = false; $("meter").hidden = false; $("conn").hidden = false; $("logout").hidden = false;
+    $("auth").hidden = true; $("app").hidden = false; $("tabs").hidden = false; $("meter").hidden = false; $("conn").hidden = false; $("restart").hidden = false; $("logout").hidden = false;
     setTab(location.hash.slice(1));
     refresh();
     stopPolling();
