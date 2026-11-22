@@ -33,6 +33,7 @@ from core import ALL_CATEGORIES, DECISION, EMBED, LLM, RAW_CONFIG, STT, TTS, log
 
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
+    await core.adopt_workers()
     tasks = [asyncio.create_task(t()) for t in (core.idle_reaper, core.preload, core.keep_warm, core.monitor)]
     try:
         yield
@@ -40,8 +41,7 @@ async def lifespan(_: FastAPI):
         for t in tasks:
             t.cancel()
         core.WARMER.stop()
-        for cat in ALL_CATEGORIES:
-            await cat.unload("server shutting down")
+        await core.leave_workers("server shutting down")
         core.SCHED.checkpoint()
         auth.KEYS.save_if_dirty()
         core.save_stats()

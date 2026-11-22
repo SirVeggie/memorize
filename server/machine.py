@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import re
 import shutil
@@ -125,8 +126,119 @@ def spawn(cmd: list[str], cwd: Any, env: dict[str, str], priority: str = "normal
     return subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True, preexec_fn=_child_setup(nice), **popen)
 
 
-def stop(proc: subprocess.Popen, force: bool = False) -> None:
+# --------------------------------------------------------------------------- #
+# Workers that outlive Memorize: each one a transient systemd user service, started by the user's systemd rather
+# than by Memorize, so a Memorize restart (or a stop of the service running it) leaves it running, to be adopted again.
+# worker_guard.py runs in it, and stops the worker once Memorize has been gone for a while.
+# --------------------------------------------------------------------------- #
+GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker_guard.py")
+
+
+class Service:
+    """A worker in its systemd service, in place of spawn()'s Popen: pid (the guard's; the worker is its child),
+    poll(), wait() and returncode."""
+
+    def __init__(self, unit: str, pid: int) -> None:
+        self.unit = unit
+        self.pid = pid
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is None and not _pid_alive(self.pid):
+            status = unit_info(self.unit).get("ExecMainStatus", "")  # gone once collected
+            self.returncode = int(status) if status.lstrip("-").isdigit() else -1
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic() > deadline:
+                raise subprocess.TimeoutExpired(self.unit, timeout or 0)
+            time.sleep(0.1)
+        return self.returncode  # type: ignore[return-value]
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def _systemctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=10)
+
+
+def unit_info(unit: str) -> dict[str, str]:
+    """ActiveState, MainPID and ExecMainStatus of a unit; empty if systemctl can't be asked."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        out = _systemctl("show", "-p", "ActiveState", "-p", "MainPID", "-p", "ExecMainStatus", unit).stdout
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return {}
+
+
+def find_service(unit: str) -> Service | None:
+    """The running service `unit`, to adopt after a restart."""
+    info = unit_info(unit)
+    pid = int(info.get("MainPID") or 0)
+    if info.get("ActiveState") != "active" or not pid:
+        return None
+    return Service(unit, pid)
+
+
+def unit_name(unit: str) -> str:
+    return "memorize-" + re.sub(r"[^\w.-]", "-", unit) + ".service"
+
+
+def spawn_service(cmd: list[str], cwd: Any, env: dict[str, str], unit: str, files: str, heartbeat: str,
+                  grace: float, priority: str = "normal", ram_max: int = 0) -> Service:
+    """Start a worker as the systemd user service memorize-<unit>.service, with the same limits as spawn()'s scope.
+    Its output goes to <files>.log (core tails it into Memorize's), its command and environment to <files>.json."""
+    name = unit_name(unit)
+    with open(files + ".json", "w", encoding="utf-8") as f:
+        json.dump({"cmd": cmd, "cwd": str(cwd), "env": env, "heartbeat": heartbeat, "grace": grace}, f)
+    os.chmod(files + ".json", 0o600)  # the environment may hold keys
+    nice = PRIORITIES.get(priority, PRIORITIES["normal"])[0]
+    props = [f"OOMScoreAdjust={OOM_SCORE_ADJ}", "TimeoutStopSec=10",
+             f"StandardOutput=append:{files}.log", f"StandardError=append:{files}.log"]
+    if nice:
+        props.append(f"Nice={nice}")
+    if ram_max:
+        props += [f"MemoryMax={ram_max}", f"MemorySwapMax={ram_max // 4}"]
+    run = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--service-type=exec", f"--unit={name}",
+                          f"--working-directory={cwd}", *(a for p in props for a in ("-p", p)),
+                          "--", sys.executable, GUARD, files + ".json"], capture_output=True, text=True, timeout=30)
+    if run.returncode != 0:
+        raise RuntimeError(f"systemd-run failed: {run.stderr.strip() or run.returncode}")
+    pid = int(unit_info(name).get("MainPID") or 0)
+    if not pid:
+        raise RuntimeError(f"{name} exited at once (see {files}.log)")
+    return Service(name, pid)
+
+
+async def tail(path: str, from_end: bool = False) -> None:
+    """Copy a worker's log file into Memorize's output as it grows, as a worker spawn()ed directly writes there
+    itself. Runs until cancelled."""
+    pos = os.path.getsize(path) if from_end and os.path.exists(path) else 0
+    while True:
+        with contextlib.suppress(OSError):
+            with open(path, "rb") as f:
+                f.seek(pos)
+                data = f.read()
+            if data:
+                pos += len(data)
+                sys.stdout.buffer.write(data)
+                sys.stdout.flush()
+        await asyncio.sleep(0.25)
+
+
+def stop(proc: subprocess.Popen | Service, force: bool = False) -> None:
     """Ask a worker to exit (force: kill it), with its children on Linux."""
+    if isinstance(proc, Service):  # every process in the unit
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _systemctl("kill", f"--signal={'SIGKILL' if force else 'SIGTERM'}", proc.unit)
+        return
     if sys.platform == "win32":
         (proc.kill if force else proc.terminate)()
         return

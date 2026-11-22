@@ -81,6 +81,12 @@ keepWarm:
   enabled: true
   duration: 30      # seconds after the last activity to keep going
 
+# Linux with a systemd user session: workers run as their own services and stay loaded over a Memorize restart (the
+# next start adopts them if their config and code are unchanged). Without Memorize, each stops after `grace` seconds.
+keepWorkers:
+  enabled: true
+  grace: 300
+
 # Post processors: workers that TTS audio can be streamed through (a model's "post" setting).
 # Each stays loaded next to the current TTS model. They provide WS /process?rate=<input rate>.
 post:

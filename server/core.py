@@ -11,6 +11,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import hashlib
 import json
 import os
 import socket
@@ -131,12 +132,28 @@ class ModelConfig:
 STREAMING_MODES = ("sentence", "native")
 
 
+def fingerprint(cfg: ModelConfig) -> str:
+    """What a worker was started from: its config, and the size and time of the files its command names (for a Python
+    script, every .py file beside it). A worker left from the last run is adopted only if this still matches, so a
+    changed config or worker code loads afresh."""
+    h = hashlib.sha256(json.dumps([cfg.cmd, str(cfg.cwd), cfg.env, cfg.health, cfg.cpu_priority, cfg.ram_max]).encode())
+    for part in cfg.cmd:
+        f = Path(part) if Path(part).is_absolute() else cfg.cwd / part
+        with contextlib.suppress(OSError):
+            if f.is_file():
+                for g in sorted(f.parent.glob("*.py")) if f.suffix == ".py" else [f]:
+                    st = g.stat()
+                    h.update(f"{g}:{st.st_size}:{st.st_mtime_ns}".encode())
+    return h.hexdigest()[:16]
+
+
 class Worker:
-    def __init__(self, cfg: ModelConfig) -> None:
+    def __init__(self, cfg: ModelConfig, port: int | None = None) -> None:
         self.cfg = cfg
         self.name = cfg.name
-        self.port = free_port()
-        self.proc: subprocess.Popen | None = None
+        self.port = port or free_port()
+        self.proc: subprocess.Popen | machine.Service | None = None
+        self.tail: asyncio.Task | None = None  # copies a service's log into ours (machine.tail)
         self.inflight = 0
         self.idle = asyncio.Event()
         self.idle.set()
@@ -165,9 +182,18 @@ class Worker:
             cmd[0] = os.path.abspath(cfg.cwd / exe)
         log(f"starting {cfg.category}:{self.name} on port {self.port}")
         started = time.monotonic()
-        self.proc = machine.spawn(cmd, cfg.cwd, env, priority=cfg.cpu_priority, ram_max=cfg.ram_max,
-                                  unit=f"{self.name}-{self.port}")
         try:
+            if keep_workers():
+                files = self.files
+                with contextlib.suppress(OSError):
+                    os.remove(files + ".log")
+                self.proc = await asyncio.to_thread(
+                    machine.spawn_service, cmd, cfg.cwd, env, f"{self.name}-{self.port}", files, str(HEARTBEAT),
+                    KEEP_GRACE, cfg.cpu_priority, cfg.ram_max)
+                self.tail = asyncio.create_task(machine.tail(files + ".log"))
+            else:
+                self.proc = machine.spawn(cmd, cfg.cwd, env, priority=cfg.cpu_priority, ram_max=cfg.ram_max,
+                                          unit=f"{self.name}-{self.port}")
             deadline = started + cfg.start_timeout
             while time.monotonic() < deadline:
                 if self.proc.poll() is not None:
@@ -202,6 +228,29 @@ class Worker:
             except subprocess.TimeoutExpired:
                 machine.stop(proc, force=True)
                 await asyncio.to_thread(proc.wait)
+        await self.forget(isinstance(proc, machine.Service))
+
+    @property
+    def unit(self) -> str:
+        return machine.unit_name(f"{self.name}-{self.port}")
+
+    @property
+    def files(self) -> str:
+        """Where a service worker's log and spec go: <files>.log and <files>.json."""
+        return str(WORKER_FILES / self.unit.removesuffix(".service"))
+
+    async def forget(self, service: bool) -> None:
+        """After it stopped: its last output, then its files and its place in workers.json."""
+        if self.tail is not None:
+            await asyncio.sleep(0.3)
+            self.tail.cancel()
+            self.tail = None
+        if service:
+            for ext in (".log", ".json"):
+                with contextlib.suppress(OSError):
+                    os.remove(self.files + ext)
+        if KEPT.pop(self.unit, None) is not None:
+            save_kept()
 
 
 class Category:
@@ -265,6 +314,8 @@ class Category:
             finally:
                 self.loading = None
             self.load_error.pop(name, None)
+            if isinstance(worker.proc, machine.Service):
+                keep(self, worker)
             SCHED.loaded(name, worker.load_s)
             stats(name)["loads"] += 1
             stats(name)["load_s"] = round(worker.load_s, 1)
@@ -972,12 +1023,115 @@ async def reclaim(r: reserve.Reservation, why: str, force: bool = False) -> None
 async def idle_reaper() -> None:
     while True:
         await asyncio.sleep(10)
+        with contextlib.suppress(OSError):
+            heartbeat()  # tells the workers' guards Memorize is still here
         for cat in ALL_CATEGORIES:
             w = cat.current
             if w and w.ttl > 0 and w.inflight == 0 and time.monotonic() - w.last_used > w.ttl:
                 log(f"{w.name} idle for {w.ttl:.0f}s, unloading")
                 SCHED.log("unloaded", w.name, f"idle for {w.ttl / 60:.0f} min")
                 await cat.unload(f"idle for {w.ttl:.0f}s")
+
+
+# --------------------------------------------------------------------------- #
+# Workers that survive a restart (Linux with a systemd user session): each runs as its own systemd service
+# (machine.spawn_service), so restarting Memorize leaves it loaded. workers.json lists them; at start Memorize adopts
+# the ones that still match their config and answer, and stops the rest. A worker whose Memorize is gone for good
+# stops by itself after `grace` seconds without a heartbeat, so nothing orphaned holds VRAM for long.
+# --------------------------------------------------------------------------- #
+_keep_cfg = RAW_CONFIG.get("keepWorkers") or {}
+KEEP_ENABLED = bool(_keep_cfg.get("enabled", True))
+KEEP_GRACE = float(_keep_cfg.get("grace", 300))
+WORKER_FILES = STATE / "workers"
+HEARTBEAT = WORKER_FILES / "heartbeat"
+KEPT: dict[str, dict[str, Any]] = {}  # unit -> {slot, model, port, pid, fingerprint, started, load_s}
+
+
+def keep_workers() -> bool:
+    return KEEP_ENABLED and machine.scopes_available()
+
+
+def heartbeat() -> None:
+    WORKER_FILES.mkdir(parents=True, exist_ok=True)
+    HEARTBEAT.touch()
+
+
+def save_kept() -> None:
+    SCHED._write("workers.json", KEPT)
+
+
+def keep(cat: Category, w: Worker) -> None:
+    KEPT[w.unit] = {"slot": cat.name, "model": w.name, "port": w.port, "pid": w.proc.pid if w.proc else 0,
+                    "fingerprint": fingerprint(w.cfg), "started": time.time(), "load_s": round(w.load_s, 1)}
+    save_kept()
+
+
+async def adopt_workers() -> None:
+    """At start: take over the workers the last run left running, when they still match their config and answer."""
+    heartbeat()
+    try:
+        saved = json.loads((STATE / "workers.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    slots = {c.name: c for c in ALL_CATEGORIES}
+    for unit, k in saved.items():
+        cat = slots.get(k.get("slot", ""))
+        cfg = cat.models.get(k.get("model", "")) if cat else None
+        svc = await asyncio.to_thread(machine.find_service, unit)
+        why = ("it is gone" if svc is None
+               else "its model is no longer configured" if cat is None or cfg is None
+               else "keepWorkers is off" if not keep_workers()
+               else "its config or code changed" if fingerprint(cfg) != k.get("fingerprint")
+               else "its slot is taken" if cat.current is not None
+               else "")
+        if not why:
+            assert cat is not None and cfg is not None and svc is not None
+            w = Worker(cfg, port=int(k["port"]))
+            try:
+                if (await client.get(w.base + cfg.health, timeout=5)).status_code != 200:
+                    why = "it isn't healthy"
+            except httpx.HTTPError:
+                why = "it doesn't answer"
+        if why:
+            log(f"not adopting {k.get('model')} from the last run: {why}")
+            if svc is not None:
+                machine.stop(svc)
+                try:
+                    await asyncio.to_thread(svc.wait, 10)
+                except subprocess.TimeoutExpired:
+                    machine.stop(svc, force=True)
+            for ext in (".log", ".json"):
+                with contextlib.suppress(OSError):
+                    os.remove(WORKER_FILES / (unit.removesuffix(".service") + ext))
+            continue
+        now = time.monotonic()
+        w.proc = svc
+        w.started_at = now - max(0.0, time.time() - float(k.get("started", time.time())))
+        w.load_s = float(k.get("load_s", 0))
+        w.tail = asyncio.create_task(machine.tail(w.files + ".log", from_end=True))
+        cat.current = w
+        KEPT[unit] = {**k, "pid": svc.pid}
+        SCHED.loaded(w.name, 0)
+        SCHED.touch(w.name)
+        log(f"adopted {cat.name}:{w.name} from the last run (port {w.port}, pid {svc.pid})")
+        SCHED.log("adopted", w.name, "left running by the last run")
+    save_kept()
+
+
+async def leave_workers(why: str) -> None:
+    """At shutdown: unload the workers that can't outlive Memorize, leave the others for the next start."""
+    left = []
+    for cat in ALL_CATEGORIES:
+        w = cat.current
+        if w is not None and isinstance(w.proc, machine.Service) and w.alive() and not w.error:
+            if w.tail is not None:
+                w.tail.cancel()
+            left.append(w.name)
+        else:
+            await cat.unload(why)
+    if left:
+        log(f"leaving {', '.join(left)} running for the next start (they stop by themselves after {KEEP_GRACE:.0f}s"
+            " without Memorize)")
 
 
 async def preload() -> None:

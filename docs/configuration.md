@@ -117,13 +117,26 @@ being warmed has all its members' files read at once, so each load finds them in
 SATA SSD, a 5.6 GB GGUF takes ~11 s. It's skipped when the RAM to cache them isn't free beyond the reserve.
 
 On Linux, each worker starts with `oom_score_adj` 300, so if RAM still runs out the kernel stops a worker (reloaded on
-its next request) before the desktop. With a systemd user session each worker also runs in its own scope,
-`memorize-<model>-<port>.scope`, capped at `worker_ram_max_gb` (12 GB; a model's `ramMax` overrides it) plus a quarter
+its next request) before the desktop. With a systemd user session each worker also runs in its own unit,
+`memorize-<model>-<port>.service` (a `.scope` with `keepWorkers` off), capped at `worker_ram_max_gb` (12 GB; a model's `ramMax` overrides it) plus a quarter
 of that in swap; past it the kernel stops that worker rather than the system swapping. Its own scope also means
 systemd-oomd, under memory pressure, stops that one worker, not the service that runs Memorize (Keeper here, with
 Scribe in it). Memory-mapped model files don't count against the cap the same way (the kernel drops them first).
 `cpuPriority: low` (or `idle`) runs a worker below normal CPU priority (Linux nice 10 / 19, set absolutely; Windows
 below-normal / idle class), e.g. CPU embeddings, whose bulk runs take every core.
+
+### Workers that survive a restart
+
+With a systemd user session (`keepWorkers.enabled`, on by default), the user's systemd starts each worker as a
+transient service rather than Memorize starting it as a child, so restarting Memorize (or stopping the Keeper process
+that runs it) leaves the loaded models in memory. `state/workers.json` lists them with their port, pid and a
+fingerprint of their config and code (the model's settings, and the size and time of the files its `cmd` names: for
+a Python script, every `.py` beside it). At start Memorize adopts each one whose fingerprint still matches and that
+answers its health check, and stops the rest; an adopted worker keeps its ttl from the moment of adoption. In the
+service `server/worker_guard.py` runs the worker and watches `state/workers/heartbeat`, which Memorize touches every
+10 s: once it's older than `keepWorkers.grace` (300 s), the guard stops the worker, so a Memorize that is gone for
+good doesn't leave VRAM held. A worker's output goes to `state/workers/<unit>.log`, which Memorize copies into its own.
+`POST /unload` and idle ttl still stop workers as before. `systemctl --user list-units 'memorize-*'` shows them.
 
 ## LLMs
 
