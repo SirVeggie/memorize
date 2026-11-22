@@ -55,7 +55,8 @@ def new_stats() -> dict[str, Any]:
     return {"requests": 0, "errors": 0, "tokens_in": 0, "tokens_out": 0, "audio_s": 0.0, "models": {}, "days": {}}
 
 
-ADMIN_LEVELS = {"stats": ("none", "included", "all"), "models": ("none", "included", "all"), "keys": ("none", "read", "write")}
+ADMIN_LEVELS = {"stats": ("none", "included", "all"), "models": ("none", "included", "all"), "keys": ("none", "read", "write"),
+                "vram": ("none", "low", "high", "max")}  # vram: the highest priority a VRAM reservation may have (reserve.py)
 NO_ADMIN = {area: levels[0] for area, levels in ADMIN_LEVELS.items()}
 FULL_ADMIN = {area: levels[-1] for area, levels in ADMIN_LEVELS.items()}
 

@@ -55,11 +55,13 @@ realtime-voice (90) > a big-LLM set (70) > image-processing (50); models in no s
 - `live` while speech runs: a stream open on one of its `live` models, or a request to one in the last 60 s. A live
   set's models are protected, so for example a large LLM is refused during a conversation.
 - `active` when any member was used in the last 5 minutes: only a higher priority may evict its models.
-- `pinned` from the web UI (Pin / Release): active until released, and its models load right away.
+- `pinned` from the web UI (Pin / Release): active until released, and its models load right away (each role's
+  first alternative, or what's already loaded for it).
 - `idle` otherwise: its models are the first to go.
 
-`warm` lists models whose requests load the rest of the set in the background, into free or idle room only
-(speech input warms realtime-voice's LLM and TTS). A set may raise its own `vram_ceiling_gb` (large-llm: 23 GB,
+`warm` lists models whose requests load the rest of the set in the background, into free or idle room only.
+realtime-voice has none, since STT is used for much besides conversations: pin it to load gemma-12b-voice and voxcpm2
+with the STT model. A set may raise its own `vram_ceiling_gb` (large-llm: 23 GB,
 since one big model alone on the card runs fine; Windows' 19.5 GB limit is about many processes sharing it).
 
 Footprints are learned: the peak VRAM and private RAM each model used while loaded, saved in `state/footprints.json`,
@@ -70,18 +72,34 @@ learned footprint, e.g. one measured while the model leaked. When something outs
 Likewise when available RAM drops below `ram_low_gb` (3 GB): idle models are unloaded, the biggest RAM users first,
 before the system has to swap.
 
-A program that needs VRAM at a moment it can name can reserve it: `POST /admin/vram/reserve {"gb"}` (admin `models:
-all`) unloads models until that much of the card is free, idle and low-priority ones first and ones in use if they
-must, and keeps loads short of it until `{"gb": 0}` lifts it. Sunshine uses it through `tools/sunshine-prep.sh`, so
-starting a stream on a full card stops a model rather than the stream failing for want of encoder memory. In
-`~/.config/sunshine/sunshine.conf`:
+### VRAM reservations
+
+A program on this machine that needs VRAM at a moment it can name (Sunshine starting a stream, a game, another model
+server) can reserve it: `POST /admin/vram/reserve` (see [the API](api.md#vram-reservations)). Its key's `vram` admin
+level caps its priority: `low` (40) and `high` (80), set in `budget.reserve_priority` against the sets' priorities,
+and `max`, which outranks every set. Memorize takes the room from under the ceiling:
+
+- If it isn't free, the reservation unloads what its priority outranks: idle models, models of lower-priority sets and
+  lower reservations, never a live set or a model with requests in flight. `max` takes whatever it must, in-flight
+  requests included. If that can't free enough, it's refused (409) and nothing is unloaded.
+- While it's held, loads leave its room free, and the room shrinks by what its program (`pid`, with its children)
+  takes on the card, so its VRAM isn't counted twice. It ends when the program exits, when it's lifted (`gb: 0`), or
+  when it's taken back. It's kept across Memorize restarts.
+- A load of a higher priority can take it back like an idle model: first its `release` method (a POST to a local URL,
+  a command, a signal to its pid, or `drop`: the reservation just ends), then, if the program hasn't let go within
+  `grace_s`, its `kill` method, and SIGKILL if a signal didn't stop it. Below `max` both methods are required.
+- **Release** and **Kill** on the Overview tab do the same by hand.
+
+Sunshine reserves 1.5 GB at `max` through `tools/sunshine-prep.sh`, so starting a stream on a full card unloads a
+model rather than the stream failing for want of encoder memory. In `~/.config/sunshine/sunshine.conf`:
 
 ```ini
 global_prep_cmd = [{"do":"/path/to/memorize/tools/sunshine-prep.sh 1.5","undo":"/path/to/memorize/tools/sunshine-prep.sh 0"}]
 ```
 
-The script reads its key from `state/sunshine.key` (make one in the web UI with admin models: all and no models). The
-reserve lasts while the Sunshine app runs (a client that disconnects and resumes keeps it), until the app is quit.
+The script reads its key from `state/sunshine.key` (a key with admin vram: max and no models). The reservation lasts
+while the Sunshine app runs (a client that disconnects and resumes needs the room again) until the app is quit; its
+release drops it and its kill stops Sunshine.
 
 A model that waits for another one's load (loads go one at a time) has its GGUF files read ahead meanwhile, and a set
 being warmed has all its members' files read at once, so each load finds them in the OS file cache: read cold from a

@@ -551,21 +551,22 @@ budget:
   active_window: 300      # a set used in the last 5 minutes is "active": only a higher priority may evict its models
   live_grace: 60          # a live set stays live this long after its last request (and while any stream is open)
   default_priority: 30    # models in no set
+  reserve_priority: {low: 40, high: 80}   # VRAM reservations by their key's vram level (max outranks every set)
 
 # Sets: models that work together. members: one entry per role, with alternatives separated by "|" (patterns like
 # qwen3.8-* allowed); a trailing "?" marks a role that's optional (never loaded in advance).
 # warm: requests for these models load the set's other members in the background (into free or idle room only).
-# A set can be pinned from the web UI: it then counts as active until released.
+# realtime-voice has none (STT has many other uses): pin it from the web UI instead, which loads each role's first
+# alternative and keeps the set active until released.
 sets:
   realtime-voice:   # local.yaml redefines it with an LLM role, e.g. - small-llm-a | small-llm-b
     description: Talking to an assistant - speech in, a small LLM, speech out
     priority: 90
     live: [qwen-asr-0.6b, moonshine-*, zonos3-*, kokoro*, voxcpm2]   # speech in or out makes it live
     on_full: fallback
-    warm: [moonshine-medium, moonshine-small, qwen-asr-0.6b]   # speech input starts a conversation
     members:
       - qwen-asr-0.6b | moonshine-medium | moonshine-small
-      - zonos3-mini | kokoro | kokoro-clean | voxcpm2 | zonos3-mini-cpu | kokoro-cpu
+      - voxcpm2 | zonos3-mini | kokoro | kokoro-clean | zonos3-mini-cpu | kokoro-cpu
 
 # Footprints to assume until a model has been measured (state/footprints.json then takes over). Measured on the 3090.
 footprints:

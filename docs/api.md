@@ -31,13 +31,37 @@ models the key may use (post processors count with any TTS access).
 | Area | Levels | Allows |
 |---|---|---|
 | `stats` | none / included / all | `GET /admin/status`, `GET /running`. With included: only those models, their requests (other keys' names hidden), decisions and sets. |
-| `models` | none / included / all | `POST /admin/load {"model", "ttl"}` (in the background through the scheduler; `ttl` in seconds, 0 = never), `POST /admin/unload {"model"}`, `POST /admin/ttl {"model", "ttl"}`, `POST /unload`. `POST /admin/sets {"name", "active"}` and `POST /admin/vram/reserve {"gb"}` (keep that much VRAM free for another program, unloading models; 0 lifts it) need all. |
+| `models` | none / included / all | `POST /admin/load {"model", "ttl"}` (in the background through the scheduler; `ttl` in seconds, 0 = never), `POST /admin/unload {"model"}`, `POST /admin/ttl {"model", "ttl"}`, `POST /unload`. `POST /admin/sets {"name", "active"}` needs all. |
 | `keys` | none / read / write | read: `GET /admin/keys`, `DELETE /admin/keys/{id}`. write: also `POST /admin/keys {"name", "access", "admin"}`, `POST /admin/keys/{id}` (changes, or `"reset_stats": true`) and changing the password. |
+| `vram` | none / low / high / max | The highest priority its VRAM reservations may have (below). |
 
 `access` maps groups to model lists: `{"llm": ["*"], "tts": ["kokoro"]}`; `admin` maps areas to levels:
 `{"stats": "included", "models": "none", "keys": "read"}` (`true` = all of it). A key can only give out what it has
 itself: a key it creates or changes gets no models and no admin levels beyond its own, and it can't change or delete a
 key that has more access than it does. The web UI can do anything.
+
+### VRAM reservations
+
+For programs on this machine (called directly, not through a proxy) that need room on the card; how they're
+scheduled is in [configuration](configuration.md#vram-reservations).
+
+```json
+POST /admin/vram/reserve
+{"name": "sunshine", "gb": 1.5, "priority": "max", "pid": 1234,
+ "release": {"drop": true}, "kill": {"signal": "TERM"}, "grace_s": 5}
+```
+
+- `priority`: `low`, `high` or `max`, at most the key's `vram` level (the default).
+- `pid`: the program using the room. Optional; with it the room shrinks as it grows on the card, and the reservation
+  ends when it exits.
+- `release` (graceful) and `kill` (forced), how Memorize takes it back, required below `max`: `{"url": "http://127.0.0.1:…"}`
+  (a POST with `{"name", "action", "reason"}`), `{"command": ["prog", "arg"]}`, `{"signal": "TERM"}` (to `pid`), or,
+  for release only, `{"drop": true}`. A release is done when the reservation is lifted, the program exits or gives back
+  what it took; otherwise `kill` follows after `grace_s` (default 15, at most 120).
+- The same `name` replaces the reservation; `"gb": 0` lifts it. 409 when that much can't be freed at that priority.
+
+`POST /admin/vram/release {"name", "force"}` takes one back (force: straight to kill). Reservations show in
+`GET /admin/status` under `scheduler.reservations`, and their room as `scheduler.budget.reserved`.
 
 ## LLMs (`/llm/v1`)
 

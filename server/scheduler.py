@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable
 from cmdline import PLATFORM, for_platform
 
 GB = 2**30
+MAX_PRIORITY = 1_000_000  # a "max" VRAM reservation: above every set
 
 
 @dataclass
@@ -34,6 +35,7 @@ class Unit:
     ram: int
     inflight: int
     evict: Callable[[str], Awaitable[None]]  # takes the reason, for the log
+    external: int | None = None  # a VRAM reservation (core.RESERVE) with this priority, not a model
 
 
 @dataclass
@@ -75,7 +77,11 @@ class Scheduler:
         # Below this much available RAM, idle models are unloaded (core.monitor), before the system starts to swap
         self.ram_low = int(float(b.get("ram_low_gb", self.ram_reserve / GB / 2)) * GB)
         self.margin = int(float(b.get("margin_gb", 0.3)) * GB)
-        self.cap: int | None = None  # card use loads stop at while VRAM is reserved for another program (core.reserve_vram)
+        # VRAM reservations' priorities by their key's level (max outranks everything and is never taken back), and the
+        # room they keep now (set by core.measure_units), which loads leave free
+        levels = b.get("reserve_priority") or {}
+        self.reserve_priority = {"low": int(levels.get("low", 40)), "high": int(levels.get("high", 80)), "max": MAX_PRIORITY}
+        self.reserved = 0
         self.active_window = float(b.get("active_window", 300))
         self.live_grace = float(b.get("live_grace", 60))
         self.default_priority = int(b.get("default_priority", 30))
@@ -271,8 +277,7 @@ class Scheduler:
 
     # ---- planning ----------------------------------------------------------- #
     def ceiling(self, model: str) -> int:
-        ceiling = max([s.vram_ceiling for s in self.sets_of(model) if s.vram_ceiling] or [self.vram_ceiling])
-        return ceiling if self.cap is None else min(ceiling, self.cap)
+        return max([s.vram_ceiling for s in self.sets_of(model) if s.vram_ceiling] or [self.vram_ceiling])
 
     def plan(self, model: str, slot: str, units: list[Unit], used_vram: int, free_ram: int, only_idle: bool = False) -> Plan:
         """Can `model` load into `slot` now, and what has to go first? used_vram is the card's use right now (everything
@@ -293,7 +298,7 @@ class Scheduler:
             if not allowed:
                 return Plan(False, model, need_v, need_r,
                             reason=f"{model} would replace {u.name} in {slot}, which is in use or higher priority")
-        free_v = self.ceiling(model) - used_vram + sum(u.vram for u in same_slot)
+        free_v = self.ceiling(model) - used_vram - self.reserved + sum(u.vram for u in same_slot)
         free_r = free_ram + sum(u.ram for u in same_slot)
         plan = Plan(True, model, need_v, need_r)
 
@@ -307,6 +312,12 @@ class Scheduler:
         for u in units:
             if u.slot == slot or u.name == model:
                 continue
+            if u.external is not None:  # a reservation goes only to a higher priority, and after models of its rank
+                if u.external < mine and not only_idle:
+                    candidates.append((1, u.external, 1, 0, 0, u))
+                else:
+                    blockers.append(u)
+                continue
             defend, protected = self.rank(u.name, now)
             replaces = self.same_role(model, u.name)  # e.g. another LLM for the same role: a switch, like a slot swap
             if u.inflight or (protected and not replaces):
@@ -316,11 +327,11 @@ class Scheduler:
             if only_idle and defend != -1:
                 blockers.append(u)
             elif replaces or defend < mine or defend == -1 or (defend == mine and not shares):
-                candidates.append((0 if replaces else 1, defend, -(now - self.last_used.get(u.name, 0)),
+                candidates.append((0 if replaces else 1, defend, 0, -(now - self.last_used.get(u.name, 0)),
                                    self.learned.get(u.name, {}).get("load_s", 30), u))
             else:
                 blockers.append(u)
-        for *_, u in sorted(candidates, key=lambda c: c[:4]):
+        for *_, u in sorted(candidates, key=lambda c: c[:5]):
             if fits():
                 break
             plan.evict.append(u)

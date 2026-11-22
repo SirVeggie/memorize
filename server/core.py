@@ -52,6 +52,7 @@ from cmdline import BUILTIN, apply_macros, for_platform, macro_value, split_cmd 
 import machine  # noqa: E402
 from machine import GPU, process_tree, psutil, ram_of  # noqa: E402
 from scheduler import Scheduler, Unit  # noqa: E402
+import reserve  # noqa: E402
 
 client = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10))  # to the workers
 
@@ -551,6 +552,7 @@ def group_of(name: str) -> str | None:
 # Memory scheduling (scheduler.py decides; this part measures, loads and evicts)
 # --------------------------------------------------------------------------- #
 SCHED = Scheduler(RAW_CONFIG, STATE)
+RESERVE = reserve.Reservations(STATE / "reservations.json", lambda m: log(m))
 LOAD_LOCK = asyncio.Lock()  # one load at a time: parallel loads were slow here, and it keeps measurements clean
 FALLBACK_RETRY: dict[str, float] = {}  # model -> when to try it again after running on its fallback
 BURST_RETRY: dict[str, float] = {}  # burst model -> when to try loading it again after it didn't fit
@@ -629,9 +631,12 @@ async def _read_through(f: Path, size: int) -> None:
         _prefetching.pop(f, None)
 
 
-async def measure_units(fresh: bool = True) -> tuple[list[Unit], dict[str, Any]]:
+async def measure_units(fresh: bool = True, reservations: bool = False) -> tuple[list[Unit], dict[str, Any]]:
+    """The loaded models as the scheduler sees them, and the GPU reading. Also updates the room VRAM reservations
+    keep; with reservations, they come along as units that a higher-priority load may take back."""
     gpu = await GPU.read(fresh=fresh)
     per = gpu.get("per_pid") or {}
+    SCHED.reserved = RESERVE.room(per)
     units = []
     for cat in ALL_CATEGORIES:
         w = cat.current
@@ -639,7 +644,14 @@ async def measure_units(fresh: bool = True) -> tuple[list[Unit], dict[str, Any]]
             continue
         pids = process_tree(w.proc.pid)
         units.append(Unit(w.name, cat.name, sum(per.get(p, 0) for p in pids), ram_of(pids) or 0, w.inflight, cat.unload))
+    if reservations:
+        units += [reservation_unit(r, per) for r in RESERVE.items.values() if r.state == "held"]
     return units, gpu
+
+
+def reservation_unit(r: reserve.Reservation, per: dict[int, int]) -> Unit:
+    return Unit(f"reservation {r.name}", f"reservation:{r.name}", r.frees(per), 0, 0,
+                lambda why, r=r: reclaim(r, why), external=SCHED.reserve_priority[r.level])
 
 
 def free_ram() -> int:
@@ -661,7 +673,7 @@ async def evict(units: list[Unit], why: str) -> None:
         SCHED.log("evicted", u.name, why)
         log(f"evicting {u.name} ({u.vram / scheduler.GB:.1f} GB): {why}")
         await u.evict(why)
-    expect = before - int(sum(u.vram for u in units) * 0.8)
+    expect = before - int(sum(u.vram for u in units if u.external is None) * 0.8)  # a reservation may free only room
     for _ in range(20):  # freed memory shows up a moment after the processes exit
         if ((await GPU.read(fresh=True)).get("used") or 0) <= expect:
             break
@@ -682,7 +694,7 @@ async def admit(options: list[Option], only_idle: bool = False) -> str:
     deadline = time.monotonic() + (policy.wait_s if policy is not None and on_full == "wait" else 0)
     while True:
         async with LOAD_LOCK:
-            units, gpu = await measure_units()
+            units, gpu = await measure_units(reservations=True)
             used_v, free_r = gpu.get("used") or 0, free_ram()
             reasons = []
             for requested, name, slot, load in tries:
@@ -773,6 +785,7 @@ async def monitor() -> None:
         await asyncio.sleep(3)
         ticks += 1
         try:
+            RESERVE.reap()
             units, gpu = await measure_units(fresh=True)
             for u in units:
                 SCHED.observe(u.name, u.vram, u.ram)
@@ -781,7 +794,7 @@ async def monitor() -> None:
                 auth.KEYS.save_if_dirty()
                 save_stats()
             ceiling = max([SCHED.ceiling(u.name) for u in units] or [SCHED.vram_ceiling])  # a big LLM may go higher
-            over = (gpu.get("used") or 0) - ceiling
+            over = (gpu.get("used") or 0) + SCHED.reserved - ceiling  # reservations' room counts as taken
             if over > 512 * 2**20 and not LOAD_LOCK.locked():
                 now = time.monotonic()
                 idle = sorted((u for u in units if not u.inflight and SCHED.rank(u.name, now) == (-1, False)),
@@ -822,36 +835,89 @@ async def relieve_ram(units: list[Unit]) -> None:
             await evict(chosen, f"RAM is low ({psutil.virtual_memory().available / scheduler.GB:.1f} GB available)")
 
 
-async def reserve_vram(size: int) -> list[str]:
-    """Keep `size` bytes of the card free for a program outside Memorize, e.g. Sunshine, whose encoder needs VRAM when a
-    stream starts: loads stop short of it, and loaded models are unloaded until it is free, idle and low-priority ones
-    first, ones in use if they must (a failed request is better than a stream that can't start). 0 lifts it.
-    Returns the models unloaded."""
-    if size <= 0:
-        if SCHED.cap is not None:
-            log("VRAM reserve lifted")
-        SCHED.cap = None
-        return []
+async def reserve_vram(r: reserve.Reservation) -> list[str]:
+    """Admit a VRAM reservation (replacing one of the same name): free its room under the ceiling by unloading models
+    and taking back reservations its priority outranks, or refuse it (409) and change nothing. Below max, only idle
+    models, ones of lower-priority sets and lower reservations may go, never a live set or a model with requests in
+    flight; max takes whatever it must (a failed request is better than, say, a stream that can't start).
+    Returns what was unloaded or taken back."""
+    mine = SCHED.reserve_priority[r.level]
+    top = r.level == "max"
     async with LOAD_LOCK:
-        units, gpu = await measure_units()
-        total, used = gpu.get("total") or 0, gpu.get("used") or 0
-        if not total:
-            return []
-        SCHED.cap = total - size
-        short = used - SCHED.cap
+        units, gpu = await measure_units(reservations=True)
+        per = gpu.get("per_pid") or {}
+        r.base = r.usage(per)
+        others = RESERVE.room(per, skip=r.name)
+        short = (gpu.get("used") or 0) + others + r.size - SCHED.vram_ceiling
         now = time.monotonic()
-        order = sorted((u for u in units if u.vram > 128 * 2**20),
-                       key=lambda u: (u.inflight > 0, *SCHED.rank(u.name, now), -u.vram))
+        candidates, blockers = [], []
+        for u in units:
+            if u.name == f"reservation {r.name}":
+                continue
+            if u.external is not None:
+                (candidates if u.external < mine else blockers).append((1, u.inflight > 0, u.external, -u.vram, u))
+                continue
+            defend, protected = SCHED.rank(u.name, now)
+            if top or (not u.inflight and not protected and defend < mine):
+                candidates.append((0, u.inflight > 0, defend, -u.vram, u))
+            else:
+                blockers.append((0, 0, 0, 0, u))
+        candidates.sort(key=lambda c: (c[1], c[2], c[0], c[3]))
         chosen, freed = [], 0
-        for u in order:
+        for *_, u in candidates:
             if freed >= short:
                 break
             chosen.append(u)
             freed += u.vram
-        log(f"VRAM reserve {size / scheduler.GB:.1f} GB: loads stop at {SCHED.cap / scheduler.GB:.1f} GB"
-            + (f", unloading {', '.join(u.name for u in chosen)}" if chosen else ""))
-        await evict(chosen, f"{size / scheduler.GB:.1f} GB of VRAM reserved for another program")
-        return [u.name for u in chosen]
+        if freed < short:
+            who = ", ".join(u.name for *_, u in blockers) or "nothing Memorize could unload"
+            reason = (f"{r.size / scheduler.GB:.1f} GB at priority {r.level} doesn't fit: "
+                      f"{(short - freed) / scheduler.GB:.1f} GB short. In use or higher priority: {who}")
+            SCHED.log("refused", f"reservation {r.name}", reason)
+            raise HTTPException(409, reason)
+        await evict(chosen, f"{r.size / scheduler.GB:.1f} GB of VRAM reserved for {r.name} ({r.level})")
+        RESERVE.put(r)
+    SCHED.log("reserved", f"reservation {r.name}", f"{r.size / scheduler.GB:.1f} GB, priority {r.level}")
+    log(f"VRAM reservation {r.name}: {r.size / scheduler.GB:.1f} GB at {r.level}"
+        + (f" (pid {r.pid})" if r.pid else "") + (f", unloaded {', '.join(u.name for u in chosen)}" if chosen else ""))
+    return [u.name for u in chosen]
+
+
+async def reclaim(r: reserve.Reservation, why: str, force: bool = False) -> None:
+    """Take a reservation back: its release method first, and after grace_s (or straight away with force) its kill
+    method. Done once the reservation is lifted, its program exits or gives back what it took under it."""
+    if r.state != "held":  # already on its way out: wait for that instead
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(r.gone.wait(), r.grace_s + 15)
+        return
+
+    async def done(timeout: float) -> bool:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if r.gone.is_set() or not r.alive():
+                return True
+            per = (await GPU.read(fresh=True)).get("per_pid") or {}
+            if r.pid is not None and per and r.usage(per) <= r.base:
+                return True  # it gave back what it took under the reservation (only known with per-process readings)
+            await asyncio.sleep(0.5)
+        return r.gone.is_set() or not r.alive()
+
+    if not force and r.release:
+        r.state = "releasing"
+        log(f"VRAM reservation {r.name}: asking for it back ({why})")
+        if r.release != {"drop": True}:
+            await reserve.run_method(r, r.release, "release", why, log)
+        if r.release == {"drop": True} or await done(r.grace_s):
+            RESERVE.drop(r.name, f"released ({why})")
+            return
+    if r.kill:
+        r.state = "killing"
+        log(f"VRAM reservation {r.name}: killing it ({why})")
+        await reserve.run_method(r, r.kill, "kill", why, log)
+        if r.pid is not None and not await done(10) and r.kill != {"signal": "KILL"}:
+            await reserve.run_method(r, {"signal": "KILL"}, "kill", why, log)  # it didn't stop: no more asking
+            await done(5)
+    RESERVE.drop(r.name, f"taken back ({why})" if r.kill or r.release else f"dropped ({why})")
 
 
 async def idle_reaper() -> None:

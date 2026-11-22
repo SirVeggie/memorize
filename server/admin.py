@@ -11,10 +11,11 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 import auth
+import reserve
 import scheduler
-from core import (ALL_CATEGORIES, CATEGORIES, LOAD_LOCK, POST, RAW_CONFIG, RECENT, SCHED, SERVER, Category,
-                  ModelConfig, admit_model, evict, group_of, log, measure_units, model_loaded, reserve_vram, stats,
-                  warm_set)
+from core import (ALL_CATEGORIES, CATEGORIES, LOAD_LOCK, POST, RAW_CONFIG, RECENT, RESERVE, SCHED, SERVER, Category,
+                  ModelConfig, admit_model, evict, group_of, log, measure_units, model_loaded, reclaim, reserve_vram,
+                  stats, warm_set)
 from machine import GPU, process_tree, psutil, ram_of
 
 router = APIRouter()
@@ -147,9 +148,10 @@ def visible(p: auth.Principal, area: str = "stats"):
     return lambda name: p.covers(area, group_of(name), name)
 
 
-async def scheduler_status(gpu: dict[str, Any], sees) -> dict[str, Any]:
+async def scheduler_status(gpu: dict[str, Any], sees, p: auth.Principal) -> dict[str, Any]:
     """The budget, sets and decisions, limited to the models `sees` allows. Memory of models it doesn't see counts as
-    other apps' use, and sets with none of its models are left out."""
+    other apps' use, and sets with none of its models are left out. VRAM reservations: all with stats "all", else the
+    caller's own."""
     now = time.monotonic()
     units, _ = await measure_units(fresh=False)
     units = [u for u in units if sees(u.name)]
@@ -170,12 +172,16 @@ async def scheduler_status(gpu: dict[str, Any], sees) -> dict[str, Any]:
         sets.append({"name": s.name, "priority": s.priority, "state": SCHED.set_state(s, now), "pinned": s.name in SCHED.pinned,
                      "on_full": s.on_full, "live": s.live, "warm": s.warm, "description": s.description, "members": members,
                      "ceiling": s.vram_ceiling})
+    per = gpu.get("per_pid") or {}
+    reservations = [r.public(per, SCHED.reserve_priority[r.level]) for r in RESERVE.items.values()
+                    if p.level("stats") == "all" or (p.key is not None and r.key == p.key.name)]
     return {
         "budget": {"ceiling": SCHED.vram_ceiling, "used": used, "ours": ours, "others": max(0, used - ours),
-                   "free": SCHED.vram_ceiling - used, "ram_reserve": SCHED.ram_reserve,
+                   "reserved": SCHED.reserved, "free": SCHED.vram_ceiling - used - SCHED.reserved,
+                   "ram_reserve": SCHED.ram_reserve,
                    "units": [{"name": u.name, "slot": u.slot, "vram": u.vram, "ram": u.ram, "inflight": u.inflight,
                               "rank": SCHED.rank(u.name, now)[0], "protected": SCHED.rank(u.name, now)[1]} for u in units]},
-        "sets": sets, "decisions": [d for d in list(SCHED.decisions)[:80] if sees(d["model"])],
+        "reservations": reservations, "sets": sets, "decisions": [d for d in list(SCHED.decisions)[:80] if sees(d["model"])],
         "loading": LOAD_LOCK.locked(),
     }
 
@@ -205,7 +211,7 @@ async def admin_status(request: Request) -> dict:
     if p.level("stats") != "all":
         recent = [r | {"key": r["key"] if r["key"] == p.key.name else ("another key" if r["key"] else None)} for r in recent]
     return {"system": system, "groups": groups, "recent": recent, "config_ttl": RAW_CONFIG.get("ttl", 0),
-            "scheduler": await scheduler_status(gpu, sees), "access": access_of(p)}
+            "scheduler": await scheduler_status(gpu, sees, p), "access": access_of(p)}
 
 
 def access_of(p: auth.Principal) -> dict[str, Any]:
@@ -289,18 +295,78 @@ async def admin_footprint_reset(body: AdminModel, request: Request) -> dict:
     return {"model": worker, "footprint": SCHED.footprint(worker)[0]}
 
 
-class AdminVram(BaseModel):
-    gb: float
+# ---- VRAM reservations ------------------------------------------------------ #
+class AdminReserve(BaseModel):
+    name: str
+    gb: float  # 0 lifts it
+    priority: str | None = None  # low / high / max, at most the key's vram level (the default)
+    pid: int | None = None  # the program that uses the room: what it grows by comes out of it; it ends when that exits
+    release: dict[str, Any] | None = None  # graceful: {"url"}, {"command"}, {"signal"} or {"drop": true}
+    kill: dict[str, Any] | None = None  # forced: {"url"}, {"command"} or {"signal"}
+    grace_s: float = 15  # how long a release may take before kill
+
+
+class AdminRelease(BaseModel):
+    name: str
+    force: bool = False  # straight to its kill method
+
+
+def may_touch(p: auth.Principal, r: reserve.Reservation) -> None:
+    if not auth.at_least("vram", p.level("vram"), r.level):
+        raise HTTPException(403, f"the reservation {r.name} has priority {r.level}, above this key's")
 
 
 @router.post("/admin/vram/reserve")
-async def admin_vram_reserve(body: AdminVram, request: Request) -> dict:
-    """Keep this much VRAM free for a program outside Memorize (Sunshine's prep command calls it when a stream starts,
-    with 0 when it ends): unloads models until it is free, in use if they must, and stops loads short of it."""
-    p = auth.require_admin(request, "models", "all")
-    log(f"VRAM reserve of {body.gb:g} GB from the {p.who}")
-    unloaded = await reserve_vram(int(max(0.0, body.gb) * scheduler.GB))
-    return {"reserved_gb": max(0.0, body.gb), "unloaded": unloaded}
+async def admin_vram_reserve(body: AdminReserve, request: Request) -> dict:
+    """Reserve VRAM for a program on this machine (Sunshine's prep command, through tools/sunshine-prep.sh), or with
+    gb 0 lift a reservation. 409 when Memorize can't free that much at that priority (see reserve.py)."""
+    p = auth.require_admin(request, "vram", "low")
+    old = RESERVE.items.get(body.name)
+    if old is not None:
+        may_touch(p, old)
+    if body.gb <= 0:
+        if old is not None:
+            RESERVE.drop(body.name, f"lifted by the {p.who}")
+        return {"name": body.name, "reserved": False}
+    if not auth.is_local_direct(request):
+        raise HTTPException(403, "VRAM is reserved for programs on this machine: call from it, not through a proxy")
+    level = body.priority or p.level("vram")
+    if level not in reserve.LEVELS or not auth.at_least("vram", p.level("vram"), level):
+        raise HTTPException(403 if level in reserve.LEVELS else 400,
+                            f"priority must be one of {', '.join(reserve.LEVELS)}, at most this key's ({p.level('vram')})")
+    total = (await GPU.read()).get("total")
+    if total and body.gb * scheduler.GB > total:
+        raise HTTPException(400, f"gb is more than the card has ({total / scheduler.GB:.1f} GB)")
+    started = None
+    if body.pid is not None:
+        try:
+            started = psutil.Process(body.pid).create_time() if psutil is not None else None
+        except psutil.Error:
+            raise HTTPException(400, f"no process {body.pid}")
+    release = reserve.clean_method(body.release, "release", body.pid)
+    kill = reserve.clean_method(body.kill, "kill", body.pid)
+    if level != "max" and not (release and kill):
+        raise HTTPException(400, "below max priority, a reservation needs release and kill methods: Memorize may take "
+                                 "it back for a higher-priority load")
+    r = reserve.Reservation(body.name, int(body.gb * scheduler.GB), level, p.key.name if p.key else None, body.pid,
+                            started, release=release, kill=kill, grace_s=max(1.0, min(120.0, body.grace_s)))
+    unloaded = await reserve_vram(r)
+    return {"name": r.name, "reserved": True, "gb": body.gb, "priority": level, "unloaded": unloaded}
+
+
+@router.post("/admin/vram/release")
+async def admin_vram_release(body: AdminRelease, request: Request) -> dict:
+    """Take a reservation back, as a higher-priority load would: its release method, then after its grace time its
+    kill method (force: kill straight away). Returns at once; the status shows it go."""
+    p = auth.require_admin(request, "vram", "low")
+    r = RESERVE.items.get(body.name)
+    if r is None:
+        raise HTTPException(404, f"no reservation {body.name}")
+    may_touch(p, r)
+    why = f"{'killed' if body.force else 'released'} from the {p.who}"
+    SCHED.log("released", f"reservation {r.name}", why)
+    asyncio.create_task(reclaim(r, why, force=body.force))
+    return {"name": r.name, "state": "killing" if body.force else "releasing"}
 
 
 class AdminSet(BaseModel):

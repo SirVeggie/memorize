@@ -130,7 +130,7 @@
   function renderAll(d) {
     renderMeter(d);
     if (editing()) return; // don't throw away a half-typed value or close an open dropdown
-    if (tab === "overview") { renderSystem(d); renderBudget(d.scheduler); renderLoaded(d); renderSets(d.scheduler); }
+    if (tab === "overview") { renderSystem(d); renderBudget(d.scheduler); renderReservations(d.scheduler.reservations || []); renderLoaded(d); renderSets(d.scheduler); }
     if (tab === "models") renderGroups(d);
     if (tab === "activity") { renderRecent(d.recent); renderDecisions(d.scheduler.decisions); }
   }
@@ -166,11 +166,24 @@
     let bar = b.units.filter((u) => u.vram > 64 * 2 ** 20).map((u, i) =>
       `<span style="width:${w(u.vram)}%;background:${PALETTE[i % PALETTE.length]}">${w(u.vram) > 7 ? esc(u.name) + " " + gb(u.vram) : ""}</span>`).join("");
     bar += `<span class="others" style="width:${w(b.others)}%">${w(b.others) > 9 ? "other apps " + gb(b.others) : ""}</span>`;
+    if (b.reserved) bar += `<span class="reserved" style="width:${w(b.reserved)}%">${w(b.reserved) > 9 ? "reserved " + gb(b.reserved) : ""}</span>`;
     bar += `<i class="over" style="width:${100 - w(b.ceiling)}%"></i>`;
     $("budget").innerHTML = bar;
     $("budget-note").innerHTML = s.loading ? '<span class="state loading"><i></i>loading a model</span>' : `ceiling ${gb(b.ceiling)}`;
-    $("budget-facts").innerHTML = `<span><b>${gb(b.used)}</b> used</span><span><b>${gb(Math.max(0, b.free))}</b> free under the ceiling</span><span>Memorize <b>${gb(b.ours)}</b></span><span>other apps <b>${gb(b.others)}</b></span>` +
+    $("budget-facts").innerHTML = `<span><b>${gb(b.used)}</b> used</span><span><b>${gb(Math.max(0, b.free))}</b> free under the ceiling</span><span>Memorize <b>${gb(b.ours)}</b></span><span>other apps <b>${gb(b.others)}</b></span>${b.reserved ? `<span>reserved <b>${gb(b.reserved)}</b></span>` : ""}` +
       b.units.filter((u) => u.vram > 64 * 2 ** 20).map((u, i) => `<span class="legend"><i style="background:${PALETTE[i % PALETTE.length]}"></i>${esc(u.name)} <b>${gb(u.vram)}</b>${u.protected ? " · protected" : ""}</span>`).join("");
+  }
+
+  function renderReservations(list) {
+    $("reservations-panel").hidden = !list.length;
+    if (!list.length) return;
+    $("reservations").innerHTML = `<div class="scroll"><table><tr><th>Program</th><th>Priority</th><th class="num">Reserved</th><th class="num">Kept free</th><th>Since</th><th></th></tr>${list.map((r) => `
+      <tr><td><span class="name">${esc(r.name)}</span>${r.pid ? ` <span class="sub">pid ${r.pid}</span>` : ""}${r.key ? `<div class="sub">${esc(r.key)}</div>` : ""}</td>
+      <td><span class="chip ghost ${r.level === "max" ? "warn" : ""}">${esc(r.level)}</span></td>
+      <td class="num">${gb(r.size)}</td><td class="num">${gb(r.room)}${r.used ? `<div class="sub">${gb(r.used)} in use</div>` : ""}</td>
+      <td class="wrap">${ago(r.since)}</td>
+      <td><div class="actions">${r.state !== "held" ? `<span class="state loading"><i></i>${r.state}</span>`
+        : `<button class="btn" data-reserve="${esc(r.name)}" data-force="0">Release</button>${r.kill ? `<button class="btn btn-ghost" data-reserve="${esc(r.name)}" data-force="1">Kill</button>` : ""}`}</div></td></tr>`).join("")}</table></div>`;
   }
 
   const isLoaded = (m) => ["loaded", "busy", "error"].includes(m.state);
@@ -291,9 +304,14 @@
   document.addEventListener("click", async (e) => {
     const act = e.target.closest("button[data-act]");
     const set = e.target.closest("button[data-set]");
-    if (!act && !set) return;
+    const res = e.target.closest("button[data-reserve]");
+    if (!act && !set && !res) return;
     try {
-      if (set) {
+      if (res) {
+        const force = res.dataset.force === "1";
+        await api("/admin/vram/release", { name: res.dataset.reserve, force });
+        toast(force ? `Killing ${res.dataset.reserve}` : `Releasing ${res.dataset.reserve}`);
+      } else if (set) {
         await api("/admin/sets", { name: set.dataset.set, active: set.dataset.active === "1" });
         toast(set.dataset.active === "1" ? `Pinned ${set.dataset.set}` : `Released ${set.dataset.set}`);
       } else {
@@ -355,10 +373,11 @@
     ["stats", "Stats", { none: "None", included: "Included", all: "All" }],
     ["models", "Model control", { none: "None", included: "Included", all: "All" }],
     ["keys", "Keys & password", { none: "None", read: "Read + delete", write: "Write" }],
+    ["vram", "VRAM reserve", { none: "None", low: "Low", high: "High", max: "Max" }],
   ];
   function adminOf(k) {
     const a = k.admin;
-    if (a === true) return { stats: "all", models: "all", keys: "write" };
+    if (a === true) return { stats: "all", models: "all", keys: "write", vram: "max" };
     return Object.fromEntries(ADMIN.map(([area]) => [area, (a && a[area]) || "none"]));
   }
 
@@ -366,7 +385,7 @@
     const on = GROUPS.filter((g) => k.access[g]);
     const admin = Object.entries(adminOf(k)).filter(([, v]) => v !== "none");
     return on.map((g) => `<span class="chip ghost">${GROUP_SHORT[g]}${k.access[g].includes("*") ? "" : ` · ${k.access[g].length}`}</span>`).join("") +
-      admin.map(([area, v]) => `<span class="chip ghost ${v === "write" || v === "all" ? "warn" : ""}">${area} · ${v}</span>`).join("") +
+      admin.map(([area, v]) => `<span class="chip ghost ${v === "write" || v === "all" || v === "max" ? "warn" : ""}">${area} · ${v}</span>`).join("") +
       (on.length || admin.length ? "" : '<span class="chip ghost bad">no access</span>');
   }
 
