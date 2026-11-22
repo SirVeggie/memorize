@@ -115,6 +115,12 @@ class ModelConfig:
     free_form_styles: bool = False
     # The model to use instead when this one doesn't fit in memory (e.g. its CPU variant). See scheduler.py.
     fallback: str | None = None
+    # A faster model in another slot (e.g. the GPU variant of this CPU model) that loads next to this one under high
+    # demand and takes part of the load: once `burst_at` requests are in flight here, or a request carries a batch of
+    # `burst_batch` inputs or more (embeddings). It loads as the scheduler allows, and unloads by its own ttl.
+    burst: str | None = None
+    burst_at: int = 2
+    burst_batch: int | None = None
 
 
 STREAMING_MODES = ("sentence", "native")
@@ -334,12 +340,55 @@ class Group:
     def loaded(self) -> list[str]:
         return [c.current.name for c in self.slots.values() if c.current is not None]
 
+    def _running(self, name: str) -> Worker | None:
+        w = self.slot_of[name].current
+        return w if w is not None and w.name == self.worker_name(name) and w.alive() and not w.error else None
+
+    async def _spread(self, name: str, size: int) -> str:
+        """`name`, or its burst model under high demand (a batch of burst_batch inputs or more, or burst_at requests in
+        flight on `name`). Starts loading the burst model when it isn't up: a big batch waits for that load (the burst
+        model loads faster than a CPU gets through the batch), other requests go to `name` meanwhile."""
+        cfg = self.models[name]
+        if not cfg.burst:
+            return name
+        primary = self._running(name)
+        waiting = primary.inflight if primary else 0
+        big = cfg.burst_batch is not None and size >= cfg.burst_batch
+        if not big and waiting < cfg.burst_at:
+            return name
+        helper = self._running(cfg.burst)
+        if helper is not None:  # a big batch goes to the faster model unless it's busier; spill-over to the less busy
+            return cfg.burst if helper.inflight < waiting or (big and helper.inflight == waiting) else name
+        task = _bursting.get(cfg.burst)
+        if task is None and time.monotonic() >= BURST_RETRY.get(cfg.burst, 0):
+            why = f"a batch of {size}" if big else f"{waiting} requests in flight"
+            task = _bursting[cfg.burst] = asyncio.create_task(self._load_burst(name, cfg.burst, why))
+        if big and task is not None:
+            await asyncio.shield(task)  # a client giving up doesn't cancel the load
+            if self._running(cfg.burst) is not None:
+                return cfg.burst
+        return name
+
+    async def _load_burst(self, name: str, burst: str, why: str) -> None:
+        try:
+            log(f"high demand on {name} ({why}): loading {burst} next to it")
+            SCHED.log("burst", burst, f"next to {name}: {why}")
+            await admit_model(self, burst, fallbacks=False)
+        except HTTPException:  # no room at its priority (admit logged why); try again on later demand
+            BURST_RETRY[burst] = time.monotonic() + 60
+        except Exception as e:
+            BURST_RETRY[burst] = time.monotonic() + 60
+            log(f"loading {burst} failed: {e!r}")
+        finally:
+            _bursting.pop(burst, None)
+
     @contextlib.asynccontextmanager
-    async def use(self, requested: str | None):
+    async def use(self, requested: str | None, size: int = 0):
         """Like Category.use, but a model that isn't loaded is admitted by the scheduler first: it may evict other
-        models, run on its fallback instead, or be refused (503)."""
+        models, run on its fallback instead, or be refused (503). `size`: the request's batch size, for burst."""
         name = self.resolve(requested)
         SCHED.requested(name)  # what the client wanted, even when it runs on the fallback
+        name = await self._spread(name, size)
         slot = self.slot_of[name]
         fb = self.models[name].fallback
         if (not slot.is_loaded(name) and fb in self.models and self.slot_of[fb].is_loaded(fb)
@@ -428,6 +477,9 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
                 split_at_styles=bool(m.get("splitAtStyles", False)),
                 free_form_styles=bool(m.get("freeFormStyles", False)),
                 fallback=m.get("fallback"),
+                burst=m.get("burst"),
+                burst_at=max(1, int(m.get("burstAt", 2))),
+                burst_batch=int(m["burstBatch"]) if m.get("burstBatch") else None,
             )
 
     groups: dict[str, Group] = {}
@@ -452,6 +504,9 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
                                 default if default in models else None, swap_wait)
                  for slot, models in by_slot.items()}
         groups[cat] = Group(cat, slots, default)
+        for name, m in groups[cat].models.items():
+            if m.burst and (m.burst not in groups[cat].models or groups[cat].slot_of[m.burst] is groups[cat].slot_of[name]):
+                raise ValueError(f"{name}: burst '{m.burst}' must be a {cat} model in another slot")
 
     post: dict[str, Category] = {}
     for name, m in (raw.get("post") or {}).items():
@@ -487,6 +542,8 @@ def group_of(name: str) -> str | None:
 SCHED = Scheduler(RAW_CONFIG, STATE)
 LOAD_LOCK = asyncio.Lock()  # one load at a time: parallel loads were slow here, and it keeps measurements clean
 FALLBACK_RETRY: dict[str, float] = {}  # model -> when to try it again after running on its fallback
+BURST_RETRY: dict[str, float] = {}  # burst model -> when to try loading it again after it didn't fit
+_bursting: dict[str, asyncio.Task] = {}  # burst model -> its load under way
 MODEL_FILE_FLAGS = ("-m", "--model", "--mmproj", "-md", "--model-draft")
 
 

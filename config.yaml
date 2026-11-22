@@ -13,6 +13,10 @@
 #   startTimeout  seconds to wait for the worker's health check
 #   health        the worker's health check path (default /health)
 #   fallback      the model to use instead when this one doesn't fit in memory (e.g. its CPU variant)
+#   burst         a faster model in another slot (e.g. a CPU model's GPU variant) that loads next to this one under high
+#                 demand, as the scheduler allows, and takes part of the requests; it unloads by its own ttl.
+#                 High demand: burstAt requests in flight here (default 2), or an embedding request with burstBatch
+#                 inputs or more (such a batch waits for the burst model to load, and big batches go to it).
 #   slot          models in one slot swap; models in different slots stay loaded side by side. Default: the group
 #                 (stt, tts, embed), so those swap; each LLM has its own slot (the scheduler decides what fits).
 #   base          makes this a variant of another model: it uses that model's worker (switching between

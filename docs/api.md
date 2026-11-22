@@ -59,7 +59,7 @@ model's own llama-server build, which implements the API. Keys get access to the
 ## Embeddings (`/embed/v1`)
 
 An embedding server (`embed:` in `local.yaml`) runs as a worker, e.g. on the GPU with a CPU `fallback` for when
-there's no room. Every path goes through to it: OpenAI's `POST /v1/embeddings` (text), its own `POST /embed` (text and images) and llama.cpp's `POST /embedding`
+there's no room, or on the CPU with its GPU copy as `burst` for big batches (see configuration.md). Every path goes through to it: OpenAI's `POST /v1/embeddings` (text), its own `POST /embed` (text and images) and llama.cpp's `POST /embedding`
 (so `/embed/v1/embeddings`, `/embed/embed`, `/embed/embedding`, as far as the server has them). `GET /v1/models` lists the
 embedding models. `/health` answers without loading it. Memorize checks the client's key, so the worker can run without one.
 

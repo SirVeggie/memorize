@@ -243,6 +243,22 @@ async def llm_front(request: Request, path: str | None = None, group: str = "llm
         raise
 
 
+def batch_size(body: bytes) -> int:
+    """How many inputs an embedding request carries: native `inputs`, OpenAI's `input`, llama.cpp's `content` list or
+    `image_data`."""
+    try:
+        data = json.loads(body) if body else None
+    except ValueError:
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    for field in ("inputs", "input", "content", "image_data"):
+        value = data.get(field)
+        if isinstance(value, list):
+            return len(value)
+    return 1 if data.get("input") or data.get("content") else 0
+
+
 async def embed_front(request: Request, path: str | None = None) -> Response:
     path = path or route_path(request)
     if path in ("/v1/models", "/models") and request.method == "GET":
@@ -262,7 +278,7 @@ async def embed_front(request: Request, path: str | None = None) -> Response:
     t0 = time.monotonic()
     stack = contextlib.AsyncExitStack()
     try:
-        w = await stack.enter_async_context(EMBED.use(name))
+        w = await stack.enter_async_context(EMBED.use(name, batch_size(body)))
         if key is None:  # /health while loaded: pass it on, uncounted
             r = await client.get(w.base + path)
             await stack.aclose()

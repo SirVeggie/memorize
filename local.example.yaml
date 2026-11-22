@@ -59,3 +59,7 @@ embed:
       cwd: ../my-embed
       cmd: ["${python}", -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
       env: {EMBED_DEVICE: cpu}
+      # Or the other way round: run on the CPU, and bring in the GPU copy only under high demand. Make my-embed-cpu
+      # the default, drop my-embed's fallback, give my-embed its own slot (slot: embed-gpu) and a short ttl, and here:
+      # burst: my-embed
+      # burstBatch: 32   # a request with this many inputs counts as high demand (e.g. a client's bulk batch)

@@ -38,6 +38,15 @@ Before any model loads, `scheduler.py` checks that its footprint fits under the 
 2. If that isn't enough, the set's `on_full` decides: `fallback` (the model's `fallback`, e.g. `zonos3-mini-cpu`,
    `moonshine-medium` for `qwen-asr-0.6b`), `wait` (up to `wait_s`), or `refuse` (503 with `Retry-After`).
 
+The other way round, a model can run on the CPU and bring in a faster copy under high demand: its `burst` names a
+model in another slot (e.g. `sv-embed` for `sv-embed-cpu`). When `burstAt` requests (default 2) are in flight on it,
+or an embedding request carries `burstBatch` inputs or more, the burst model is loaded in the background, by the same
+rules as any load (so not while a live set or a higher priority holds the room; after a refusal it's tried again a
+minute later). The big batch that set it off waits for that load (on a 3090, sv-embed loads in ~9 s and does a
+32-image batch in ~2 s, where the CPU takes ~50 s) and runs on the CPU only if it's refused; other requests keep going
+to the CPU meanwhile. Once it's up, big batches go to it and spill-over goes to whichever has fewer requests waiting;
+it unloads by its own `ttl`.
+
 Sets (`sets:` in `config.yaml` and `local.yaml`) group models that work together, with a priority, e.g.
 realtime-voice (90) > a big-LLM set (70) > image-processing (50); models in no set get 30. A set is:
 - `live` while speech runs: a stream open on one of its `live` models, or a request to one in the last 60 s. A live
