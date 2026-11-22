@@ -869,9 +869,14 @@ def uses_gpu(name: str) -> bool:
     return SCHED.footprint(name)[0] >= 0.2 * scheduler.GB  # CPU models (moonshine, *-cpu) don't pause the warmer
 
 
+def tts_on_gpu() -> bool:
+    """A TTS model is loaded on the GPU: the one whose first audio the slow clocks delay (~330 ms instead of ~100 ms).
+    For other models a slower first request doesn't matter enough to keep the warmer's CUDA context (~250 MB)."""
+    return any(c.current is not None and uses_gpu(c.current.name) for c in TTS.slots.values())
+
+
 def should_warm() -> bool:
-    return (WARM_ENABLED and gpu_busy == 0 and time.monotonic() < warm_until
-            and any(c.current is not None and uses_gpu(c.current.name) for c in ALL_CATEGORIES))
+    return WARM_ENABLED and gpu_busy == 0 and time.monotonic() < warm_until and tts_on_gpu()
 
 
 @contextlib.contextmanager
@@ -896,6 +901,10 @@ async def keep_warm() -> None:
         await asyncio.sleep(0.5)
         if any(c.current is not None and c.current.inflight for c in (STT, TTS)):
             note_activity()  # a live STT stream (user talking) or a reply in progress
+        if WARMER.alive() and not tts_on_gpu():  # its CUDA context holds VRAM even while paused
+            log("GPU warmer stopped: no TTS model on the GPU")
+            WARMER.stop()
+            continue
         if should_warm() and not WARMER.alive():
             if not await asyncio.to_thread(WARMER.ensure):
                 continue

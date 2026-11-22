@@ -69,9 +69,11 @@ cors: ["http://*.localhost:4747"]   # browser origins that may call the API with
 
 # The GPU drops to idle clocks a few seconds after a request; the next request then runs slowly until it clocks
 # back up (VoxCPM2's first audio: ~330 ms instead of ~100 ms on the 3090). While a conversation is active (a speech
-# request in the last `duration` seconds, or an STT stream or conversation open) and a GPU model is loaded, a
-# one-thread spin kernel (server/gpu_warmer.py) holds the clocks up. It pauses whenever a GPU model works (else it
-# would slow it ~16%) and resumes after. Costs ~120 W while it runs (the card at working clocks), ~100 MB of VRAM.
+# request in the last `duration` seconds, or an STT stream or conversation open) and a TTS model is loaded on the
+# GPU, a one-thread spin kernel (server/gpu_warmer.py) holds the clocks up. It pauses whenever a GPU model works (else
+# it would slow it ~16%) and resumes after. Costs ~120 W while it runs (the card at working clocks); its process holds
+# ~250 MB of VRAM even while paused, so it's stopped while no TTS model is on the GPU (other first requests just wait
+# the ~0.3 s the clocks take).
 keepWarm:
   enabled: true
   duration: 30      # seconds after the last activity to keep going

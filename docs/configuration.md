@@ -99,10 +99,12 @@ To re-import from a llama-swap config (then put `${llama_server}` and `${models}
 
 An idle GPU drops to low clocks within seconds, and the next request runs slowly until the driver clocks it back up:
 VoxCPM2's first audio came ~330 ms after a pause instead of ~100 ms. While a conversation is active (a speech request in
-the last 30 s, or a stream or conversation open) and a GPU model is loaded, `server/gpu_warmer.py` runs a one-thread
+the last 30 s, or a stream or conversation open) and a TTS model is loaded on the GPU, `server/gpu_warmer.py` runs a one-thread
 spin kernel back to back, which holds the clocks up while using one SM of the card. It pauses within ~1 ms whenever a
 GPU model works or loads (running beside one it would slow it ~16%, as the GPU time-slices between processes) and
-resumes after. It costs ~120 W while it runs (the card at working clocks), 225 MB of VRAM and ~6% of a CPU core.
+resumes after. It costs ~120 W while it runs (the card at working clocks) and ~6% of a CPU core. Its process holds
+its CUDA context (225 MB on Windows, 256 MB on Linux) even while paused, so it's stopped whenever no TTS model is on
+the GPU: for the other models a first request ~0.3 s slower after a pause isn't worth that.
 `keepWarm` in `config.yaml` (`enabled`, `duration`); `/running` shows whether it's running.
 
 ## Speech models
