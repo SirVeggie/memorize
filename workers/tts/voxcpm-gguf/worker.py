@@ -8,6 +8,13 @@ Starts llama.cpp-omni's llama-tts-server as a child on a free local port and put
 
 Compared with the PyTorch worker (workers/tts/voxcpm): no LoRAs, no chaining of pieces, no silence trim or stall
 cut-off. [tag] styles still work, but each styled piece starts fresh.
+
+Setup (next to the llama.cpp checkout; config.yaml's llama_cpp_omni macro):
+  git clone https://github.com/tc-mb/llama.cpp-omni && cd llama.cpp-omni
+  git apply <memorize>/workers/tts/voxcpm-gguf/llama.cpp-omni.patch   # VOXCPM2_MAX_CTX, cached clip encoding
+  cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
+  cmake --build build -j --target llama-tts-server
+and into ${models}/voxcpm2-gguf: VoxCPM2-Acoustic-F16.gguf and VoxCPM2-BaseLM-Q8_0.gguf from DennisHuang648/VoxCPM2-GGUF.
 """
 from __future__ import annotations
 

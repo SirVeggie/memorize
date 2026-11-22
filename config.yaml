@@ -559,6 +559,9 @@ tts:
         # DennisHuang648/VoxCPM2-GGUF; coolthor/VoxCPM2-Q4_K_M-GGUF's BaseLM-Q4_K-protected.gguf is ~0.7 GB smaller
         VOXCPM_GGUF_BASE_LM: "${models}/voxcpm2-gguf/VoxCPM2-BaseLM-Q8_0.gguf"
         VOXCPM_GGUF_ACOUSTIC: "${models}/voxcpm2-gguf/VoxCPM2-Acoustic-F16.gguf"
+        # The KV caches' length in tokens (workers/tts/voxcpm-gguf/llama.cpp-omni.patch; unpatched: 32768, ~3 GB more).
+        # A token is ~0.16 s of audio: 4096 is ~10 minutes for a clip, the text and what it says.
+        VOXCPM2_MAX_CTX: "4096"
 
 # --------------------------------------------------------------------------- #
 # Conversations (WS /v1/audio/conversation, server/converse.py): speech in, an LLM, speech out, in one connection.
