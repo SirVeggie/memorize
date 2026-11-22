@@ -1,6 +1,8 @@
+diff --git a/tools/omni/voxcpm2/voxcpm2_llm.cpp b/tools/omni/voxcpm2/voxcpm2_llm.cpp
+index b2544e3..e3a0026 100644
 --- a/tools/omni/voxcpm2/voxcpm2_llm.cpp
 +++ b/tools/omni/voxcpm2/voxcpm2_llm.cpp
-@@ -39,7 +39,9 @@
+@@ -39,7 +39,9 @@ bool MiniCPMLM::init(const std::string & path, int n_gpu_layers) {
  
      // Create context
      struct llama_context_params cparams_local = llama_context_default_params();
@@ -11,6 +13,8 @@
      cparams_local.n_batch     = 1024;
      cparams_local.embeddings  = true;
      cparams_local.offload_kqv = true;
+diff --git a/tools/omni/voxcpm2/voxcpm2_runtime.cpp b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
+index 1360ccd..115bd46 100644
 --- a/tools/omni/voxcpm2/voxcpm2_runtime.cpp
 +++ b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
 @@ -1,5 +1,7 @@
@@ -21,7 +25,88 @@
  #include "ggml-alloc.h"
  #include "ggml-cpu.h"
  #include "gguf.h"
-@@ -387,7 +389,8 @@
+@@ -13,6 +15,7 @@
+ #include <fstream>
+ #include <limits>
+ #include <memory>
++#include <numeric>
+ #include <stdexcept>
+ #include <unordered_map>
+ #include <utility>
+@@ -155,24 +158,58 @@ static bool finite_vector(const std::vector<float> & data) {
+     return std::all_of(data.begin(), data.end(), [](float v) { return std::isfinite(v); });
+ }
+ 
+-static std::vector<float> resample_mono_linear(const std::vector<float> & input, int source_rate, int target_rate) {
++// Windowed-sinc resampling (Blackman window, 32 zero crossings a side). Linear interpolation has no anti-alias
++// filter: a 44.1/48 kHz clip's 8-24 kHz content folds into the 16 kHz the AudioVAE encodes, the prompt sounds hissy,
++// and the model carries that hiss into everything it says in the voice.
++static std::vector<float> resample_mono(const std::vector<float> & input, int source_rate, int target_rate) {
+     if (input.empty() || source_rate <= 0 || target_rate <= 0 || source_rate == target_rate) {
+         return input;
+     }
+-    if (input.size() == 1) {
+-        return input;
+-    }
+ 
+-    const double ratio = static_cast<double>(target_rate) / static_cast<double>(source_rate);
+-    const size_t n_out = std::max<size_t>(1, static_cast<size_t>(std::ceil(static_cast<double>(input.size()) * ratio)));
+-    std::vector<float> output(n_out, 0.0f);
+-    const double       src_step = static_cast<double>(source_rate) / static_cast<double>(target_rate);
+-    for (size_t i = 0; i < n_out; ++i) {
+-        const double src_pos = static_cast<double>(i) * src_step;
+-        const size_t i0      = std::min(static_cast<size_t>(src_pos), input.size() - 1);
+-        const size_t i1      = std::min(i0 + 1, input.size() - 1);
+-        const float  frac    = static_cast<float>(src_pos - static_cast<double>(i0));
+-        output[i]            = input[i0] + (input[i1] - input[i0]) * frac;
++    constexpr double pi        = 3.14159265358979323846;
++    constexpr int    crossings = 32;
++    const int64_t    g         = std::gcd(source_rate, target_rate);
++    const int64_t    up        = target_rate / g;  // output sample i sits at source position i * down / up
++    const int64_t    down      = source_rate / g;
++    const double     cutoff    = std::min(1.0, static_cast<double>(up) / down) * 0.95;  // of the source's Nyquist
++    const double     half      = crossings / cutoff;  // kernel half-width, in source samples
++    const int64_t    taps      = static_cast<int64_t>(std::ceil(2.0 * half)) + 1;
++
++    // The kernel only depends on where an output sample falls between two source samples: up phases of taps each
++    const int64_t      phases = std::min<int64_t>(up, 4096);
++    std::vector<float> table(static_cast<size_t>(phases * taps));
++    auto kernel_at = [&](double frac, float * out) {  // weights for source samples floor(center - half) + j
++        const double first = std::floor(frac - half);
++        for (int64_t j = 0; j < taps; ++j) {
++            const double d    = first + j - frac;
++            const double x    = cutoff * d;
++            const double sinc = x == 0.0 ? 1.0 : std::sin(pi * x) / (pi * x);
++            const double w = std::abs(d) >= half ? 0.0 : 0.42 + 0.5 * std::cos(pi * d / half) + 0.08 * std::cos(2.0 * pi * d / half);
++            out[j] = static_cast<float>(cutoff * sinc * w);
++        }
++    };
++    for (int64_t p = 0; p < phases; ++p) {
++        kernel_at(static_cast<double>((p * down) % up) / up, &table[static_cast<size_t>(p * taps)]);
++    }
++
++    const int64_t      n_in  = static_cast<int64_t>(input.size());
++    const int64_t      n_out = std::max<int64_t>(1, (n_in * up + down - 1) / down);
++    std::vector<float> output(static_cast<size_t>(n_out), 0.0f);
++    std::vector<float> scratch(static_cast<size_t>(taps));
++    for (int64_t i = 0; i < n_out; ++i) {
++        const int64_t base  = (i * down) / up;  // whole source samples before output sample i
++        const double  frac  = static_cast<double>((i * down) % up) / up;
++        const float * w     = &table[static_cast<size_t>((i % up) * taps)];
++        if (up > phases) {  // too many phases for a table: weights for this sample alone
++            kernel_at(frac, scratch.data());
++            w = scratch.data();
++        }
++        const int64_t first = base + static_cast<int64_t>(std::floor(frac - half));
++        double        acc   = 0.0;
++        for (int64_t j = std::max<int64_t>(0, -first); j < taps && first + j < n_in; ++j) {
++            acc += input[static_cast<size_t>(first + j)] * w[j];
++        }
++        output[static_cast<size_t>(i)] = static_cast<float>(acc);
+     }
+     return output;
+ }
+@@ -387,7 +424,8 @@ bool VoxCPM2ResidualLM::init_from_gguf(const std::string & path, ggml_backend_t
      config.n_heads        = 16;
      config.n_kv_heads     = 2;
      config.head_dim       = config.hidden_size / config.n_heads;
@@ -31,7 +116,7 @@
      config.use_flash_attn = false;
  
      // Read no_rope from GGUF metadata; default to false for v0.5/v1.5 models
-@@ -1468,6 +1471,9 @@
+@@ -1468,9 +1506,12 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
          fail("reference_wav must not be empty");
          return {};
      }
@@ -40,8 +125,12 @@
 +    }
  
      const int          actual_sample_rate = sample_rate > 0 ? sample_rate : audio_vae.config.sample_rate;
-     std::vector<float> audio = resample_mono_linear(reference_wav, actual_sample_rate, audio_vae.config.sample_rate);
-@@ -1534,6 +1540,9 @@
+-    std::vector<float> audio = resample_mono_linear(reference_wav, actual_sample_rate, audio_vae.config.sample_rate);
++    std::vector<float> audio = resample_mono(reference_wav, actual_sample_rate, audio_vae.config.sample_rate);
+     const int          audio_patch_len = patch_size() * audio_vae.config.hop_length();
+     if (audio_patch_len <= 0) {
+         fail("invalid AudioVAE hop length or patch size");
+@@ -1534,6 +1575,9 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
  
      auto result = tensor_to_vector(patch_major);
      ggml_gallocr_free(galloc);
@@ -51,9 +140,11 @@
      return result;
  }
  
+diff --git a/tools/omni/voxcpm2/voxcpm2_runtime.h b/tools/omni/voxcpm2/voxcpm2_runtime.h
+index bb0cc6f..fe7adfb 100644
 --- a/tools/omni/voxcpm2/voxcpm2_runtime.h
 +++ b/tools/omni/voxcpm2/voxcpm2_runtime.h
-@@ -193,6 +193,10 @@
+@@ -193,6 +193,10 @@ struct VoxCPM2Runtime {
      int sample_rate() const { return audio_vae.config.output_sample_rate(); }
  
    private:
