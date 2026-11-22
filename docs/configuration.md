@@ -186,6 +186,9 @@ Zonos' adapter 3.12). `tools/setup.py` makes them all with [uv](https://docs.ast
 
 - **Per-machine paths** are macros, each with a `windows:` and a `linux:` value: the GGUF folder (`models`) and
   llama.cpp (`llama_cpp`, `llama_server`). `config.yaml` has defaults; set yours in `local.yaml`.
+  A macro can also be a list of folders, searched in order: `models: {linux: [/mnt/fast/llm-models, ~/files/llm-models]}`
+  makes each `${models}/…` path the first folder that has that file (else the last), so models on a faster disk
+  load from it and the rest from the other.
   `${python}` in a command is the worker's own venv Python on either system.
 - **Linux workers** run in their own process group and get SIGKILL if Memorize dies; GPU memory comes from NVML
   (`nvidia-ml-py`). On Windows they're in a job object, and GPU memory comes from the performance counters.

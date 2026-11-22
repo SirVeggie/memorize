@@ -54,6 +54,7 @@
 include: [llm.yaml, local.yaml]
 
 # What differs per machine (set yours in local.yaml). A macro may be {windows: ..., linux: ...}; ~ is the home folder. Use / in paths.
+# A list of folders is searched in order: ${models}/x.gguf is the first one that has x.gguf (else the last).
 macros:
   models: {windows: C:/llm-models, linux: ~/llm-models}   # the GGUF files
   llama_cpp: {windows: C:/llama.cpp, linux: ~/llama.cpp}
