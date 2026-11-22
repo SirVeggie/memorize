@@ -31,7 +31,7 @@ models the key may use (post processors count with any TTS access).
 | Area | Levels | Allows |
 |---|---|---|
 | `stats` | none / included / all | `GET /admin/status`, `GET /running`. With included: only those models, their requests (other keys' names hidden), decisions and sets. |
-| `models` | none / included / all | `POST /admin/load {"model", "ttl"}` (in the background through the scheduler; `ttl` in seconds, 0 = never), `POST /admin/unload {"model"}`, `POST /admin/ttl {"model", "ttl"}`, `POST /unload`. `POST /admin/sets {"name", "active"}` needs all. |
+| `models` | none / included / all | `POST /admin/load {"model", "ttl"}` (in the background through the scheduler; `ttl` in seconds, 0 = never), `POST /admin/unload {"model"}`, `POST /admin/ttl {"model", "ttl"}`, `POST /unload`. `POST /admin/sets {"name", "active"}` and `POST /admin/vram/reserve {"gb"}` (keep that much VRAM free for another program, unloading models; 0 lifts it) need all. |
 | `keys` | none / read / write | read: `GET /admin/keys`, `DELETE /admin/keys/{id}`. write: also `POST /admin/keys {"name", "access", "admin"}`, `POST /admin/keys/{id}` (changes, or `"reset_stats": true`) and changing the password. |
 
 `access` maps groups to model lists: `{"llm": ["*"], "tts": ["kokoro"]}`; `admin` maps areas to levels:

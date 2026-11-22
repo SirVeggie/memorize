@@ -822,6 +822,38 @@ async def relieve_ram(units: list[Unit]) -> None:
             await evict(chosen, f"RAM is low ({psutil.virtual_memory().available / scheduler.GB:.1f} GB available)")
 
 
+async def reserve_vram(size: int) -> list[str]:
+    """Keep `size` bytes of the card free for a program outside Memorize, e.g. Sunshine, whose encoder needs VRAM when a
+    stream starts: loads stop short of it, and loaded models are unloaded until it is free, idle and low-priority ones
+    first, ones in use if they must (a failed request is better than a stream that can't start). 0 lifts it.
+    Returns the models unloaded."""
+    if size <= 0:
+        if SCHED.cap is not None:
+            log("VRAM reserve lifted")
+        SCHED.cap = None
+        return []
+    async with LOAD_LOCK:
+        units, gpu = await measure_units()
+        total, used = gpu.get("total") or 0, gpu.get("used") or 0
+        if not total:
+            return []
+        SCHED.cap = total - size
+        short = used - SCHED.cap
+        now = time.monotonic()
+        order = sorted((u for u in units if u.vram > 128 * 2**20),
+                       key=lambda u: (u.inflight > 0, *SCHED.rank(u.name, now), -u.vram))
+        chosen, freed = [], 0
+        for u in order:
+            if freed >= short:
+                break
+            chosen.append(u)
+            freed += u.vram
+        log(f"VRAM reserve {size / scheduler.GB:.1f} GB: loads stop at {SCHED.cap / scheduler.GB:.1f} GB"
+            + (f", unloading {', '.join(u.name for u in chosen)}" if chosen else ""))
+        await evict(chosen, f"{size / scheduler.GB:.1f} GB of VRAM reserved for another program")
+        return [u.name for u in chosen]
+
+
 async def idle_reaper() -> None:
     while True:
         await asyncio.sleep(10)

@@ -539,8 +539,9 @@ converse:
 budget:
   # The whole card's use, the desktop included. Past ~19.5 GB, Windows starts paging GPU memory: loads take minutes
   # and generation stalls. Linux doesn't page (an allocation past the card fails), so it goes near the card's 24 GB,
-  # with room left for the desktop and for models that grow while they work.
-  vram_ceiling_gb: {windows: 19.5, linux: 22.0}
+  # with room left for the desktop and for models that grow while they work. Sunshine reserves more when a stream
+  # starts (POST /admin/vram/reserve, through tools/sunshine-prep.sh), unloading models if it must.
+  vram_ceiling_gb: {windows: 19.5, linux: 23.0}
   ram_reserve_gb: 6       # a load must leave this much system RAM available
   ram_low_gb: 3           # below this much available RAM (other programs, a worker that grew), idle models unload
   # Linux with systemd: each worker runs in its own scope, stopped by the kernel past this much RAM (a runaway

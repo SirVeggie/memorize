@@ -13,7 +13,8 @@ from pydantic import BaseModel
 import auth
 import scheduler
 from core import (ALL_CATEGORIES, CATEGORIES, LOAD_LOCK, POST, RAW_CONFIG, RECENT, SCHED, SERVER, Category,
-                  ModelConfig, admit_model, evict, group_of, log, measure_units, model_loaded, stats, warm_set)
+                  ModelConfig, admit_model, evict, group_of, log, measure_units, model_loaded, reserve_vram, stats,
+                  warm_set)
 from machine import GPU, process_tree, psutil, ram_of
 
 router = APIRouter()
@@ -286,6 +287,20 @@ async def admin_footprint_reset(body: AdminModel, request: Request) -> dict:
     SCHED.forget(worker)
     SCHED.log("forgot size", worker, f"from the {p.who}")
     return {"model": worker, "footprint": SCHED.footprint(worker)[0]}
+
+
+class AdminVram(BaseModel):
+    gb: float
+
+
+@router.post("/admin/vram/reserve")
+async def admin_vram_reserve(body: AdminVram, request: Request) -> dict:
+    """Keep this much VRAM free for a program outside Memorize (Sunshine's prep command calls it when a stream starts,
+    with 0 when it ends): unloads models until it is free, in use if they must, and stops loads short of it."""
+    p = auth.require_admin(request, "models", "all")
+    log(f"VRAM reserve of {body.gb:g} GB from the {p.who}")
+    unloaded = await reserve_vram(int(max(0.0, body.gb) * scheduler.GB))
+    return {"reserved_gb": max(0.0, body.gb), "unloaded": unloaded}
 
 
 class AdminSet(BaseModel):

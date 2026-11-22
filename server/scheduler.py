@@ -75,6 +75,7 @@ class Scheduler:
         # Below this much available RAM, idle models are unloaded (core.monitor), before the system starts to swap
         self.ram_low = int(float(b.get("ram_low_gb", self.ram_reserve / GB / 2)) * GB)
         self.margin = int(float(b.get("margin_gb", 0.3)) * GB)
+        self.cap: int | None = None  # card use loads stop at while VRAM is reserved for another program (core.reserve_vram)
         self.active_window = float(b.get("active_window", 300))
         self.live_grace = float(b.get("live_grace", 60))
         self.default_priority = int(b.get("default_priority", 30))
@@ -270,7 +271,8 @@ class Scheduler:
 
     # ---- planning ----------------------------------------------------------- #
     def ceiling(self, model: str) -> int:
-        return max([s.vram_ceiling for s in self.sets_of(model) if s.vram_ceiling] or [self.vram_ceiling])
+        ceiling = max([s.vram_ceiling for s in self.sets_of(model) if s.vram_ceiling] or [self.vram_ceiling])
+        return ceiling if self.cap is None else min(ceiling, self.cap)
 
     def plan(self, model: str, slot: str, units: list[Unit], used_vram: int, free_ram: int, only_idle: bool = False) -> Plan:
         """Can `model` load into `slot` now, and what has to go first? used_vram is the card's use right now (everything

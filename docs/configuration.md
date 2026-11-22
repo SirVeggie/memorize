@@ -32,8 +32,8 @@ is marked and the next request restarts it.
 Before any model loads, `scheduler.py` checks that its footprint fits under the VRAM ceiling and leaves
 `ram_reserve_gb` of RAM available (`budget` in `config.yaml`; its values can differ per system, `{windows: ..., linux:
 ...}`). The ceiling counts the whole card, the desktop included: 19.5 GB on Windows, past which it starts paging GPU
-memory, and 22 GB on Linux, which doesn't page (an allocation past the card fails instead) and whose desktop takes
-~1.5 GB. If it doesn't fit:
+memory, and 23 GB on Linux, which doesn't page (an allocation past the card fails instead); its desktop takes ~0.4 GB
+with the windows closed, plus the driver's ~0.4 GB. If it doesn't fit:
 
 1. Loaded models are evicted: idle ones first, then models of lower-priority **sets**, longest idle and quickest to
    reload first. Models with requests in flight, or in a **live** set, are never evicted. A model that is another
@@ -69,6 +69,19 @@ context is assumed. **Reset size** on an unloaded model in the web UI (or `POST 
 learned footprint, e.g. one measured while the model leaked. When something outside Memorize (a game) pushes the card past the ceiling, idle models are unloaded.
 Likewise when available RAM drops below `ram_low_gb` (3 GB): idle models are unloaded, the biggest RAM users first,
 before the system has to swap.
+
+A program that needs VRAM at a moment it can name can reserve it: `POST /admin/vram/reserve {"gb"}` (admin `models:
+all`) unloads models until that much of the card is free, idle and low-priority ones first and ones in use if they
+must, and keeps loads short of it until `{"gb": 0}` lifts it. Sunshine uses it through `tools/sunshine-prep.sh`, so
+starting a stream on a full card stops a model rather than the stream failing for want of encoder memory. In
+`~/.config/sunshine/sunshine.conf`:
+
+```ini
+global_prep_cmd = [{"do":"/path/to/memorize/tools/sunshine-prep.sh 1.5","undo":"/path/to/memorize/tools/sunshine-prep.sh 0"}]
+```
+
+The script reads its key from `state/sunshine.key` (make one in the web UI with admin models: all and no models). The
+reserve lasts while the Sunshine app runs (a client that disconnects and resumes keeps it), until the app is quit.
 
 A model that waits for another one's load (loads go one at a time) has its GGUF files read ahead meanwhile, and a set
 being warmed has all its members' files read at once, so each load finds them in the OS file cache: read cold from a
