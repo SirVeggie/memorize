@@ -99,14 +99,14 @@ and `max`, which outranks every set. Memorize takes the room from under the ceil
   accounts for (the driver's reserve).
 
 Sunshine reserves dynamically at `max` through `tools/sunshine-prep.sh`: its own use (measured by process name) plus
-0.3 GB, and 1.5 GB in all while a stream starts. So starting a stream on a full card unloads a model rather than the
-stream failing for want of encoder memory, and once the encoder has settled only 0.3 GB more is kept for it. In `~/.config/sunshine/sunshine.conf`:
+0.2 GB, and 0.75 GB in all while a stream starts (a 4K 60 Hz stream held at 0.48 GB). So starting a stream on a full card unloads a model rather than the
+stream failing for want of encoder memory, and once the encoder has settled only 0.2 GB more is kept for it. In `~/.config/sunshine/sunshine.conf`:
 
 ```ini
-global_prep_cmd = [{"do":"/path/to/memorize/tools/sunshine-prep.sh 1.5","undo":"/path/to/memorize/tools/sunshine-prep.sh 0"}]
+global_prep_cmd = [{"do":"/path/to/memorize/tools/sunshine-prep.sh","undo":"/path/to/memorize/tools/sunshine-prep.sh 0"}]
 ```
 
-The script takes the initial and headroom sizes as arguments (`sunshine-prep.sh 1.5 0.3`) and reads its key from
+The script takes the initial and headroom sizes as arguments (`sunshine-prep.sh 0.75 0.2`) and reads its key from
 `state/sunshine.key` (a key with admin vram: max and no models). The reservation lasts while the Sunshine app runs
 until the app is quit; its
 release drops it and its kill restarts Sunshine (`tools/sunshine-restart.sh`, through Hyprland when it runs): the
