@@ -149,7 +149,9 @@ class Worker:
         cmd = [expand(part, self.port) for part in cfg.cmd]
         exe = Path(cmd[0])
         if not exe.is_absolute() and (cfg.cwd / exe).exists():
-            cmd[0] = str((cfg.cwd / exe).resolve())
+            # abspath, not resolve(): a Linux venv's python is a symlink to the base interpreter, and following it
+            # loses the venv
+            cmd[0] = os.path.abspath(cfg.cwd / exe)
         log(f"starting {cfg.category}:{self.name} on port {self.port}")
         started = time.monotonic()
         self.proc = machine.spawn(cmd, cfg.cwd, env)
