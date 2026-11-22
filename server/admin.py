@@ -175,15 +175,38 @@ async def scheduler_status(gpu: dict[str, Any], sees, p: auth.Principal) -> dict
     per = gpu.get("per_pid") or {}
     reservations = [r.public(per, SCHED.reserve_priority[r.level]) for r in RESERVE.items.values()
                     if p.level("stats") == "all" or (p.key is not None and r.key == p.key.name)]
+    processes = other_processes(per, used) if p.level("stats") == "all" else []
     return {
         "budget": {"ceiling": SCHED.vram_ceiling, "used": used, "ours": ours, "others": max(0, used - ours),
-                   "reserved": SCHED.reserved, "free": SCHED.vram_ceiling - used - SCHED.reserved,
+                   "reserved": SCHED.reserved, "processes": processes, "free": SCHED.vram_ceiling - used - SCHED.reserved,
                    "ram_reserve": SCHED.ram_reserve,
                    "units": [{"name": u.name, "slot": u.slot, "vram": u.vram, "ram": u.ram, "inflight": u.inflight,
                               "rank": SCHED.rank(u.name, now)[0], "protected": SCHED.rank(u.name, now)[1]} for u in units]},
         "reservations": reservations, "sets": sets, "decisions": [d for d in list(SCHED.decisions)[:80] if sees(d["model"])],
         "loading": LOAD_LOCK.locked(),
     }
+
+
+def other_processes(per: dict[int, int], used: int) -> list[dict[str, Any]]:
+    """The card's other users, biggest first (the detail behind "other apps"), and what no process accounts for: the
+    driver's own reserve and memory it doesn't assign. Memorize's own helpers (the GPU warmer) are marked as such."""
+    models = {pid for c in ALL_CATEGORIES if c.current is not None and c.current.alive()
+              for pid in process_tree(c.current.proc.pid)}
+    own = set(process_tree(os.getpid()))
+    out = []
+    for pid, vram in per.items():
+        if pid in models or vram <= 0:
+            continue
+        try:
+            name = psutil.Process(pid).name() if psutil is not None else str(pid)
+        except psutil.Error:
+            name = "exited"
+        out.append({"pid": pid, "name": name, "vram": vram, "memorize": pid in own, "reservation": RESERVE.owner(pid)})
+    out.sort(key=lambda x: -x["vram"])
+    if per:
+        out.append({"pid": None, "name": "driver and unassigned", "vram": max(0, used - sum(per.values())),
+                    "memorize": False, "reservation": None})
+    return out
 
 
 @router.get("/admin/status")
@@ -298,7 +321,9 @@ async def admin_footprint_reset(body: AdminModel, request: Request) -> dict:
 # ---- VRAM reservations ------------------------------------------------------ #
 class AdminReserve(BaseModel):
     name: str
-    gb: float  # 0 lifts it
+    gb: float | None = None  # a fixed size; 0 lifts it. Leave it out for a dynamic reservation
+    dynamic: dict[str, float] | None = None  # {"initial_gb", "headroom_gb", "settle_s", "initial_s"}, see reserve.py
+    usage: dict[str, Any] | None = None  # how to measure its program: {"pids"}, {"process"} or {"url"}
     priority: str | None = None  # low / high / max, at most the key's vram level (the default)
     pid: int | None = None  # the program that uses the room: what it grows by comes out of it; it ends when that exits
     release: dict[str, Any] | None = None  # graceful: {"url"}, {"command"}, {"signal"} or {"drop": true}
@@ -324,7 +349,7 @@ async def admin_vram_reserve(body: AdminReserve, request: Request) -> dict:
     old = RESERVE.items.get(body.name)
     if old is not None:
         may_touch(p, old)
-    if body.gb <= 0:
+    if body.gb is not None and body.gb <= 0:
         if old is not None:
             RESERVE.drop(body.name, f"lifted by the {p.who}")
         return {"name": body.name, "reserved": False}
@@ -334,24 +359,38 @@ async def admin_vram_reserve(body: AdminReserve, request: Request) -> dict:
     if level not in reserve.LEVELS or not auth.at_least("vram", p.level("vram"), level):
         raise HTTPException(403 if level in reserve.LEVELS else 400,
                             f"priority must be one of {', '.join(reserve.LEVELS)}, at most this key's ({p.level('vram')})")
+    if (body.gb is None) == (body.dynamic is None):
+        raise HTTPException(400, "give either gb (a fixed size) or dynamic (its program's use plus headroom)")
+    dyn = body.dynamic or {}
+    unknown = set(dyn) - {"initial_gb", "headroom_gb", "settle_s", "initial_s"}
+    if unknown or any(not isinstance(v, (int, float)) or v < 0 for v in dyn.values()):
+        raise HTTPException(400, "dynamic takes initial_gb, headroom_gb, settle_s and initial_s, none negative")
+    if body.dynamic is not None and body.pid is None and body.usage is None:
+        raise HTTPException(400, "a dynamic reservation needs its program: a pid or a usage source")
     total = (await GPU.read()).get("total")
-    if total and body.gb * scheduler.GB > total:
-        raise HTTPException(400, f"gb is more than the card has ({total / scheduler.GB:.1f} GB)")
+    if total and max(body.gb or 0, dyn.get("initial_gb", 0), dyn.get("headroom_gb", 0)) * scheduler.GB > total:
+        raise HTTPException(400, f"that's more than the card has ({total / scheduler.GB:.1f} GB)")
     started = None
     if body.pid is not None:
         try:
             started = psutil.Process(body.pid).create_time() if psutil is not None else None
         except psutil.Error:
             raise HTTPException(400, f"no process {body.pid}")
+    usage = reserve.clean_usage(body.usage)
     release = reserve.clean_method(body.release, "release", body.pid)
     kill = reserve.clean_method(body.kill, "kill", body.pid)
     if level != "max" and not (release and kill):
         raise HTTPException(400, "below max priority, a reservation needs release and kill methods: Memorize may take "
                                  "it back for a higher-priority load")
-    r = reserve.Reservation(body.name, int(body.gb * scheduler.GB), level, p.key.name if p.key else None, body.pid,
-                            started, release=release, kill=kill, grace_s=max(1.0, min(120.0, body.grace_s)))
+    gb = scheduler.GB
+    r = reserve.Reservation(body.name, int((body.gb or 0) * gb), level, p.key.name if p.key else None, body.pid,
+                            started, usage, dynamic=body.dynamic is not None, initial=int(dyn.get("initial_gb", 0) * gb),
+                            headroom=int(dyn.get("headroom_gb", 0) * gb), settle_s=float(dyn.get("settle_s", 10)),
+                            initial_s=float(dyn.get("initial_s", 120)), release=release, kill=kill,
+                            grace_s=max(1.0, min(120.0, body.grace_s)))
     unloaded = await reserve_vram(r)
-    return {"name": r.name, "reserved": True, "gb": body.gb, "priority": level, "unloaded": unloaded}
+    per = (await GPU.read()).get("per_pid") or {}
+    return {"reserved": True, "unloaded": unloaded} | r.public(per, SCHED.reserve_priority[level])
 
 
 @router.post("/admin/vram/release")

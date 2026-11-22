@@ -3,8 +3,10 @@ server). A reservation has a priority (its key's `vram` admin level: low, high o
 a loaded model: it may unload models and lower reservations when it's made, and a higher-priority load may take it back
 later, first by its `release` method, then, after `grace_s`, by its `kill` method.
 
-The room it keeps shrinks as its program (`pid`, with its children) grows on the card, so VRAM isn't counted twice, and
-it ends when that program exits. Reservations are kept in state/reservations.json across restarts."""
+Its program's VRAM is measured from its `usage` source (pids, a process name or a url; else its pid and children), so
+it isn't counted twice: a fixed reservation's room shrinks as the program grows into it, and a dynamic one is the
+program's use plus headroom (at least `initial` while it starts). It ends when that program exits. Reservations are
+kept in state/reservations.json across restarts."""
 from __future__ import annotations
 
 import asyncio
@@ -55,15 +57,65 @@ def clean_method(value: Any, what: str, pid: int | None) -> dict[str, Any] | Non
     return {kind: arg}
 
 
+def clean_usage(value: Any) -> dict[str, Any] | None:
+    """How to measure the program's VRAM: {"pids": [..]} (each with its children), {"process": "name"} (every process
+    of that name, found again each time, so a restart or a process outside the caller's tree counts), or {"url"} (a
+    local GET answering {"vram": bytes} or {"vram_gb"}). None: the reservation's pid and its children."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or len(value) != 1:
+        raise HTTPException(400, 'usage must be one of {"pids"}, {"process"}, {"url"}')
+    kind, arg = next(iter(value.items()))
+    if kind == "pids":
+        if not isinstance(arg, list) or not arg or not all(isinstance(p, int) for p in arg):
+            raise HTTPException(400, "usage.pids must be a list of process ids")
+        if psutil is not None and not any(psutil.pid_exists(p) for p in arg):
+            raise HTTPException(400, "none of usage.pids runs")
+    elif kind == "process":
+        if not isinstance(arg, str) or not arg:
+            raise HTTPException(400, "usage.process must be a process name")
+    elif kind == "url":
+        if not isinstance(arg, str) or urlparse(arg).scheme not in ("http", "https") or urlparse(arg).hostname not in LOCAL_HOSTS:
+            raise HTTPException(400, "usage.url must be an http(s) URL on this machine")
+    else:
+        raise HTTPException(400, f"unknown usage source '{kind}'")
+    return {kind: arg}
+
+
+_by_name: dict[str, tuple[float, list[int]]] = {}
+
+
+def pids_named(name: str) -> list[int]:
+    """The processes called `name`, looked up at most every 2 s."""
+    at, pids = _by_name.get(name, (0.0, []))
+    if time.monotonic() - at > 2 and psutil is not None:
+        pids = [p.pid for p in psutil.process_iter(["name"]) if p.info["name"] == name]
+        _by_name[name] = (time.monotonic(), pids)
+    return pids
+
+
+GROWING = 32 * 2**20  # less than this counts as level, not growth
+
+
 @dataclass
 class Reservation:
     name: str
-    size: int  # bytes kept for the program
+    size: int  # bytes kept for the program; 0 for a dynamic one
     level: str  # low / high / max
     key: str | None  # the key that made it (None: the web UI)
-    pid: int | None = None
+    pid: int | None = None  # its program: the reservation ends when it exits
     started: float | None = None  # the pid's create time, so a reused pid isn't taken for it
-    base: int = 0  # the program's VRAM when the reservation was made; what it adds past this comes out of the room
+    usage_from: dict[str, Any] | None = None  # how its VRAM is measured (clean_usage); None: pid and its children
+    # Dynamic: no size; it's what the program uses plus headroom, and at least `initial` (in all) until the program's
+    # VRAM has grown and then held level for settle_s, or for initial_s at most.
+    dynamic: bool = False
+    initial: int = 0
+    headroom: int = 0
+    settle_s: float = 10.0
+    initial_s: float = 120.0
+    base: int = 0  # the program's VRAM when the reservation was made
+    peak: int = 0
+    last_growth: float = 0.0
     release: dict[str, Any] | None = None
     kill: dict[str, Any] | None = None
     grace_s: float = 15.0
@@ -72,36 +124,85 @@ class Reservation:
 
     def __post_init__(self) -> None:
         self.gone = asyncio.Event()  # set when it ends, for whoever waits on a release
+        self.reported = 0  # the last value from a usage url
+
+    def pids(self) -> list[int]:
+        """The processes whose VRAM counts as its program's."""
+        kind, arg = next(iter(self.usage_from.items())) if self.usage_from else (None, None)
+        roots = arg if kind == "pids" else pids_named(arg) if kind == "process" else [self.pid] if self.pid else []
+        return [p for root in roots for p in process_tree(root)]
 
     def alive(self) -> bool:
-        """Its program still runs (always true without a pid)."""
-        if self.pid is None or psutil is None:
+        """Its program still runs: the pid, else any of its usage pids or named processes (always true otherwise)."""
+        if psutil is None:
             return True
-        try:
-            p = psutil.Process(self.pid)
-            return p.is_running() and (self.started is None or abs(p.create_time() - self.started) < 1)
-        except psutil.Error:
-            return False
+        if self.pid is not None:
+            try:
+                p = psutil.Process(self.pid)
+                return p.is_running() and (self.started is None or abs(p.create_time() - self.started) < 1)
+            except psutil.Error:
+                return False
+        kind, arg = next(iter(self.usage_from.items())) if self.usage_from else (None, None)
+        if kind == "pids":
+            return any(psutil.pid_exists(p) for p in arg)
+        if kind == "process":
+            return bool(pids_named(arg))
+        return True
 
     def usage(self, per_pid: dict[int, int]) -> int:
-        return sum(per_pid.get(p, 0) for p in process_tree(self.pid)) if self.pid is not None else 0
+        if self.usage_from and "url" in self.usage_from:
+            return self.reported
+        return sum(per_pid.get(p, 0) for p in self.pids())
 
-    def growth(self, per_pid: dict[int, int]) -> int:
-        return max(0, self.usage(per_pid) - self.base)
+    async def poll(self) -> None:
+        """Ask a usage url for the program's VRAM."""
+        if not (self.usage_from and "url" in self.usage_from):
+            return
+        try:
+            async with httpx.AsyncClient(timeout=2) as c:
+                d = (await c.get(self.usage_from["url"])).json()
+            self.reported = int(d["vram"]) if "vram" in d else int(float(d["vram_gb"]) * 2**30)
+        except Exception:
+            pass  # keep the last value
+
+    def observe(self, used: int, now: float) -> None:
+        if used > self.peak + GROWING:
+            self.peak, self.last_growth = used, now
+
+    def starting(self, now: float) -> bool:
+        """A dynamic reservation still holds its initial size: its program hasn't grown and settled yet."""
+        if not self.dynamic or not self.initial or now - self.since > self.initial_s:
+            return False
+        grew = self.peak > self.base + GROWING
+        return not (grew and now - self.last_growth >= self.settle_s)
 
     def room(self, per_pid: dict[int, int]) -> int:
-        """What's still kept free for it: the size less what the program has taken since."""
-        return 0 if self.state == "killing" else max(0, self.size - self.growth(per_pid))
+        """What's kept free for it beyond what its program uses."""
+        if self.state == "killing":
+            return 0
+        used = self.usage(per_pid)
+        if not self.dynamic:  # what the program takes after the reservation comes out of its size
+            return max(0, self.size - max(0, used - self.base))
+        total = used + self.headroom
+        if self.starting(time.time()):
+            total = max(total, self.initial)
+        return max(0, total - used)
 
     def frees(self, per_pid: dict[int, int]) -> int:
-        """What taking it back would free: its room, and what its program took under it unless it's only dropped."""
-        dropped = self.release == {"drop": True} and not self.kill
-        return self.room(per_pid) + (0 if dropped else min(self.size, self.growth(per_pid)))
+        """What taking it back would free: its room, and what its program uses unless it's only dropped."""
+        if self.release == {"drop": True} and not self.kill:
+            return self.room(per_pid)
+        used = self.usage(per_pid)
+        return self.room(per_pid) + (used if self.dynamic else min(self.size, max(0, used - self.base)))
 
     def public(self, per_pid: dict[int, int], priority: int) -> dict[str, Any]:
-        return {"name": self.name, "gb": round(self.size / 2**30, 2), "size": self.size, "level": self.level,
-                "priority": priority, "key": self.key, "pid": self.pid, "since": self.since, "state": self.state,
-                "room": self.room(per_pid), "used": self.growth(per_pid), "grace_s": self.grace_s,
+        used, room = self.usage(per_pid), self.room(per_pid)
+        return {"name": self.name, "level": self.level, "priority": priority, "key": self.key, "pid": self.pid,
+                "since": self.since, "state": self.state, "dynamic": self.dynamic,
+                "size": used + room if self.dynamic else self.size, "room": room, "used": used,
+                "initial": self.initial, "headroom": self.headroom, "starting": self.starting(time.time()),
+                "usage": next(iter(self.usage_from), None) if self.usage_from else ("pid" if self.pid else None),
+                "grace_s": self.grace_s,
                 "release": next(iter(self.release), None) if self.release else None,
                 "kill": next(iter(self.kill), None) if self.kill else None}
 
@@ -151,7 +252,18 @@ class Reservations:
     def reap(self) -> None:
         """End the reservations whose program has exited."""
         for r in [r for r in self.items.values() if not r.alive()]:
-            self.drop(r.name, f"its program (pid {r.pid}) exited")
+            self.drop(r.name, f"its program ({f'pid {r.pid}' if r.pid else 'every process it measured'}) exited")
+
+    async def poll(self, per_pid: dict[int, int]) -> None:
+        """Every few seconds (core.monitor): read usage urls and follow each program's growth."""
+        await asyncio.gather(*(r.poll() for r in self.items.values()))
+        now = time.time()
+        for r in self.items.values():
+            r.observe(r.usage(per_pid), now)
+
+    def owner(self, pid: int) -> str | None:
+        """The reservation whose program `pid` is, if any."""
+        return next((r.name for r in self.items.values() if pid in r.pids()), None)
 
 
 async def run_method(r: Reservation, method: dict[str, Any], action: str, reason: str, log) -> None:

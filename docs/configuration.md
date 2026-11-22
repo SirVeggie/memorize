@@ -82,23 +82,31 @@ and `max`, which outranks every set. Memorize takes the room from under the ceil
 - If it isn't free, the reservation unloads what its priority outranks: idle models, models of lower-priority sets and
   lower reservations, never a live set or a model with requests in flight. `max` takes whatever it must, in-flight
   requests included. If that can't free enough, it's refused (409) and nothing is unloaded.
-- While it's held, loads leave its room free, and the room shrinks by what its program (`pid`, with its children)
-  takes on the card, so its VRAM isn't counted twice. It ends when the program exits, when it's lifted (`gb: 0`), or
-  when it's taken back. It's kept across Memorize restarts.
+- While it's held, loads leave its room free. Its program's VRAM is measured from its `usage` source: listed pids
+  (with their children), a process name (found again each time, so a restart or a process outside the caller's tree
+  counts), or a local URL that reports it; else its `pid` and children. So its VRAM isn't counted twice: a fixed
+  reservation (`gb`) shrinks by what the program takes after it was made, and a **dynamic** one is the program's use
+  plus `headroom_gb`, at least `initial_gb` in all while the program starts, until its VRAM has grown and then held
+  level for `settle_s` (10 s), or for `initial_s` (120 s) at most.
+- It ends when the program exits, when it's lifted (`gb: 0`), or when it's taken back. It's kept across restarts.
 - A load of a higher priority can take it back like an idle model: first its `release` method (a POST to a local URL,
   a command, a signal to its pid, or `drop`: the reservation just ends), then, if the program hasn't let go within
   `grace_s`, its `kill` method, and SIGKILL if a signal didn't stop it. Below `max` both methods are required.
-- **Release** and **Kill** on the Overview tab do the same by hand.
+- **Release** and **Kill** on the Overview tab do the same by hand. There, **other apps** under the VRAM budget opens
+  the per-process detail: every other program on the card, which reservation it belongs to, and what no process
+  accounts for (the driver's reserve).
 
-Sunshine reserves 1.5 GB at `max` through `tools/sunshine-prep.sh`, so starting a stream on a full card unloads a
-model rather than the stream failing for want of encoder memory. In `~/.config/sunshine/sunshine.conf`:
+Sunshine reserves dynamically at `max` through `tools/sunshine-prep.sh`: its own use (measured by process name) plus
+0.3 GB, and 1.5 GB in all while a stream starts. So starting a stream on a full card unloads a model rather than the
+stream failing for want of encoder memory, and once the encoder has settled only 0.3 GB more is kept for it. In `~/.config/sunshine/sunshine.conf`:
 
 ```ini
 global_prep_cmd = [{"do":"/path/to/memorize/tools/sunshine-prep.sh 1.5","undo":"/path/to/memorize/tools/sunshine-prep.sh 0"}]
 ```
 
-The script reads its key from `state/sunshine.key` (a key with admin vram: max and no models). The reservation lasts
-while the Sunshine app runs (a client that disconnects and resumes needs the room again) until the app is quit; its
+The script takes the initial and headroom sizes as arguments (`sunshine-prep.sh 1.5 0.3`) and reads its key from
+`state/sunshine.key` (a key with admin vram: max and no models). The reservation lasts while the Sunshine app runs
+until the app is quit; its
 release drops it and its kill restarts Sunshine (`tools/sunshine-restart.sh`, through Hyprland when it runs): the
 stream ends and the encoder's VRAM is freed, but Sunshine is back within seconds for the next connection.
 

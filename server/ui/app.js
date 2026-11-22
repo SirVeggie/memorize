@@ -121,6 +121,7 @@
   const timerChoice = {};   // model -> chosen timer value, kept across re-renders
   const llmFilter = { q: "", loadedOnly: false };
   let recentFilter = "";
+  let showProcs = false;    // the per-process detail behind "other apps"
 
   function editing() {
     const a = document.activeElement;
@@ -170,17 +171,22 @@
     bar += `<i class="over" style="width:${100 - w(b.ceiling)}%"></i>`;
     $("budget").innerHTML = bar;
     $("budget-note").innerHTML = s.loading ? '<span class="state loading"><i></i>loading a model</span>' : `ceiling ${gb(b.ceiling)}`;
-    $("budget-facts").innerHTML = `<span><b>${gb(b.used)}</b> used</span><span><b>${gb(Math.max(0, b.free))}</b> free under the ceiling</span><span>Memorize <b>${gb(b.ours)}</b></span><span>other apps <b>${gb(b.others)}</b></span>${b.reserved ? `<span>reserved <b>${gb(b.reserved)}</b></span>` : ""}` +
+    $("procs").hidden = !showProcs || !(b.processes && b.processes.length);
+    if (!$("procs").hidden) $("procs").innerHTML = `<table><tr><th>Process</th><th class="num">PID</th><th class="num">VRAM</th><th></th></tr>${b.processes.map((x) =>
+      `<tr><td><span class="${x.pid ? "name" : "muted"}">${esc(x.name)}</span></td><td class="num">${x.pid ?? "–"}</td><td class="num">${gb(x.vram)}</td>
+      <td>${x.memorize ? '<span class="chip ghost">Memorize</span>' : ""}${x.reservation ? `<span class="chip ghost">reserved · ${esc(x.reservation)}</span>` : ""}</td></tr>`).join("")}</table>`;
+    $("budget-facts").innerHTML = `<span><b>${gb(b.used)}</b> used</span><span><b>${gb(Math.max(0, b.free))}</b> free under the ceiling</span><span>Memorize <b>${gb(b.ours)}</b></span>${b.processes && b.processes.length ? `<button class="btn btn-ghost small" id="procs-toggle" aria-expanded="${showProcs}">other apps <b>${gb(b.others)}</b> ${showProcs ? "▴" : "▾"}</button>` : `<span>other apps <b>${gb(b.others)}</b></span>`}${b.reserved ? `<span>reserved <b>${gb(b.reserved)}</b></span>` : ""}` +
       b.units.filter((u) => u.vram > 64 * 2 ** 20).map((u, i) => `<span class="legend"><i style="background:${PALETTE[i % PALETTE.length]}"></i>${esc(u.name)} <b>${gb(u.vram)}</b>${u.protected ? " · protected" : ""}</span>`).join("");
   }
 
   function renderReservations(list) {
     $("reservations-panel").hidden = !list.length;
     if (!list.length) return;
-    $("reservations").innerHTML = `<div class="scroll"><table><tr><th>Program</th><th>Priority</th><th class="num">Reserved</th><th class="num">Kept free</th><th>Since</th><th></th></tr>${list.map((r) => `
+    $("reservations").innerHTML = `<div class="scroll"><table><tr><th>Program</th><th>Priority</th><th class="num">Reserved</th><th class="num">In use</th><th class="num">Kept free</th><th>Since</th><th></th></tr>${list.map((r) => `
       <tr><td><span class="name">${esc(r.name)}</span>${r.pid ? ` <span class="sub">pid ${r.pid}</span>` : ""}${r.key ? `<div class="sub">${esc(r.key)}</div>` : ""}</td>
       <td><span class="chip ghost ${r.level === "max" ? "warn" : ""}">${esc(r.level)}</span></td>
-      <td class="num">${gb(r.size)}</td><td class="num">${gb(r.room)}${r.used ? `<div class="sub">${gb(r.used)} in use</div>` : ""}</td>
+      <td class="num">${gb(r.size)}${r.dynamic ? `<div class="sub">${r.starting ? `starting · at least ${gb(r.initial)}` : `use + ${gb(r.headroom)}`}</div>` : ""}</td>
+      <td class="num">${gb(r.used)}</td><td class="num">${gb(r.room)}</td>
       <td class="wrap">${ago(r.since)}</td>
       <td><div class="actions">${r.state !== "held" ? `<span class="state loading"><i></i>${r.state}</span>`
         : `<button class="btn" data-reserve="${esc(r.name)}" data-force="0">Release</button>${r.kill ? `<button class="btn btn-ghost" data-reserve="${esc(r.name)}" data-force="1">Kill</button>` : ""}`}</div></td></tr>`).join("")}</table></div>`;
@@ -301,6 +307,11 @@
   }
 
   // model and set actions
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#procs-toggle")) return;
+    showProcs = !showProcs;
+    if (last) renderBudget(last.scheduler);
+  });
   document.addEventListener("click", async (e) => {
     const act = e.target.closest("button[data-act]");
     const set = e.target.closest("button[data-set]");

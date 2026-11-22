@@ -47,9 +47,16 @@ scheduled is in [configuration](configuration.md#vram-reservations).
 
 ```json
 POST /admin/vram/reserve
-{"name": "sunshine", "gb": 1.5, "priority": "max", "pid": 1234,
- "release": {"drop": true}, "kill": {"signal": "TERM"}, "grace_s": 5}
+{"name": "sunshine", "priority": "max", "pid": 1234, "usage": {"process": "sunshine"},
+ "dynamic": {"initial_gb": 1.5, "headroom_gb": 0.3},
+ "release": {"drop": true}, "kill": {"command": ["/path/to/memorize/tools/sunshine-restart.sh"]}, "grace_s": 5}
 ```
+
+- The size: `gb` (fixed), or `dynamic` (the program's use plus `headroom_gb`; at least `initial_gb` in all until its
+  VRAM has grown and held level for `settle_s`, default 10, or for `initial_s`, default 120).
+- `usage`: how to measure the program's VRAM. `{"pids": [..]}` (with their children), `{"process": "name"}`, or
+  `{"url": "http://127.0.0.1:…"}` (a GET answering `{"vram": bytes}` or `{"vram_gb"}`, read every few seconds).
+  Default: `pid` and its children. A dynamic reservation needs one of them.
 
 - `priority`: `low`, `high` or `max`, at most the key's `vram` level (the default).
 - `pid`: the program using the room. Optional; with it the room shrinks as it grows on the card, and the reservation
@@ -61,7 +68,8 @@ POST /admin/vram/reserve
 - The same `name` replaces the reservation; `"gb": 0` lifts it. 409 when that much can't be freed at that priority.
 
 `POST /admin/vram/release {"name", "force"}` takes one back (force: straight to kill). Reservations show in
-`GET /admin/status` under `scheduler.reservations`, and their room as `scheduler.budget.reserved`.
+`GET /admin/status` under `scheduler.reservations` (`size`, `used`, `room`, `starting`), their room as
+`scheduler.budget.reserved`, and, with stats "all", every other program on the card in `scheduler.budget.processes`.
 
 ## LLMs (`/llm/v1`)
 

@@ -786,6 +786,7 @@ async def monitor() -> None:
         ticks += 1
         try:
             RESERVE.reap()
+            await RESERVE.poll((await GPU.read(fresh=False)).get("per_pid") or {})
             units, gpu = await measure_units(fresh=True)
             for u in units:
                 SCHED.observe(u.name, u.vram, u.ram)
@@ -846,9 +847,11 @@ async def reserve_vram(r: reserve.Reservation) -> list[str]:
     async with LOAD_LOCK:
         units, gpu = await measure_units(reservations=True)
         per = gpu.get("per_pid") or {}
-        r.base = r.usage(per)
+        await r.poll()
+        r.base = r.peak = r.usage(per)
+        r.last_growth = time.time()
         others = RESERVE.room(per, skip=r.name)
-        short = (gpu.get("used") or 0) + others + r.size - SCHED.vram_ceiling
+        short = (gpu.get("used") or 0) + others + r.room(per) - SCHED.vram_ceiling
         now = time.monotonic()
         candidates, blockers = [], []
         for u in units:
@@ -871,14 +874,16 @@ async def reserve_vram(r: reserve.Reservation) -> list[str]:
             freed += u.vram
         if freed < short:
             who = ", ".join(u.name for *_, u in blockers) or "nothing Memorize could unload"
-            reason = (f"{r.size / scheduler.GB:.1f} GB at priority {r.level} doesn't fit: "
+            reason = (f"{r.room(per) / scheduler.GB:.1f} GB at priority {r.level} doesn't fit: "
                       f"{(short - freed) / scheduler.GB:.1f} GB short. In use or higher priority: {who}")
             SCHED.log("refused", f"reservation {r.name}", reason)
             raise HTTPException(409, reason)
-        await evict(chosen, f"{r.size / scheduler.GB:.1f} GB of VRAM reserved for {r.name} ({r.level})")
+        await evict(chosen, f"{r.room(per) / scheduler.GB:.1f} GB of VRAM reserved for {r.name} ({r.level})")
         RESERVE.put(r)
-    SCHED.log("reserved", f"reservation {r.name}", f"{r.size / scheduler.GB:.1f} GB, priority {r.level}")
-    log(f"VRAM reservation {r.name}: {r.size / scheduler.GB:.1f} GB at {r.level}"
+    size = (f"its use ({r.base / scheduler.GB:.2f} GB) + {r.headroom / scheduler.GB:.1f} GB, at least "
+            f"{r.initial / scheduler.GB:.1f} GB while starting" if r.dynamic else f"{r.size / scheduler.GB:.1f} GB")
+    SCHED.log("reserved", f"reservation {r.name}", f"{size}, priority {r.level}")
+    log(f"VRAM reservation {r.name}: {size} at {r.level}"
         + (f" (pid {r.pid})" if r.pid else "") + (f", unloaded {', '.join(u.name for u in chosen)}" if chosen else ""))
     return [u.name for u in chosen]
 
