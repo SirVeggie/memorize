@@ -7,11 +7,12 @@ import asyncio
 import contextlib
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 
 def log(msg: str) -> None:
@@ -70,19 +71,58 @@ class KillOnCloseJob:
 JOB = KillOnCloseJob()
 
 
-def _die_with_parent() -> None:  # runs in the child before exec (Linux)
-    import ctypes
-    ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+PRIORITIES = {"normal": (0, 0x20), "low": (10, 0x4000), "idle": (19, 0x40)}  # Linux nice, Windows priority class
+OOM_SCORE_ADJ = 300  # when RAM runs out, the kernel kills a worker (reloaded on the next request) before the desktop
 
 
-def spawn(cmd: list[str], cwd: Any, env: dict[str, str], **popen: Any) -> subprocess.Popen:
+def _child_setup(nice: int) -> Callable[[], None]:
+    def setup() -> None:  # runs in the child before exec (Linux)
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        with contextlib.suppress(OSError):
+            with open("/proc/self/oom_score_adj", "w") as f:
+                f.write(str(OOM_SCORE_ADJ))
+        if nice > os.getpriority(os.PRIO_PROCESS, 0):  # absolute (Memorize itself may run raised); before exec, so
+            os.setpriority(os.PRIO_PROCESS, 0, nice)    # every thread the worker starts has it
+    return setup
+
+
+_scopes: bool | None = None
+
+
+def scopes_available() -> bool:
+    """Linux with a systemd user session: workers can run in their own scope, with a memory cap. Their own scope also
+    means systemd-oomd, under memory pressure, kills that one worker rather than whatever runs Memorize."""
+    global _scopes
+    if _scopes is None:
+        _scopes = False
+        if sys.platform != "win32" and shutil.which("systemd-run"):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                _scopes = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "true"],
+                                         capture_output=True, timeout=10).returncode == 0
+        if not _scopes and sys.platform != "win32":
+            log("no systemd user session: workers run without a memory cap")
+    return _scopes
+
+
+def spawn(cmd: list[str], cwd: Any, env: dict[str, str], priority: str = "normal", ram_max: int = 0,
+          unit: str = "", **popen: Any) -> subprocess.Popen:
     """Start a worker that dies with Memorize, even if Memorize crashes. On Linux it leads its own process group, so
-    stop() reaches its children too; the death signal covers the worker itself (its children go with stop())."""
+    stop() reaches its children too; the death signal covers the worker itself (its children go with stop()).
+    priority: normal, low or idle CPU priority. ram_max (bytes, Linux with systemd only): the worker runs in its own
+    scope (memorize-<unit>: give it something unique, like name and port), where the kernel stops it once it's past
+    that and has a quarter of it in swap as well, instead of the whole system swapping. (Swap here is often zram,
+    which is RAM too; without the swap limit a runaway worker just moves into it.)"""
+    nice, win_class = PRIORITIES.get(priority, PRIORITIES["normal"])
     if sys.platform == "win32":
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, **popen)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, creationflags=win_class, **popen)
         JOB.add(proc)
         return proc
-    return subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True, preexec_fn=_die_with_parent, **popen)
+    if ram_max and scopes_available():  # systemd-run --scope execs the command itself: same pid, same group
+        name = re.sub(r"[^\w.-]", "-", unit or os.path.basename(cmd[0]))
+        cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit=memorize-{name}",
+               "-p", f"MemoryMax={ram_max}", "-p", f"MemorySwapMax={ram_max // 4}", "--", *cmd]
+    return subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True, preexec_fn=_child_setup(nice), **popen)
 
 
 def stop(proc: subprocess.Popen, force: bool = False) -> None:

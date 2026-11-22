@@ -29,8 +29,11 @@ is marked and the next request restarts it.
 
 ## Memory scheduling
 
-Before any model loads, `scheduler.py` checks that its footprint fits under the VRAM ceiling (`budget` in
-`config.yaml`, 19.5 GB: past that, Windows starts paging GPU memory). If it doesn't:
+Before any model loads, `scheduler.py` checks that its footprint fits under the VRAM ceiling and leaves
+`ram_reserve_gb` of RAM available (`budget` in `config.yaml`; its values can differ per system, `{windows: ..., linux:
+...}`). The ceiling counts the whole card, the desktop included: 19.5 GB on Windows, past which it starts paging GPU
+memory, and 22 GB on Linux, which doesn't page (an allocation past the card fails instead) and whose desktop takes
+~1.5 GB. If it doesn't fit:
 
 1. Loaded models are evicted: idle ones first, then models of lower-priority **sets**, longest idle and quickest to
    reload first. Models with requests in flight, or in a **live** set, are never evicted. A model that is another
@@ -57,12 +60,28 @@ realtime-voice (90) > a big-LLM set (70) > image-processing (50); models in no s
 
 `warm` lists models whose requests load the rest of the set in the background, into free or idle room only
 (speech input warms realtime-voice's LLM and TTS). A set may raise its own `vram_ceiling_gb` (large-llm: 23 GB,
-since one big model alone on the card runs fine; the 19.5 GB limit is about many processes sharing it).
+since one big model alone on the card runs fine; Windows' 19.5 GB limit is about many processes sharing it).
 
-Footprints are learned: the peak VRAM and private RAM each model used while loaded, saved in `state/footprints.json`.
+Footprints are learned: the peak VRAM and private RAM each model used while loaded, saved in `state/footprints.json`,
+separately per system (Windows counts CUDA's host memory as the process's own, so its RAM figures are far higher).
 Until a model has been measured, `footprints:` in `config.yaml` or, for LLMs, the size of its GGUF files plus its
 context is assumed. **Reset size** on an unloaded model in the web UI (or `POST /admin/footprint/reset`) forgets a
 learned footprint, e.g. one measured while the model leaked. When something outside Memorize (a game) pushes the card past the ceiling, idle models are unloaded.
+Likewise when available RAM drops below `ram_low_gb` (3 GB): idle models are unloaded, the biggest RAM users first,
+before the system has to swap.
+
+A model that waits for another one's load (loads go one at a time) has its GGUF files read ahead meanwhile, and a set
+being warmed has all its members' files read at once, so each load finds them in the OS file cache: read cold from a
+SATA SSD, a 5.6 GB GGUF takes ~11 s. It's skipped when the RAM to cache them isn't free beyond the reserve.
+
+On Linux, each worker starts with `oom_score_adj` 300, so if RAM still runs out the kernel stops a worker (reloaded on
+its next request) before the desktop. With a systemd user session each worker also runs in its own scope,
+`memorize-<model>-<port>.scope`, capped at `worker_ram_max_gb` (12 GB; a model's `ramMax` overrides it) plus a quarter
+of that in swap; past it the kernel stops that worker rather than the system swapping. Its own scope also means
+systemd-oomd, under memory pressure, stops that one worker, not the service that runs Memorize (Keeper here, with
+Scribe in it). Memory-mapped model files don't count against the cap the same way (the kernel drops them first).
+`cpuPriority: low` (or `idle`) runs a worker below normal CPU priority (Linux nice 10 / 19, set absolutely; Windows
+below-normal / idle class), e.g. CPU embeddings, whose bulk runs take every core.
 
 ## LLMs
 

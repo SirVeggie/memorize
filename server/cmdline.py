@@ -23,6 +23,12 @@ def macro_value(name: str, value: object) -> str:
     return os.path.expanduser(text) if text.startswith("~") else text
 
 
+def for_platform(value: object) -> object:
+    """A setting that may differ per system, {windows: ..., linux: ...}; anything else as it is. A missing system's
+    value is None."""
+    return value.get(PLATFORM) if isinstance(value, dict) and set(value) <= {"windows", "linux"} else value
+
+
 def apply_macros(text: str, macros: dict[str, str]) -> str:
     """Replace ${name} with its macro; macros may use other macros. ${PORT} is left for the worker's port."""
     for _ in range(10):

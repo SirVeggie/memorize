@@ -48,7 +48,7 @@ CONFIG_PATH = Path(os.environ.get("MEMORIZE_CONFIG", ROOT / "config.yaml"))
 
 import auth  # noqa: E402
 import scheduler  # noqa: E402
-from cmdline import BUILTIN, apply_macros, macro_value, split_cmd  # noqa: E402
+from cmdline import BUILTIN, apply_macros, for_platform, macro_value, split_cmd  # noqa: E402
 import machine  # noqa: E402
 from machine import GPU, process_tree, psutil, ram_of  # noqa: E402
 from scheduler import Scheduler, Unit  # noqa: E402
@@ -121,6 +121,9 @@ class ModelConfig:
     burst: str | None = None
     burst_at: int = 2
     burst_batch: int | None = None
+    # CPU priority (normal, low, idle): low for batch work on the CPU, so it doesn't slow live speech or the desktop
+    cpu_priority: str = "normal"
+    ram_max: int = 0  # bytes; Linux with systemd: past this the worker is stopped, instead of the system swapping
 
 
 STREAMING_MODES = ("sentence", "native")
@@ -160,7 +163,8 @@ class Worker:
             cmd[0] = os.path.abspath(cfg.cwd / exe)
         log(f"starting {cfg.category}:{self.name} on port {self.port}")
         started = time.monotonic()
-        self.proc = machine.spawn(cmd, cfg.cwd, env)
+        self.proc = machine.spawn(cmd, cfg.cwd, env, priority=cfg.cpu_priority, ram_max=cfg.ram_max,
+                                  unit=f"{self.name}-{self.port}")
         try:
             deadline = started + cfg.start_timeout
             while time.monotonic() < deadline:
@@ -442,6 +446,7 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
     swap_wait = float(raw.get("swapWait", 30))
     post_names = set((raw.get("post") or {}).keys())
     global_macros = {**BUILTIN, **{str(k): macro_value(str(k), v) for k, v in (raw.get("macros") or {}).items()}}
+    ram_max_default = (raw.get("budget") or {}).get("worker_ram_max_gb", 0)  # GB; a model's ramMax overrides it
 
     def build(cat: str, name: str, m: dict) -> ModelConfig:
         macros = {**global_macros, **{str(k): macro_value(str(k), v) for k, v in (m.get("macros") or {}).items()}}
@@ -452,6 +457,10 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
             raise ValueError(f"{name}: streaming must be one of {', '.join(STREAMING_MODES)}")
         if m.get("post") and m["post"] not in post_names:
             raise ValueError(f"{name}: post processor '{m['post']}' is not in the post: section")
+        priority = str(m.get("cpuPriority", "normal"))
+        if priority not in machine.PRIORITIES:
+            raise ValueError(f"{name}: cpuPriority must be one of {', '.join(machine.PRIORITIES)}")
+        ram_max = for_platform(m.get("ramMax", ram_max_default))
         return ModelConfig(
                 name=name,
                 category=cat,
@@ -480,6 +489,8 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
                 burst=m.get("burst"),
                 burst_at=max(1, int(m.get("burstAt", 2))),
                 burst_batch=int(m["burstBatch"]) if m.get("burstBatch") else None,
+                cpu_priority=priority,
+                ram_max=int(float(ram_max or 0) * scheduler.GB),
             )
 
     groups: dict[str, Group] = {}
@@ -573,6 +584,51 @@ def estimate(name: str) -> tuple[int, int] | None:
 SCHED.estimate = estimate
 
 
+def model_files(name: str) -> list[Path]:
+    """The model files on a llama-server command line (weights, projector, draft model)."""
+    cat = category_of(name)
+    if cat is None or name not in cat.models:
+        return []
+    cfg = cat.models[cat.worker_name(name)]
+    files = [Path(cfg.cmd[i + 1]) for i, flag in enumerate(cfg.cmd[:-1]) if flag in MODEL_FILE_FLAGS]
+    return [f if f.is_absolute() else cfg.cwd / f for f in files]
+
+
+_prefetching: dict[Path, int] = {}  # file -> size, being read ahead
+
+
+def prefetch(name: str) -> None:
+    """Read a model's files ahead of its load, in the background, so they're in the OS file cache when the load gets
+    its turn (loads go one at a time; the models are on a SATA SSD here, ~0.5 GB/s, and a file read once stays cached
+    until the RAM is needed). Skipped when the RAM to hold them isn't free beyond the reserve."""
+    for f in model_files(name):
+        try:
+            size = f.stat().st_size
+        except OSError:
+            continue
+        if f in _prefetching or size > free_ram() - sum(_prefetching.values()):
+            continue
+        _prefetching[f] = size
+        asyncio.create_task(_read_through(f, size))
+
+
+async def _read_through(f: Path, size: int) -> None:
+    def read() -> None:
+        buf = bytearray(16 * 2**20)
+        with open(f, "rb", buffering=0) as fh:
+            while fh.readinto(buf):
+                pass
+    try:
+        t0 = time.monotonic()
+        await asyncio.to_thread(read)
+        if time.monotonic() - t0 > 2:  # a quick one was cached already
+            log(f"read {f.name} ahead ({size / scheduler.GB:.1f} GB) in {time.monotonic() - t0:.0f}s")
+    except OSError as e:
+        log(f"reading {f.name} ahead failed: {e}")
+    finally:
+        _prefetching.pop(f, None)
+
+
 async def measure_units(fresh: bool = True) -> tuple[list[Unit], dict[str, Any]]:
     gpu = await GPU.read(fresh=fresh)
     per = gpu.get("per_pid") or {}
@@ -657,6 +713,8 @@ async def admit(options: list[Option], only_idle: bool = False) -> str:
 
 async def admit_model(container: Group | Category, model: str, fallbacks: bool = True, only_idle: bool = False) -> str:
     """Admit a model (a variant loads its base's worker), trying its fallback chain if it doesn't fit."""
+    if LOAD_LOCK.locked():  # it waits for another load: read its files meanwhile
+        prefetch(model)
     options: list[Option] = []
     seen = set()
     m: str | None = model
@@ -686,6 +744,10 @@ def start_warm(trigger: str) -> None:
 
 async def warm_set(set_name: str, members: list[list[str]], only_idle: bool = True) -> None:
     try:
+        known = {n for g in CATEGORIES.values() for n in g.models}
+        for alts in members:  # the members load one after another; their files can be read all at once, now
+            if not any(model_loaded(a) for a in alts if "*" not in a):
+                prefetch(next((a for a in alts if "*" not in a and a in known), ""))
         for alts in members:
             if any(model_loaded(a) for a in alts if "*" not in a):
                 continue
@@ -733,8 +795,31 @@ async def monitor() -> None:
                 if chosen:
                     async with LOAD_LOCK:
                         await evict(chosen, f"GPU use is {over / scheduler.GB:.1f} GB over the ceiling")
+            await relieve_ram(units)
         except Exception as e:
             log(f"monitor: {e!r}")
+
+
+async def relieve_ram(units: list[Unit]) -> None:
+    """When available RAM falls below budget.ram_low (something outside Memorize, or a worker that grew), unload idle
+    models, the biggest RAM users first, before the system has to swap. Models in use or in an active set stay."""
+    if psutil is None or LOAD_LOCK.locked():
+        return
+    short = SCHED.ram_low - psutil.virtual_memory().available
+    if short <= 0:
+        return
+    now = time.monotonic()
+    idle = sorted((u for u in units if not u.inflight and u.ram > 256 * 2**20 and SCHED.rank(u.name, now) == (-1, False)),
+                  key=lambda u: -u.ram)
+    chosen, freed = [], 0
+    for u in idle:
+        if freed >= short:
+            break
+        chosen.append(u)
+        freed += u.ram
+    if chosen:
+        async with LOAD_LOCK:
+            await evict(chosen, f"RAM is low ({psutil.virtual_memory().available / scheduler.GB:.1f} GB available)")
 
 
 async def idle_reaper() -> None:

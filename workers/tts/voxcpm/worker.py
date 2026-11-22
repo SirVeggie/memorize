@@ -48,7 +48,7 @@ DEVICE = os.environ.get("VOXCPM_DEVICE", "cuda")
 if DEVICE.startswith("cuda") and not torch.cuda.is_available():
     print("[voxcpm] CUDA not available, using CPU", flush=True)
     DEVICE = "cpu"
-# torch.compile (needs Triton; this venv has triton-windows). Without it, generation on a 3090 is
+# torch.compile (needs Triton: triton on Linux, triton-windows on Windows). Without it, generation on a 3090 is
 # slower than real time (RTF ~1.6); with it, RTF ~0.66. The first compile takes a few minutes.
 OPTIMIZE = os.environ.get("VOXCPM_OPTIMIZE", "1") == "1"
 VOICES_DIR = Path(os.environ.get("VOXCPM_VOICES", Path(__file__).with_name("voices")))

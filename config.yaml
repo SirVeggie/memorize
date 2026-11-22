@@ -17,6 +17,9 @@
 #                 demand, as the scheduler allows, and takes part of the requests; it unloads by its own ttl.
 #                 High demand: burstAt requests in flight here (default 2), or an embedding request with burstBatch
 #                 inputs or more (such a batch waits for the burst model to load, and big batches go to it).
+#   cpuPriority   normal (default), low or idle: low for batch work on the CPU (embeddings), so it doesn't slow live
+#                 speech or the desktop. Linux: nice 10 / 19; Windows: below normal / idle priority class.
+#   ramMax        GB of RAM past which the worker is stopped (Linux with systemd; default budget.worker_ram_max_gb)
 #   slot          models in one slot swap; models in different slots stay loaded side by side. Default: the group
 #                 (stt, tts, embed), so those swap; each LLM has its own slot (the scheduler decides what fits).
 #   base          makes this a variant of another model: it uses that model's worker (switching between
@@ -459,8 +462,8 @@ tts:
       cmd: ["${python}", worker.py]
       env:
         VOXCPM_DEVICE: cuda
-        VOXCPM_OPTIMIZE: "1"              # torch.compile via triton-windows; "0" = no compile, but slower than real time
-        # Compiled kernels, kept out of %TEMP% (cleaning it costs a ~5 minute recompile on the next load)
+        VOXCPM_OPTIMIZE: "1"              # torch.compile via Triton (triton-windows on Windows); "0" = no compile, but slower than real time
+        # Compiled kernels, kept out of the temp folder (cleaned on Windows, tmpfs on Linux; a fresh compile takes minutes)
         TORCHINDUCTOR_CACHE_DIR: .inductor-cache
         # Also cache the AOTAutograd stage (off by default in torch 2.6, on from 2.7), so a load redoes less of the compile
         TORCHINDUCTOR_AUTOGRAD_CACHE: "1"
@@ -530,9 +533,17 @@ converse:
 # evicted. If it still doesn't fit, the set's on_full decides: fallback (the model's `fallback`, e.g. a CPU variant,
 # else refuse), wait (up to wait_s, then fallback/refuse), or refuse (503 with Retry-After).
 # --------------------------------------------------------------------------- #
+# A value can differ per system: {windows: ..., linux: ...}.
 budget:
-  vram_ceiling_gb: 19.5   # past ~19.5 GB, Windows starts paging GPU memory: loads take minutes and generation stalls
-  ram_reserve_gb: 6       # keep this much system RAM available
+  # The whole card's use, the desktop included. Past ~19.5 GB, Windows starts paging GPU memory: loads take minutes
+  # and generation stalls. Linux doesn't page (an allocation past the card fails), so it goes near the card's 24 GB,
+  # with room left for the desktop and for models that grow while they work.
+  vram_ceiling_gb: {windows: 19.5, linux: 22.0}
+  ram_reserve_gb: 6       # a load must leave this much system RAM available
+  ram_low_gb: 3           # below this much available RAM (other programs, a worker that grew), idle models unload
+  # Linux with systemd: each worker runs in its own scope, stopped by the kernel past this much RAM (a runaway
+  # worker, rather than the whole system swapping); a model's ramMax overrides it. Windows: no cap.
+  worker_ram_max_gb: {windows: 0, linux: 12}
   margin_gb: 0.3          # added to every footprint
   active_window: 300      # a set used in the last 5 minutes is "active": only a higher priority may evict its models
   live_grace: 60          # a live set stays live this long after its last request (and while any stream is open)

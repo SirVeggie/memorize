@@ -5,7 +5,7 @@ checks whether its footprint fits in the budget; if not, it picks loaded models 
 lower-priority ones, never models that are in use or part of a live set. If nothing can make room, the model's
 fallback (e.g. a CPU variant) is tried, then the request waits or is refused, depending on its set.
 
-Footprints are learned: the peak VRAM and RAM each model used while loaded, kept in state/footprints.json.
+Footprints are learned: the peak VRAM and RAM each model used while loaded, kept in state/footprints.json (per system).
 Until a model has been seen, a seed from config.yaml or an estimate from its files is used.
 
 This module only plans and keeps the books; core.py measures, loads and evicts.
@@ -19,6 +19,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+
+from cmdline import PLATFORM, for_platform
 
 GB = 2**30
 
@@ -66,9 +68,12 @@ class Plan:
 
 class Scheduler:
     def __init__(self, raw: dict[str, Any], state_dir: Path) -> None:
-        b = raw.get("budget") or {}
+        b = {k: for_platform(v) for k, v in (raw.get("budget") or {}).items()}
+        b = {k: v for k, v in b.items() if v is not None}
         self.vram_ceiling = int(float(b.get("vram_ceiling_gb", 19.5)) * GB)
         self.ram_reserve = int(float(b.get("ram_reserve_gb", 6)) * GB)
+        # Below this much available RAM, idle models are unloaded (core.monitor), before the system starts to swap
+        self.ram_low = int(float(b.get("ram_low_gb", self.ram_reserve / GB / 2)) * GB)
         self.margin = int(float(b.get("margin_gb", 0.3)) * GB)
         self.active_window = float(b.get("active_window", 300))
         self.live_grace = float(b.get("live_grace", 60))
@@ -89,11 +94,17 @@ class Scheduler:
                 live=None if not live else (["*"] if live is True else [str(x) for x in live]),
                 warm=None if not warm else (["*"] if warm is True else [str(w) for w in warm]),
                 description=str(s.get("description", "")),
-                vram_ceiling=int(float(s["vram_ceiling_gb"]) * GB) if s.get("vram_ceiling_gb") else None)
+                vram_ceiling=int(float(c) * GB) if (c := for_platform(s.get("vram_ceiling_gb"))) else None)
         self.seeds: dict[str, dict[str, float]] = {k: dict(v) for k, v in (raw.get("footprints") or {}).items()}
         self.state_dir = state_dir
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.learned: dict[str, dict[str, float]] = self._read("footprints.json", {})
+        # Per system: the same model measures differently on Windows and Linux (Windows counts CUDA's host memory as
+        # the process's own), so each keeps its own figures. A file from before that is taken as this system's.
+        saved = self._read("footprints.json", {})
+        if not saved or set(saved) - {"windows", "linux"}:
+            saved = {PLATFORM: saved}
+        self.learned_all: dict[str, dict[str, dict[str, float]]] = saved
+        self.learned: dict[str, dict[str, float]] = saved.setdefault(PLATFORM, {})
         saved = self._read("sets.json", {})
         self.pinned: set[str] = {n for n in saved.get("pinned", []) if n in self.sets}
         # "<set>/<member index>" -> the alternative clients asked for last, which warming then loads
@@ -145,7 +156,7 @@ class Scheduler:
         self.peaks[model] = {"vram": 0, "ram": 0}
         if load_s > 0:
             self.learned.setdefault(model, {})["load_s"] = round(load_s, 1)
-            self._write("footprints.json", self.learned)
+            self._write("footprints.json", self.learned_all)
 
     def _commit(self, model: str, p: dict[str, int]) -> bool:
         if not p or p["vram"] + p["ram"] == 0:
@@ -158,12 +169,12 @@ class Scheduler:
 
     def unloaded(self, model: str) -> None:
         if self._commit(model, self.peaks.pop(model, None)):
-            self._write("footprints.json", self.learned)
+            self._write("footprints.json", self.learned_all)
 
     def checkpoint(self) -> None:
         """Save the peaks of models still loaded, so a restart doesn't lose them, and changed set preferences."""
         if any([self._commit(m, p) for m, p in self.peaks.items()]):
-            self._write("footprints.json", self.learned)
+            self._write("footprints.json", self.learned_all)
         if self.preferred_dirty:
             self._save_sets()
 
@@ -175,7 +186,7 @@ class Scheduler:
         entry.pop("ram_gb", None)
         if model in self.peaks:
             self.peaks[model] = {"vram": 0, "ram": 0}
-        self._write("footprints.json", self.learned)
+        self._write("footprints.json", self.learned_all)
 
     def footprint(self, model: str) -> tuple[int, int, str]:
         """(vram, ram, source): learned from earlier loads, else the config seed, else an estimate, else 4 GB."""
