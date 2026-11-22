@@ -99,7 +99,8 @@ global_prep_cmd = [{"do":"/path/to/memorize/tools/sunshine-prep.sh 1.5","undo":"
 
 The script reads its key from `state/sunshine.key` (a key with admin vram: max and no models). The reservation lasts
 while the Sunshine app runs (a client that disconnects and resumes needs the room again) until the app is quit; its
-release drops it and its kill stops Sunshine.
+release drops it and its kill restarts Sunshine (`tools/sunshine-restart.sh`, through Hyprland when it runs): the
+stream ends and the encoder's VRAM is freed, but Sunshine is back within seconds for the next connection.
 
 A model that waits for another one's load (loads go one at a time) has its GGUF files read ahead meanwhile, and a set
 being warmed has all its members' files read at once, so each load finds them in the OS file cache: read cold from a
