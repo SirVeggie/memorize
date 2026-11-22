@@ -150,6 +150,20 @@ for _ in speak("Ready when you are.", None, None, {}):  # the first request buil
 print(f"[voxcpm-ttf] loaded {Path(MODEL).name} in {time.monotonic() - started:.1f}s, {SAMPLE_RATE} Hz, "
       f"{len(voice_files())} cloned voices", flush=True)
 
+def encode_voices() -> None:
+    """Encode every clip ahead (as reference, and padded for continuation when it has a transcript), so a voice's
+    first request starts as fast as the next. One clip at a time under the lock: a request waits for one at most."""
+    for clip in voice_files().values():
+        clips = [(clip, 0.0)] + ([(clip, PROMPT_PAD)] if transcript_of(clip) else [])
+        for path, pad in clips:
+            with lock:
+                try:
+                    client.post("/v1/audio/encode", json={"wav": str(path), "pad": pad}).raise_for_status()
+                except httpx.HTTPError as e:
+                    print(f"[voxcpm-ttf] {path.name}: {e}", flush=True)
+
+
+threading.Thread(target=encode_voices, daemon=True).start()
 app = FastAPI(title="VoxCPM2 ttf-home worker")
 
 
