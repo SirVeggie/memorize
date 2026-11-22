@@ -15,6 +15,7 @@ import reserve
 import scheduler
 from core import (ALL_CATEGORIES, CATEGORIES, LOAD_LOCK, POST, RAW_CONFIG, RECENT, RESERVE, SCHED, SERVER, Category,
                   ModelConfig, admit_model, evict, group_of, log, measure_units, model_loaded, reclaim, reserve_vram,
+                  resize_reservation,
                   stats, warm_set)
 from machine import GPU, process_tree, psutil, ram_of
 
@@ -331,6 +332,14 @@ class AdminReserve(BaseModel):
     grace_s: float = 15  # how long a release may take before kill
 
 
+class AdminResize(BaseModel):
+    name: str
+    gb: float | None = None  # fixed: the new size
+    add_gb: float | None = None  # fixed: more (or, negative, less) than now
+    headroom_gb: float | None = None  # dynamic
+    initial_gb: float | None = None  # dynamic: starts the initial phase again
+
+
 class AdminRelease(BaseModel):
     name: str
     force: bool = False  # straight to its kill method
@@ -391,6 +400,36 @@ async def admin_vram_reserve(body: AdminReserve, request: Request) -> dict:
     unloaded = await reserve_vram(r)
     per = (await GPU.read()).get("per_pid") or {}
     return {"reserved": True, "unloaded": unloaded} | r.public(per, SCHED.reserve_priority[level])
+
+
+@router.post("/admin/vram/resize")
+async def admin_vram_resize(body: AdminResize, request: Request) -> dict:
+    """Ask for more VRAM, or give some back, keeping the reservation (re-reserving under the same name starts it over).
+    More is admitted at the reservation's priority or refused (409) leaving it as it was; less is freed at once."""
+    p = auth.require_admin(request, "vram", "low")
+    r = RESERVE.items.get(body.name)
+    if r is None:
+        raise HTTPException(404, f"no reservation {body.name}")
+    may_touch(p, r)
+    if not auth.is_local_direct(request):
+        raise HTTPException(403, "VRAM is reserved for programs on this machine: call from it, not through a proxy")
+    gb = scheduler.GB
+    fixed, dynamic = (body.gb, body.add_gb), (body.headroom_gb, body.initial_gb)
+    if r.dynamic and any(v is not None for v in fixed) or not r.dynamic and any(v is not None for v in dynamic):
+        raise HTTPException(400, "a dynamic reservation changes by headroom_gb or initial_gb, a fixed one by gb or add_gb")
+    if body.gb is not None and body.add_gb is not None:
+        raise HTTPException(400, "give gb or add_gb, not both")
+    size = None
+    if not r.dynamic:
+        size = int(body.gb * gb) if body.gb is not None else r.size + int((body.add_gb or 0) * gb)
+        if size <= 0:
+            raise HTTPException(400, 'that leaves nothing: lift the reservation instead ({"gb": 0} to /admin/vram/reserve)')
+    if any(v is not None and v < 0 for v in dynamic):
+        raise HTTPException(400, "headroom_gb and initial_gb can't be negative")
+    unloaded = await resize_reservation(r, size=size, headroom=None if body.headroom_gb is None else int(body.headroom_gb * gb),
+                                        initial=None if body.initial_gb is None else int(body.initial_gb * gb))
+    per = (await GPU.read()).get("per_pid") or {}
+    return {"resized": True, "unloaded": unloaded} | r.public(per, SCHED.reserve_priority[r.level])
 
 
 @router.post("/admin/vram/release")

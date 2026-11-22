@@ -67,6 +67,11 @@ POST /admin/vram/reserve
   what it took; otherwise `kill` follows after `grace_s` (default 15, at most 120).
 - The same `name` replaces the reservation; `"gb": 0` lifts it. 409 when that much can't be freed at that priority.
 
+`POST /admin/vram/resize {"name", ...}` asks for more or gives some back, keeping the reservation (re-reserving under
+the same name starts it over): `gb` or `add_gb` (negative to give back) for a fixed one, `headroom_gb` or
+`initial_gb` (which starts the initial phase again) for a dynamic one. More is admitted at its priority like a new
+reservation, or refused with 409 leaving it as it was; less is freed at once.
+
 `POST /admin/vram/release {"name", "force"}` takes one back (force: straight to kill). Reservations show in
 `GET /admin/status` under `scheduler.reservations` (`size`, `used`, `room`, `starting`), their room as
 `scheduler.budget.reserved`, and, with stats "all", every other program on the card in `scheduler.budget.processes`.

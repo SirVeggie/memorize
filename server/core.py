@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import dataclasses
 import json
 import os
 import socket
@@ -836,55 +837,98 @@ async def relieve_ram(units: list[Unit]) -> None:
             await evict(chosen, f"RAM is low ({psutil.virtual_memory().available / scheduler.GB:.1f} GB available)")
 
 
-async def reserve_vram(r: reserve.Reservation) -> list[str]:
-    """Admit a VRAM reservation (replacing one of the same name): free its room under the ceiling by unloading models
-    and taking back reservations its priority outranks, or refuse it (409) and change nothing. Below max, only idle
-    models, ones of lower-priority sets and lower reservations may go, never a live set or a model with requests in
-    flight; max takes whatever it must (a failed request is better than, say, a stream that can't start).
-    Returns what was unloaded or taken back."""
+def room_for(r: reserve.Reservation, units: list[Unit], short: int, what: str) -> list[Unit]:
+    """What to unload or take back so `short` more bytes fit for reservation `r`, at its priority: below max, only
+    idle models, ones of lower-priority sets and lower reservations, never a live set or a model with requests in
+    flight; max takes whatever it must (a failed request is better than, say, a stream that can't start). 409, with
+    nothing changed, when that isn't enough."""
+    if short <= 0:
+        return []
     mine = SCHED.reserve_priority[r.level]
-    top = r.level == "max"
+    now = time.monotonic()
+    candidates, blockers = [], []
+    for u in units:
+        if u.name == f"reservation {r.name}":
+            continue
+        if u.external is not None:
+            (candidates if u.external < mine else blockers).append((1, u.inflight > 0, u.external, -u.vram, u))
+            continue
+        defend, protected = SCHED.rank(u.name, now)
+        if r.level == "max" or (not u.inflight and not protected and defend < mine):
+            candidates.append((0, u.inflight > 0, defend, -u.vram, u))
+        else:
+            blockers.append((0, 0, 0, 0, u))
+    candidates.sort(key=lambda c: (c[1], c[2], c[0], c[3]))
+    chosen, freed = [], 0
+    for *_, u in candidates:
+        if freed >= short:
+            break
+        chosen.append(u)
+        freed += u.vram
+    if freed < short:
+        who = ", ".join(u.name for *_, u in blockers) or "nothing Memorize could unload"
+        reason = (f"{what} at priority {r.level} doesn't fit: {(short - freed) / scheduler.GB:.1f} GB short. "
+                  f"In use or higher priority: {who}")
+        SCHED.log("refused", f"reservation {r.name}", reason)
+        raise HTTPException(409, reason)
+    return chosen
+
+
+def describe(r: reserve.Reservation) -> str:
+    return (f"its use + {r.headroom / scheduler.GB:.1f} GB, at least {r.initial / scheduler.GB:.1f} GB while starting"
+            if r.dynamic else f"{r.size / scheduler.GB:.1f} GB")
+
+
+async def reserve_vram(r: reserve.Reservation) -> list[str]:
+    """Admit a VRAM reservation (replacing one of the same name, which stays if this one is refused): free its room
+    under the ceiling (room_for) or refuse it (409). Returns what was unloaded or taken back."""
     async with LOAD_LOCK:
         units, gpu = await measure_units(reservations=True)
         per = gpu.get("per_pid") or {}
         await r.poll()
         r.base = r.peak = r.usage(per)
         r.last_growth = time.time()
-        others = RESERVE.room(per, skip=r.name)
-        short = (gpu.get("used") or 0) + others + r.room(per) - SCHED.vram_ceiling
-        now = time.monotonic()
-        candidates, blockers = [], []
-        for u in units:
-            if u.name == f"reservation {r.name}":
-                continue
-            if u.external is not None:
-                (candidates if u.external < mine else blockers).append((1, u.inflight > 0, u.external, -u.vram, u))
-                continue
-            defend, protected = SCHED.rank(u.name, now)
-            if top or (not u.inflight and not protected and defend < mine):
-                candidates.append((0, u.inflight > 0, defend, -u.vram, u))
-            else:
-                blockers.append((0, 0, 0, 0, u))
-        candidates.sort(key=lambda c: (c[1], c[2], c[0], c[3]))
-        chosen, freed = [], 0
-        for *_, u in candidates:
-            if freed >= short:
-                break
-            chosen.append(u)
-            freed += u.vram
-        if freed < short:
-            who = ", ".join(u.name for *_, u in blockers) or "nothing Memorize could unload"
-            reason = (f"{r.room(per) / scheduler.GB:.1f} GB at priority {r.level} doesn't fit: "
-                      f"{(short - freed) / scheduler.GB:.1f} GB short. In use or higher priority: {who}")
-            SCHED.log("refused", f"reservation {r.name}", reason)
-            raise HTTPException(409, reason)
+        short = (gpu.get("used") or 0) + RESERVE.room(per, skip=r.name) + r.room(per) - SCHED.vram_ceiling
+        chosen = room_for(r, units, short, f"{r.room(per) / scheduler.GB:.1f} GB")
         await evict(chosen, f"{r.room(per) / scheduler.GB:.1f} GB of VRAM reserved for {r.name} ({r.level})")
         RESERVE.put(r)
-    size = (f"its use ({r.base / scheduler.GB:.2f} GB) + {r.headroom / scheduler.GB:.1f} GB, at least "
-            f"{r.initial / scheduler.GB:.1f} GB while starting" if r.dynamic else f"{r.size / scheduler.GB:.1f} GB")
-    SCHED.log("reserved", f"reservation {r.name}", f"{size}, priority {r.level}")
-    log(f"VRAM reservation {r.name}: {size} at {r.level}"
+    SCHED.log("reserved", f"reservation {r.name}", f"{describe(r)}, priority {r.level}")
+    log(f"VRAM reservation {r.name}: {describe(r)} at {r.level}"
         + (f" (pid {r.pid})" if r.pid else "") + (f", unloaded {', '.join(u.name for u in chosen)}" if chosen else ""))
+    return [u.name for u in chosen]
+
+
+async def resize_reservation(r: reserve.Reservation, size: int | None = None, initial: int | None = None,
+                             headroom: int | None = None) -> list[str]:
+    """Change a held reservation in place: its size (fixed), or its headroom or initial size (dynamic; a new initial
+    starts the initial phase again from the program's use now). More room is admitted like a new reservation at its
+    priority, or refused (409) leaving it as it was; less is given back at once. Returns what was unloaded."""
+    async with LOAD_LOCK:
+        if RESERVE.items.get(r.name) is not r or r.state != "held":
+            raise HTTPException(409, f"the reservation {r.name} is being taken back")
+        units, gpu = await measure_units(reservations=True)
+        per = gpu.get("per_pid") or {}
+        trial = dataclasses.replace(r)
+        trial.reported = r.reported
+        if size is not None:
+            trial.size = size
+        if headroom is not None:
+            trial.headroom = headroom
+        if initial is not None:
+            trial.initial, trial.since = initial, time.time()
+            trial.base = trial.peak = trial.usage(per)
+            trial.last_growth = time.time()
+        before, after = r.room(per), trial.room(per)
+        short = (gpu.get("used") or 0) + RESERVE.room(per) - before + after - SCHED.vram_ceiling
+        chosen = room_for(r, units, short if after > before else 0, f"{(after - before) / scheduler.GB:.1f} GB more")
+        await evict(chosen, f"{(after - before) / scheduler.GB:.1f} GB more VRAM for {r.name} ({r.level})")
+        for f in ("size", "headroom", "initial", "since", "base", "peak", "last_growth"):
+            setattr(r, f, getattr(trial, f))
+        RESERVE.save()
+    change = f"{before / scheduler.GB:.2f} -> {after / scheduler.GB:.2f} GB kept free"
+    SCHED.log("resized", f"reservation {r.name}", f"{describe(r)}: {change}")
+    log(f"VRAM reservation {r.name} resized: {describe(r)} ({change})"
+        + (f", unloaded {', '.join(u.name for u in chosen)}" if chosen else ""))
     return [u.name for u in chosen]
 
 

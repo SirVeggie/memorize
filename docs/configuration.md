@@ -88,6 +88,8 @@ and `max`, which outranks every set. Memorize takes the room from under the ceil
   reservation (`gb`) shrinks by what the program takes after it was made, and a **dynamic** one is the program's use
   plus `headroom_gb`, at least `initial_gb` in all while the program starts, until its VRAM has grown and then held
   level for `settle_s` (10 s), or for `initial_s` (120 s) at most.
+- Its program can ask for more (`POST /admin/vram/resize`): admitted by the same rules at its priority, or refused
+  with the reservation left as it was. Giving some back is always accepted.
 - It ends when the program exits, when it's lifted (`gb: 0`), or when it's taken back. It's kept across restarts.
 - A load of a higher priority can take it back like an idle model: first its `release` method (a POST to a local URL,
   a command, a signal to its pid, or `drop`: the reservation just ends), then, if the program hasn't let go within
