@@ -29,6 +29,7 @@ VENVS = {
     "moonshine": ("workers/stt/moonshine", "3.10"),
     "kokoro": ("workers/tts/kokoro", "3.10"),
     "voxcpm": ("workers/tts/voxcpm", "3.10"),
+    "voxcpm-gguf": ("workers/tts/voxcpm-gguf", "3.12"),  # only a front for llama.cpp-omni
     "zonos3": ("workers/tts/zonos3", "3.12"),
 }
 

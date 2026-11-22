@@ -1,0 +1,218 @@
+"""VoxCPM2 through llama.cpp-omni (GGUF, no PyTorch) for Memorize.
+
+Starts llama.cpp-omni's llama-tts-server as a child on a free local port and puts Memorize's worker API in front of it:
+  GET  /health      200 once the engine has loaded the model
+  GET  /voices      {"voices": ["default", ...], "default": "default"}: the clips in the voxcpm worker's voices folder
+  POST /synthesize  {"chunks": [...], "voice": "...", "instructions": "...", "options": {}}
+                    -> raw mono int16 PCM, streamed as the engine decodes it; rate in X-Sample-Rate
+
+Compared with the PyTorch worker (workers/tts/voxcpm): no LoRAs, no chaining of pieces, no silence trim or stall
+cut-off. [tag] styles still work, but each styled piece starts fresh.
+"""
+from __future__ import annotations
+
+import atexit
+import base64
+import ctypes
+import io
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import wave
+from pathlib import Path
+
+import httpx
+import uvicorn
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+HERE = Path(__file__).resolve().parent
+SERVER = os.path.expanduser(os.environ["VOXCPM_GGUF_SERVER"])        # llama.cpp-omni's build/bin/llama-tts-server
+BASE_LM = os.path.expanduser(os.environ["VOXCPM_GGUF_BASE_LM"])      # VoxCPM2-BaseLM-*.gguf
+ACOUSTIC = os.path.expanduser(os.environ["VOXCPM_GGUF_ACOUSTIC"])    # VoxCPM2-Acoustic-*.gguf
+VOICES_DIR = Path(os.environ.get("VOXCPM_VOICES", HERE.parent / "voxcpm" / "voices"))
+# See the voxcpm worker: silence after a continued clip makes the take start without the speaker's pause.
+PROMPT_PAD = float(os.environ.get("VOXCPM_PROMPT_PAD", "2.5"))
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def die_with_parent() -> None:
+    if sys.platform == "linux":  # the engine holds VRAM: never let it outlive this worker
+        ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+
+
+started = time.monotonic()
+ENGINE_PORT = free_port()
+engine = subprocess.Popen([SERVER, "--host", "127.0.0.1", "--port", str(ENGINE_PORT),
+                           "--voxcpm2-base-lm", BASE_LM, "--voxcpm2-acoustic", ACOUSTIC,
+                           *os.environ.get("VOXCPM_GGUF_ARGS", "").split()],
+                          preexec_fn=die_with_parent if sys.platform == "linux" else None)
+atexit.register(engine.terminate)
+ENGINE = f"http://127.0.0.1:{ENGINE_PORT}"
+client = httpx.Client(base_url=ENGINE, timeout=httpx.Timeout(None, connect=5))
+
+while True:  # the engine loads the model before it listens
+    if engine.poll() is not None:
+        sys.exit(f"[voxcpm-gguf] llama-tts-server exited with code {engine.returncode} while loading")
+    try:
+        models = client.get("/v1/audio/speech/models", timeout=2).json()["data"]
+        break
+    except (httpx.HTTPError, KeyError, ValueError):
+        time.sleep(0.25)
+SAMPLE_RATE = models[0]["sample_rate"]
+lock = threading.Lock()  # the engine's streaming endpoint doesn't serialise requests itself
+
+
+def voice_files() -> dict[str, Path]:
+    return {p.stem: p for p in sorted(VOICES_DIR.glob("*.wav"))} if VOICES_DIR.exists() else {}
+
+
+def transcript_of(path: Path) -> str | None:
+    """The clip's transcript, if it ends a sentence (see the voxcpm worker for why)."""
+    txt = path.with_suffix(".txt")
+    if not txt.exists():
+        return None
+    text = txt.read_text(encoding="utf-8").strip()
+    return text if text.rstrip("\"'”’)").endswith((".", "!", "?", "…")) else None
+
+
+_clips: dict[tuple, str] = {}
+
+
+def clip_b64(path: Path, pad: float) -> str:
+    """The clip as a base64 16-bit mono WAV (what the engine reads), with pad seconds of silence after it."""
+    key = (str(path), path.stat().st_mtime, pad)
+    if key not in _clips:
+        with wave.open(str(path)) as w:
+            rate, channels, width, frames = w.getframerate(), w.getnchannels(), w.getsampwidth(), w.readframes(w.getnframes())
+        if width != 2:
+            raise ValueError(f"{path.name}: the engine reads 16-bit PCM WAVs only")
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setnchannels(channels)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(frames + b"\0" * (int(pad * rate) * channels * 2))
+        _clips[key] = base64.b64encode(out.getvalue()).decode()
+    return _clips[key]
+
+
+# The same tags as the voxcpm worker: [style] sets the delivery up to the next tag, [normal] goes back to the request's
+# instructions, sound tags go to the model in its own spelling, pronunciation links [word](/ipa/) are left alone.
+TAG = re.compile(r"\[([^\[\]()]{1,300})\](?!\()")
+SOUNDS = {"laughing": "[laughing]", "laugh": "[laughing]", "sigh": "[sigh]", "uhm": "[Uhm]", "shh": "[Shh]"}
+
+
+def styled_segments(text: str, base_style: str, tags: bool) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    style, pos, buf = base_style, 0, ""
+    for m in TAG.finditer(text):
+        name = " ".join(m.group(1).split())
+        if name.lower() in SOUNDS:
+            buf += text[pos:m.start()] + SOUNDS[name.lower()]
+        elif not tags:
+            buf += text[pos:m.end()]
+        else:
+            buf += text[pos:m.start()]
+            if buf.strip():
+                out.append((style, buf.strip()))
+            buf, style = "", base_style if name.lower() == "normal" else name
+        pos = m.end()
+    buf += text[pos:]
+    if buf.strip():
+        out.append((style, buf.strip()))
+    return out
+
+
+def flag(options: dict, name: str, default: bool) -> bool:
+    value = options.get(name, default)
+    return value if isinstance(value, bool) else str(value).lower() in ("1", "true", "yes", "on")
+
+
+def speak(text: str, clip: str | None, transcript: str | None, options: dict):
+    body = {"input": text, "cfg_value": float(options.get("cfg_value", 2.0)),
+            "inference_timesteps": int(options.get("inference_timesteps", 10)),
+            "seed": int(options.get("seed", time.time_ns() % 2 ** 31))}
+    if clip:
+        body["reference_audio"] = clip
+        if transcript:
+            body["prompt_text"] = transcript
+    with client.stream("POST", "/v1/audio/speech/stream", json=body) as r:
+        r.raise_for_status()
+        header, odd = 44, b""  # a WAV header, then int16 PCM in pieces of any length
+        for data in r.iter_bytes():
+            if header:
+                skip = min(header, len(data))
+                data, header = data[skip:], header - skip
+            data = odd + data
+            cut = len(data) & ~1
+            data, odd = data[:cut], data[cut:]
+            if data:
+                yield data
+
+
+def silence(seconds: float) -> bytes:
+    return b"\0\0" * int(seconds * SAMPLE_RATE)
+
+
+for _ in speak("Ready when you are.", None, None, {}):
+    pass
+print(f"[voxcpm-gguf] loaded {Path(BASE_LM).name} in {time.monotonic() - started:.1f}s, {SAMPLE_RATE} Hz, "
+      f"{len(voice_files())} cloned voices", flush=True)
+
+app = FastAPI(title="VoxCPM2 GGUF worker")
+
+
+class SynthRequest(BaseModel):
+    chunks: list[str]
+    voice: str | None = None
+    speed: float = 1.0  # not supported; ignored
+    instructions: str | None = None
+    options: dict = {}
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok" if engine.poll() is None else "engine exited", "model": Path(BASE_LM).name,
+            "sample_rate": SAMPLE_RATE}
+
+
+@app.get("/voices")
+def voices() -> dict:
+    return {"voices": ["default", *voice_files()], "default": "default"}
+
+
+@app.post("/synthesize")
+def synthesize(req: SynthRequest) -> StreamingResponse:
+    path = voice_files().get(req.voice or "default")  # unknown names: the default (designed) voice
+    transcript = transcript_of(path) if path and flag(req.options, "transcript", True) else None
+    clip = clip_b64(path, PROMPT_PAD if transcript else 0.0) if path else None
+    style = (req.instructions or "").strip().strip("()")
+    segments = [s for chunk in req.chunks for s in styled_segments(chunk, style, flag(req.options, "tags", True))]
+    after = str(req.options.get("after") or "").strip()
+
+    def body():
+        if after:  # the text spoken just before: leave a pause instead of rushing in
+            yield silence(0.35 if after.endswith((".", "!", "?", "…")) else 0.15)
+        with lock:
+            for i, (seg_style, seg) in enumerate(segments):
+                if i:
+                    yield silence(0.2)
+                yield from speak(f"({seg_style}){seg}" if seg_style else seg, clip, transcript, req.options)
+
+    return StreamingResponse(body(), media_type="application/octet-stream", headers={"X-Sample-Rate": str(SAMPLE_RATE)})
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "1244")), log_level="warning")
