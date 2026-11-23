@@ -527,12 +527,13 @@ tts:
         TORCHINDUCTOR_CACHE_DIR: .inductor-cache
         TORCHINDUCTOR_AUTOGRAD_CACHE: "1"
     voxcpm2-gguf:
-      description: VoxCPM2 as GGUF on llama.cpp-omni (GPU, ~6 GB, no PyTorch, loads in seconds). Native streaming, 48 kHz, voice design and cloning like voxcpm2. No LoRAs or continuous voice; each styled piece starts fresh.
+      description: VoxCPM2 as GGUF on llama.cpp-omni (GPU, ~6 GB, no PyTorch, loads in seconds). Native streaming, 48 kHz, voice design, cloning (clip + transcript continuation), continuous voice and voice LoRAs like voxcpm2.
       aliases: [vox-gguf]
       streaming: native
       features:
         {languages: [multilingual], speed: false, voice_cloning: true, voice_design: true, voice_blending: false, tags: true,
-         free_form_tags: true, phoneme_overrides: false, options: [cfg_value, inference_timesteps, tags, transcript]}
+         free_form_tags: true, phoneme_overrides: false, voice_lora: true,
+         options: [cfg_value, inference_timesteps, tags, chain, transcript, lora, lora_scale]}
       settings:
         type: object
         properties:
@@ -546,11 +547,20 @@ tts:
                                 description: "More steps sound finer and take longer.",
                                 x-control: slider, x-ends: [Faster, Finer], x-group: Quality, x-order: 3}
           transcript: {type: boolean, title: Use the clip's transcript, default: true,
-                       description: "For a cloned voice with a <name>.txt: off uses the clip as a reference only.",
+                       description: "For a cloned voice with a <name>.txt: off uses the clip as a reference only, which follows styles more freely.",
                        x-control: toggle, x-group: Voice, x-order: 1.2}
+          lora: {type: string, title: LoRA, default: "", x-choices: loras,
+                 description: "A voice LoRA (voices/<name>.lora) to use with any voice, or none.",
+                 x-control: select, x-group: Voice, x-order: 1.4}
+          lora_scale: {type: number, title: LoRA strength, default: 1.0, minimum: 0.0, maximum: 1.5, x-step: 0.05,
+                       description: "How strongly the LoRA applies. 0 is the base model.",
+                       x-control: slider, x-ends: [Base model, Stronger], x-group: Voice, x-advanced: true, x-order: 1.5}
           tags: {type: boolean, title: Style tags, default: true,
                  description: "Off: [tags] stay in the text for the model to read as it likes. Sound tags like [laughing] pass through either way.",
                  x-control: toggle, x-group: Style tags, x-order: 4.5}
+          chain: {type: boolean, title: Continuous voice, default: true,
+                  description: "Each sentence continues from the previous one, so the voice and intonation carry on.",
+                  x-control: toggle, x-group: Style tags, x-advanced: true, x-order: 5}
       styleTags: [happy, sad, angry, excited, calm, whispering, scared, surprised, sarcastic, serious, tired, crying,
                   nervous, cheerful, gentle, cold, playful, shouting, dramatic]
       soundTags: [laughing, sigh, Uhm, Shh, laugh]   # keep in step with SOUNDS in workers/tts/voxcpm-gguf/worker.py

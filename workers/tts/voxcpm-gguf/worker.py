@@ -6,13 +6,24 @@ Starts llama.cpp-omni's llama-tts-server as a child on a free local port and put
   POST /synthesize  {"chunks": [...], "voice": "...", "instructions": "...", "options": {}}
                     -> raw mono int16 PCM, streamed as the engine decodes it; rate in X-Sample-Rate
 
-Compared with the PyTorch worker (workers/tts/voxcpm): no LoRAs, no chaining of pieces, no silence trim or stall
-cut-off after the voice has started. [tag] styles still work, but each styled piece starts fresh.
+Cloning as the PyTorch worker (workers/tts/voxcpm) does it: a clip with a <name>.txt transcript is the audio the take
+continues from; without a transcript, or with the transcript setting off, the clip is the reference only. A styled
+piece ([tag] or a voice description) uses the clip as reference only, since VoxCPM2 reads a description only at the
+very start of its text. Unlike that worker: no silence trim or stall cut-off after the voice has started.
+
+Chaining (option chain, default on), as the voxcpm worker's default: each piece of a request continues from the
+previous one (its audio and text after the clip's), so the voice and intonation carry on; a styled piece gets the
+previous one as more reference audio instead. The engine keeps the last take for this.
+
+Voice LoRAs: voices/<name>.lora folders (tools/lora; lora_config.json + lora_weights.safetensors), picked with the
+lora option at lora_scale strength, with any voice. The engine runs the base LM's part as a llama.cpp adapter and adds
+the rest into the acoustic model's F16 weights; switching LoRAs or strength takes a moment on the next piece.
 
 Setup (next to the llama.cpp checkout; config.yaml's llama_cpp_omni macro):
   git clone https://github.com/tc-mb/llama.cpp-omni && cd llama.cpp-omni
   git apply <memorize>/workers/tts/voxcpm-gguf/llama.cpp-omni.patch   # VOXCPM2_MAX_CTX, clips by path and cached, anti-aliased resampling,
-                                                                       # one take at a time, a closed stream stops its take
+                                                                       # one take at a time, a closed stream stops its take,
+                                                                       # chaining (prev / prev_ref) and voice LoRAs
   cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
   cmake --build build -j --target llama-tts-server
 and into ${models}/voxcpm2-gguf: VoxCPM2-Acoustic-F16.gguf and VoxCPM2-BaseLM-Q8_0.gguf from DennisHuang648/VoxCPM2-GGUF.
@@ -23,6 +34,7 @@ import array
 import atexit
 import contextlib
 import ctypes
+import json
 import os
 import re
 import signal
@@ -87,6 +99,22 @@ SAMPLE_RATE = models[0]["sample_rate"]
 lock = threading.Lock()  # requests in order (the engine only runs one at a time; a waiting one could go first)
 
 
+def lora_dirs() -> dict[str, Path]:
+    return {p.stem: p for p in sorted(VOICES_DIR.glob("*.lora")) if (p / "lora_weights.safetensors").exists()} \
+        if VOICES_DIR.exists() else {}
+
+
+def lora_args(options: dict) -> dict:
+    """The engine's lora / lora_scale for a request: alpha / r times the strength ("" = none)."""
+    path = lora_dirs().get(str(options.get("lora") or ""))
+    if path is None:
+        return {"lora": ""}
+    cfg = json.loads((path / "lora_config.json").read_text(encoding="utf-8")).get("lora_config", {}) \
+        if (path / "lora_config.json").exists() else {}
+    scale = float(cfg.get("alpha", 1)) / float(cfg.get("r", 1)) * float(options.get("lora_scale", 1.0))
+    return {"lora": str((path / "lora_weights.safetensors").resolve()), "lora_scale": scale}
+
+
 def voice_files() -> dict[str, Path]:
     return {p.stem: p for p in sorted(VOICES_DIR.glob("*.wav"))} if VOICES_DIR.exists() else {}
 
@@ -143,14 +171,22 @@ def flag(options: dict, name: str, default: bool) -> bool:
     return value if isinstance(value, bool) else str(value).lower() in ("1", "true", "yes", "on")
 
 
-def speak(text: str, clip: dict | None, transcript: str | None, options: dict):
-    body = {"input": text, "cfg_value": float(options.get("cfg_value", 2.0)),
+def speak(text: str, clip: dict | None, transcript: str | None, options: dict, style: str = "", prev: bool = False):
+    """One take. style: a delivery description, put before the text with the clip as reference only (clip should then
+    be the unpadded one). prev: carry on from the engine's last take (continued, or as more reference audio for a
+    styled piece)."""
+    body = {"input": f"({style}){text}" if style else text, "keep_text": text,
+            "cfg_value": float(options.get("cfg_value", 2.0)),
             "inference_timesteps": int(options.get("inference_timesteps", 10)),
-            "seed": int(options.get("seed", time.time_ns() % 2 ** 31))}
+            "seed": int(options.get("seed", time.time_ns() % 2 ** 31)), **lora_args(options)}
     if clip:
         body.update(clip)
-        if transcript:
+        if transcript and not style:
             body["prompt_text"] = transcript
+    if prev and not style:
+        body["prev"] = True
+    elif prev and clip:  # no reference to add it to without a clip: a styled piece then starts fresh
+        body["prev_ref"] = True
     with client.stream("POST", "/v1/audio/speech/stream", json=body) as r:
         r.raise_for_status()
         header, odd = 44, b""  # a WAV header, then int16 PCM in pieces of any length
@@ -165,14 +201,16 @@ def speak(text: str, clip: dict | None, transcript: str | None, options: dict):
                 yield data
 
 
-def speak_voiced(text: str, clips: list[dict | None], transcript: str | None, options: dict):
+def speak_voiced(text: str, clips: list[dict | None], transcript: str | None, options: dict, style: str = "",
+                 prev: bool = False):
     """speak(), holding back the take's leading silence until the voice starts. A take with no voice after MAX_LEAD
-    seconds is cancelled and tried again with the next clip of clips (the unpadded one) and seed."""
+    seconds is cancelled (the engine then keeps the take before it to chain from) and tried again with the next clip
+    of clips (the unpadded one) and seed."""
     seed = int(options.get("seed", time.time_ns() % 2 ** 31))
     for attempt, clip in enumerate(clips):
         held: bytes | None = b""
         silent = False
-        with contextlib.closing(speak(text, clip, transcript, {**options, "seed": seed + attempt})) as take:
+        with contextlib.closing(speak(text, clip, transcript, {**options, "seed": seed + attempt}, style, prev)) as take:
             for data in take:
                 if held is None:
                     yield data
@@ -199,7 +237,7 @@ def silence(seconds: float) -> bytes:
 for _ in speak("Ready when you are.", None, None, {}):
     pass
 print(f"[voxcpm-gguf] loaded {Path(BASE_LM).name} in {time.monotonic() - started:.1f}s, {SAMPLE_RATE} Hz, "
-      f"{len(voice_files())} cloned voices", flush=True)
+      f"{len(voice_files())} cloned voices" + (f", LoRAs: {', '.join(lora_dirs())}" if lora_dirs() else ""), flush=True)
 
 
 def encode_voices() -> None:
@@ -209,7 +247,7 @@ def encode_voices() -> None:
     for path in voice_files().values():
         transcript = transcript_of(path)
         for pad, prompt_text in [(0.0, None)] + ([(prompt_pad(path), transcript)] if transcript else []):
-            body = {"input": "Hi.", "max_steps": 1, **clip_ref(path, pad)}
+            body = {"input": "Hi.", "max_steps": 1, "keep": False, **clip_ref(path, pad)}
             if prompt_text:
                 body["prompt_text"] = prompt_text
             with lock:
@@ -240,7 +278,7 @@ def health() -> dict:
 
 @app.get("/voices")
 def voices() -> dict:
-    return {"voices": ["default", *voice_files()], "default": "default"}
+    return {"voices": ["default", *voice_files()], "default": "default", "loras": list(lora_dirs())}
 
 
 @app.post("/synthesize")
@@ -249,9 +287,11 @@ def synthesize(req: SynthRequest) -> StreamingResponse:
     transcript = transcript_of(path) if path and flag(req.options, "transcript", True) else None
     clips = [clip_ref(path, prompt_pad(path)), clip_ref(path, 0.0)] if path and transcript else \
         [clip_ref(path, 0.0) if path else None]
+    ref_clips = [clip_ref(path, 0.0) if path else None]  # a styled piece: the clip as reference only
     style = (req.instructions or "").strip().strip("()")
     segments = [s for chunk in req.chunks for s in styled_segments(chunk, style, flag(req.options, "tags", True))]
     after = str(req.options.get("after") or "").strip()
+    chain = flag(req.options, "chain", True)
 
     def body():
         if after:  # the text spoken just before: leave a pause instead of rushing in
@@ -260,7 +300,8 @@ def synthesize(req: SynthRequest) -> StreamingResponse:
             for i, (seg_style, seg) in enumerate(segments):
                 if i:
                     yield silence(0.2)
-                yield from speak_voiced(f"({seg_style}){seg}" if seg_style else seg, clips, transcript, req.options)
+                yield from speak_voiced(seg, ref_clips if seg_style else clips, transcript, req.options, seg_style,
+                                        prev=chain and i > 0)
 
     return StreamingResponse(body(), media_type="application/octet-stream", headers={"X-Sample-Rate": str(SAMPLE_RATE)})
 

@@ -14,18 +14,26 @@ index b2544e3..e3a0026 100644
      cparams_local.embeddings  = true;
      cparams_local.offload_kqv = true;
 diff --git a/tools/omni/voxcpm2/voxcpm2_runtime.cpp b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
-index 1360ccd..86ea882 100644
+index 1360ccd..a30260a 100644
 --- a/tools/omni/voxcpm2/voxcpm2_runtime.cpp
 +++ b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,15 @@
  #include "voxcpm2_runtime.h"
  
 +#include <cstdlib>
++#include <cstdio>
++#include <chrono>
++#include <filesystem>
++#include <functional>
++#include <map>
++#include <thread>
++
++#include <nlohmann/json.hpp>
 +
  #include "ggml-alloc.h"
  #include "ggml-cpu.h"
  #include "gguf.h"
-@@ -13,6 +15,7 @@
+@@ -13,6 +23,7 @@
  #include <fstream>
  #include <limits>
  #include <memory>
@@ -33,7 +41,7 @@ index 1360ccd..86ea882 100644
  #include <stdexcept>
  #include <unordered_map>
  #include <utility>
-@@ -151,28 +154,83 @@ static bool read_gguf_string(const std::string & path, const char * key, std::st
+@@ -151,28 +162,83 @@ static bool read_gguf_string(const std::string & path, const char * key, std::st
      return ok;
  }
  
@@ -131,7 +139,7 @@ index 1360ccd..86ea882 100644
      }
      return output;
  }
-@@ -387,7 +445,8 @@ bool VoxCPM2ResidualLM::init_from_gguf(const std::string & path, ggml_backend_t
+@@ -387,7 +453,8 @@ bool VoxCPM2ResidualLM::init_from_gguf(const std::string & path, ggml_backend_t
      config.n_heads        = 16;
      config.n_kv_heads     = 2;
      config.head_dim       = config.hidden_size / config.n_heads;
@@ -141,7 +149,16 @@ index 1360ccd..86ea882 100644
      config.use_flash_attn = false;
  
      // Read no_rope from GGUF metadata; default to false for v0.5/v1.5 models
-@@ -857,24 +916,40 @@ bool VoxCPM2Runtime::prefill(const VoxCPM2PrefillInputs & inputs) {
+@@ -685,6 +752,8 @@ bool VoxCPM2Runtime::init(const std::string & base_lm_path,
+ 
+     cfm_solver.config.cfg_rate = loc_dit.config.cfg_rate;
+     rng.seed(0);
++    acoustic_file = acoustic_path;
++    base_lm_file  = base_lm_path;
+ 
+     is_initialized = true;
+     reset_state();
+@@ -857,24 +926,40 @@ bool VoxCPM2Runtime::prefill(const VoxCPM2PrefillInputs & inputs) {
                      combined.data() + static_cast<size_t>(i) * static_cast<size_t>(hidden));
      }
  
@@ -191,7 +208,7 @@ index 1360ccd..86ea882 100644
          }
      }
  
-@@ -1468,9 +1543,14 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
+@@ -1468,9 +1553,14 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
          fail("reference_wav must not be empty");
          return {};
      }
@@ -207,7 +224,7 @@ index 1360ccd..86ea882 100644
      const int          audio_patch_len = patch_size() * audio_vae.config.hop_length();
      if (audio_patch_len <= 0) {
          fail("invalid AudioVAE hop length or patch size");
-@@ -1534,6 +1614,7 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
+@@ -1534,6 +1624,7 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
  
      auto result = tensor_to_vector(patch_major);
      ggml_gallocr_free(galloc);
@@ -215,11 +232,433 @@ index 1360ccd..86ea882 100644
      return result;
  }
  
+@@ -2011,6 +2102,7 @@ bool VoxCPM2Runtime::generate_with_continuation_streaming(const std::string &
+ }
+ 
+ void VoxCPM2Runtime::free() {
++    clear_lora();
+     cached_front_half.free_graph();
+     reset_state();
+     audio_vae.free();
+@@ -2036,3 +2128,389 @@ void VoxCPM2Runtime::free() {
+     cjk_token_ids.clear();
+     embedding_scale = kDefaultEmbeddingScale;
+ }
++
++bool VoxCPM2Runtime::generate_from_feat_streaming(const std::string &               target_text,
++                                                  const std::string &               prompt_text,
++                                                  const std::vector<float> &        reference_feat,
++                                                  const std::vector<float> &        prompt_feat,
++                                                  const VoxCPM2AudioChunkCallback & callback,
++                                                  const VoxCPM2GenerateParams &     params) {
++    clear_error();
++    // Tokenized once, joined (see generate_with_continuation)
++    std::vector<int32_t> token_ids = tokenize_text(prompt_text + target_text, false, true);
++    if (token_ids.empty()) {
++        if (last_error_msg.empty()) {
++            fail("text tokenization produced no tokens");
++        }
++        return false;
++    }
++    if (reference_feat.empty() && prompt_feat.empty()) {
++        return generate_tokens_streaming(token_ids, callback, params);
++    }
++
++    VoxCPM2PrefillInputs inputs;
++    if (reference_feat.empty()) {
++        if (!build_continuation_prefill_inputs(token_ids, prompt_feat, params.append_audio_start, inputs)) {
++            return false;
++        }
++    } else {
++        if (!build_reference_prefill_inputs(token_ids, reference_feat, params.append_audio_start, inputs)) {
++            return false;
++        }
++        // ref_continuation: the prompt audio after the text's audio_start
++        const size_t stride = static_cast<size_t>(feat_dim()) * static_cast<size_t>(patch_size());
++        if (prompt_feat.size() % stride != 0) {
++            return fail("prompt features must contain whole VoxCPM2 latent patches");
++        }
++        for (size_t i = 0; i < prompt_feat.size() / stride; ++i) {
++            inputs.token_ids.push_back(0);
++            inputs.text_mask.push_back(0);
++            inputs.feat_mask.push_back(1);
++        }
++        inputs.audio_feat.insert(inputs.audio_feat.end(), prompt_feat.begin(), prompt_feat.end());
++    }
++
++    if (params.seed != 0) {
++        rng.seed(params.seed);
++    }
++    if (!prefill(inputs)) {
++        return false;
++    }
++    return decode_streaming_from_ready_state(params, callback);
++}
++
++std::vector<float> VoxCPM2Runtime::take_patches() const {
++    std::vector<float> out;
++    for (const auto & patch : output_pool) {
++        out.insert(out.end(), patch.begin(), patch.end());
++    }
++    return out;
++}
++
++// ─── Voice LoRA ───────────────────────────────────────────────────────────
++
++// A PEFT module name (base_model.model. prefix optional) as its GGUF weight name, or "" for one not in the GGUFs
++static std::string lora_gguf_name(std::string module) {
++    if (module.rfind("base_model.model.", 0) == 0) {
++        module = module.substr(17);
++    }
++    static const std::pair<const char *, const char *> prefixes[] = {
++        { "base_lm.layers.", "blk." },
++        { "residual_lm.layers.", "residual_lm.blk." },
++        { "feat_decoder.estimator.decoder.layers.", "locdit.blk." },
++        { "feat_encoder.encoder.layers.", "locenc.blk." },
++    };
++    static const std::pair<const char *, const char *> linears[] = {
++        { "self_attn.q_proj", "attn_q" },  { "self_attn.k_proj", "attn_k" }, { "self_attn.v_proj", "attn_v" },
++        { "self_attn.o_proj", "attn_output" }, { "mlp.gate_proj", "ffn_gate" }, { "mlp.up_proj", "ffn_up" },
++        { "mlp.down_proj", "ffn_down" },
++    };
++    for (const auto & [from, to] : prefixes) {
++        if (module.rfind(from, 0) != 0) {
++            continue;
++        }
++        const std::string rest  = module.substr(std::strlen(from));  // <layer>.<linear>
++        const size_t      dot   = rest.find('.');
++        const std::string layer = rest.substr(0, dot);
++        if (dot == std::string::npos || layer.empty() || !std::all_of(layer.begin(), layer.end(), ::isdigit)) {
++            return "";
++        }
++        for (const auto & [lin, gguf] : linears) {
++            if (rest.substr(dot + 1) == lin) {
++                return std::string(to) + layer + "." + gguf + ".weight";
++            }
++        }
++    }
++    return "";
++}
++
++ggml_tensor * VoxCPM2Runtime::acoustic_tensor(const std::string & name) const {
++    if (name.rfind("residual_lm.", 0) == 0 && residual_lm.store) {
++        return residual_lm.store->get(name);
++    }
++    if (name.rfind("locdit.", 0) == 0 && loc_dit.store) {
++        return loc_dit.store->get(name);
++    }
++    if (name.rfind("locenc.", 0) == 0 && loc_enc.store) {
++        return loc_enc.store->get(name);
++    }
++    return nullptr;
++}
++
++bool VoxCPM2Runtime::restore_acoustic_weights() {
++    if (!lora_merged) {
++        return true;
++    }
++    gguf_init_params gp{};
++    gp.no_alloc       = true;
++    gp.ctx            = nullptr;
++    gguf_context * gg = gguf_init_from_file(acoustic_file.c_str(), gp);
++    if (!gg) {
++        return fail("LoRA: cannot reread " + acoustic_file);
++    }
++    std::ifstream f(acoustic_file, std::ios::binary);
++    std::vector<char> bytes;
++    bool ok = true;
++    for (const auto & [name, pair] : lora_acoustic) {
++        ggml_tensor *   t  = acoustic_tensor(name);
++        const int64_t   id = gguf_find_tensor(gg, name.c_str());
++        if (!t || id < 0) {
++            continue;
++        }
++        bytes.resize(ggml_nbytes(t));
++        f.seekg(static_cast<std::streamoff>(gguf_get_data_offset(gg) + gguf_get_tensor_offset(gg, id)));
++        if (!f.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) {
++            ok = fail("LoRA: cannot reread " + name + " from " + acoustic_file);
++            break;
++        }
++        ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
++    }
++    gguf_free(gg);
++    lora_merged = !ok;
++    return ok;
++}
++
++bool VoxCPM2Runtime::merge_acoustic_lora(float scale) {
++    if (scale == 0.0f) {
++        return true;
++    }
++    const int n_threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
++    std::vector<float> w;
++    std::vector<ggml_fp16_t> h;
++    for (const auto & [name, pair] : lora_acoustic) {
++        ggml_tensor * t = acoustic_tensor(name);
++        if (!t || (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) || !ggml_is_contiguous(t)) {
++            continue;  // checked when loaded
++        }
++        const int64_t in = t->ne[0], out = t->ne[1], r = pair.r;
++        w.resize(static_cast<size_t>(in * out));
++        if (t->type == GGML_TYPE_F16) {
++            h.resize(w.size());
++            ggml_backend_tensor_get(t, h.data(), 0, ggml_nbytes(t));
++            ggml_fp16_to_fp32_row(h.data(), w.data(), static_cast<int64_t>(w.size()));
++        } else {
++            ggml_backend_tensor_get(t, w.data(), 0, ggml_nbytes(t));
++        }
++        // W[o][i] += scale * sum_k B[o][k] A[k][i], rows split over threads
++        std::vector<std::thread> workers;
++        for (int th = 0; th < n_threads; ++th) {
++            workers.emplace_back([&, th]() {
++                for (int64_t o = th; o < out; o += n_threads) {
++                    float * row = &w[static_cast<size_t>(o * in)];
++                    for (int64_t k = 0; k < r; ++k) {
++                        const float   c = scale * pair.b[static_cast<size_t>(o * r + k)];
++                        const float * a = &pair.a[static_cast<size_t>(k * in)];
++                        for (int64_t i = 0; i < in; ++i) {
++                            row[i] += c * a[i];
++                        }
++                    }
++                }
++            });
++        }
++        for (auto & worker : workers) {
++            worker.join();
++        }
++        lora_merged = true;
++        if (t->type == GGML_TYPE_F16) {
++            ggml_fp32_to_fp16_row(w.data(), h.data(), static_cast<int64_t>(w.size()));
++            ggml_backend_tensor_set(t, h.data(), 0, ggml_nbytes(t));
++        } else {
++            ggml_backend_tensor_set(t, w.data(), 0, ggml_nbytes(t));
++        }
++    }
++    return true;
++}
++
++void VoxCPM2Runtime::clear_lora() {
++    if (lora_adapter) {
++        if (base_lm.ctx) {
++            llama_set_adapters_lora(base_lm.ctx, nullptr, 0, nullptr);
++        }
++        llama_adapter_lora_free(lora_adapter);
++        lora_adapter = nullptr;
++    }
++    lora_acoustic.clear();
++    lora_key.clear();
++    lora_merged = false;
++    lora_scale  = 0.0f;
++}
++
++static float lora_bf16_to_f32(uint16_t v) {
++    const uint32_t bits = static_cast<uint32_t>(v) << 16;
++    float          out;
++    std::memcpy(&out, &bits, 4);
++    return out;
++}
++
++bool VoxCPM2Runtime::set_lora(const std::string & path, float scale) {
++    clear_error();
++    if (!is_initialized) {
++        return fail("runtime is not initialized");
++    }
++    std::string key;
++    if (!path.empty()) {
++        std::error_code ec;
++        const auto      mtime = std::filesystem::last_write_time(path, ec);
++        if (ec) {
++            return fail("lora: " + path + ": " + ec.message());
++        }
++        key = path + "|" + std::to_string(mtime.time_since_epoch().count());
++    }
++    if (key == lora_key && scale == lora_scale) {
++        return true;
++    }
++
++    if (key != lora_key) {
++        if (!restore_acoustic_weights()) {
++            return false;
++        }
++        clear_lora();
++        if (path.empty()) {
++            return true;
++        }
++        // safetensors: u64 header length, a JSON header (name -> dtype, shape, data_offsets), then the data
++        std::ifstream f(path, std::ios::binary);
++        uint64_t      header_len = 0;
++        if (!f.read(reinterpret_cast<char *>(&header_len), 8) || header_len > (64u << 20)) {
++            return fail("lora: " + path + " is not a safetensors file");
++        }
++        std::string header(header_len, '\0');
++        f.read(header.data(), static_cast<std::streamsize>(header_len));
++        nlohmann::json meta = nlohmann::json::parse(header, nullptr, false);
++        if (!f || meta.is_discarded() || !meta.is_object()) {
++            return fail("lora: " + path + " has no readable safetensors header");
++        }
++        auto read_tensor = [&](const nlohmann::json & info, std::vector<float> & dst, std::vector<int64_t> & shape) {
++            const std::string dtype = info.value("dtype", "");
++            shape                   = info.at("shape").get<std::vector<int64_t>>();
++            const auto   offs       = info.at("data_offsets").get<std::vector<uint64_t>>();
++            const size_t n          = static_cast<size_t>(std::accumulate(shape.begin(), shape.end(), int64_t(1), std::multiplies<int64_t>()));
++            const size_t width      = dtype == "F32" ? 4 : (dtype == "F16" || dtype == "BF16") ? 2 : 0;
++            if (shape.size() != 2 || width == 0 || offs.size() != 2 || offs[1] - offs[0] != n * width) {
++                return false;
++            }
++            std::vector<char> raw(n * width);
++            f.seekg(static_cast<std::streamoff>(8 + header_len + offs[0]));
++            if (!f.read(raw.data(), static_cast<std::streamsize>(raw.size()))) {
++                return false;
++            }
++            dst.resize(n);
++            for (size_t i = 0; i < n; ++i) {
++                if (width == 4) {
++                    std::memcpy(&dst[i], &raw[i * 4], 4);
++                } else {
++                    uint16_t v;
++                    std::memcpy(&v, &raw[i * 2], 2);
++                    dst[i] = dtype == "F16" ? ggml_fp16_to_fp32(v) : lora_bf16_to_f32(v);
++                }
++            }
++            return true;
++        };
++
++        // The base LM's weights' shapes, from its GGUF (llama.cpp keeps its model tensors to itself)
++        ggml_context *   base_meta = nullptr;
++        gguf_init_params gp{};
++        gp.no_alloc       = true;
++        gp.ctx            = &base_meta;
++        gguf_context * base_gg = gguf_init_from_file(base_lm_file.c_str(), gp);
++        if (!base_gg) {
++            return fail("lora: cannot read " + base_lm_file);
++        }
++        gguf_free(base_gg);
++        std::unique_ptr<ggml_context, decltype(&ggml_free)> base_meta_guard(base_meta, ggml_free);
++
++        std::map<std::string, LoraPair> base_pairs;  // ordered: the adapter file lists them by layer
++        int                             skipped = 0;
++        std::string                     example;
++        for (auto it = meta.begin(); it != meta.end(); ++it) {
++            std::string name = it.key();
++            if (name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0) {
++                name.resize(name.size() - 7);  // <module>.lora_A.weight
++            }
++            const bool is_a = name.size() > 7 && name.compare(name.size() - 7, 7, ".lora_A") == 0;
++            if (!is_a) {
++                continue;  // B is read with its A
++            }
++            const std::string module = name.substr(0, name.size() - 7);
++            const std::string gguf   = lora_gguf_name(module);
++            std::string       b_key  = module + ".lora_B";
++            if (!meta.contains(b_key)) {
++                b_key += ".weight";
++            }
++            ggml_tensor * t = gguf.empty() ? nullptr :
++                              gguf.rfind("blk.", 0) == 0 ? ggml_get_tensor(base_meta, gguf.c_str()) :
++                                                           acoustic_tensor(gguf);
++            if (!t || !meta.contains(b_key) ||
++                (gguf.rfind("blk.", 0) != 0 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32)) {
++                ++skipped;
++                example = module;
++                continue;
++            }
++            LoraPair             pair;
++            std::vector<int64_t> sa, sb;
++            if (!read_tensor(it.value(), pair.a, sa) || !read_tensor(meta.at(b_key), pair.b, sb) || sa[0] != sb[1] ||
++                sa[1] != t->ne[0] || sb[0] != t->ne[1]) {
++                clear_lora();
++                return fail("lora: " + module + " does not fit the model");
++            }
++            pair.r = static_cast<int>(sa[0]);
++            (gguf.rfind("blk.", 0) == 0 ? base_pairs[gguf] : lora_acoustic[gguf]) = std::move(pair);
++        }
++        if (base_pairs.empty() && lora_acoustic.empty()) {
++            return fail("lora: nothing in " + path + " fits the model");
++        }
++
++        if (!base_pairs.empty()) {
++            // llama.cpp loads adapters from a GGUF: write one (lora_a [in, r], lora_b [r, out]; alpha 0 = the scale as
++            // given), load it and delete it
++            char arch[64] = {};
++            llama_model_meta_val_str(base_lm.model, "general.architecture", arch, sizeof(arch));
++            size_t bytes = 0;
++            for (const auto & [name, pair] : base_pairs) {
++                bytes += (pair.a.size() + pair.b.size()) * sizeof(float) + 2 * ggml_tensor_overhead();
++            }
++            ggml_init_params ip{ bytes + (1u << 20), nullptr, false };
++            ggml_context *   ctx = ggml_init(ip);
++            gguf_context *   gg  = gguf_init_empty();
++            gguf_set_val_str(gg, "general.architecture", arch);
++            gguf_set_val_str(gg, "general.type", "adapter");
++            gguf_set_val_str(gg, "adapter.type", "lora");
++            gguf_set_val_f32(gg, "adapter.lora.alpha", 0.0f);
++            for (const auto & [name, pair] : base_pairs) {
++                const int64_t r   = pair.r;
++                ggml_tensor * a   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, static_cast<int64_t>(pair.a.size()) / r, r);
++                ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, static_cast<int64_t>(pair.b.size()) / r);
++                std::memcpy(a->data, pair.a.data(), ggml_nbytes(a));
++                std::memcpy(b->data, pair.b.data(), ggml_nbytes(b));
++                ggml_set_name(a, (name + ".lora_a").c_str());
++                ggml_set_name(b, (name + ".lora_b").c_str());
++                gguf_add_tensor(gg, a);
++                gguf_add_tensor(gg, b);
++            }
++            const std::string tmp = (std::filesystem::temp_directory_path() /
++                                     ("voxcpm2-lora-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".gguf")).string();
++            const bool written = gguf_write_to_file(gg, tmp.c_str(), false);
++            gguf_free(gg);
++            ggml_free(ctx);
++            lora_adapter = written ? llama_adapter_lora_init(base_lm.model, tmp.c_str()) : nullptr;
++            std::remove(tmp.c_str());
++            if (!lora_adapter) {
++                clear_lora();
++                return fail("lora: the base LM did not take " + path);
++            }
++        }
++        lora_key   = key;
++        lora_scale = std::numeric_limits<float>::quiet_NaN();  // merge below
++        LOG_INF("VoxCPM2Runtime: LoRA %s: %zu base LM + %zu acoustic linears%s\n", path.c_str(), base_pairs.size(),
++                lora_acoustic.size(), skipped ? (", " + std::to_string(skipped) + " skipped, e.g. " + example).c_str() : "");
++    }
++
++    if (!restore_acoustic_weights() || !merge_acoustic_lora(scale)) {
++        return false;
++    }
++    if (lora_adapter) {
++        llama_set_adapters_lora(base_lm.ctx, &lora_adapter, 1, &scale);
++    }
++    lora_scale = scale;
++    return true;
++}
 diff --git a/tools/omni/voxcpm2/voxcpm2_runtime.h b/tools/omni/voxcpm2/voxcpm2_runtime.h
-index bb0cc6f..5b655b4 100644
+index bb0cc6f..5f00425 100644
 --- a/tools/omni/voxcpm2/voxcpm2_runtime.h
 +++ b/tools/omni/voxcpm2/voxcpm2_runtime.h
-@@ -193,6 +193,19 @@ struct VoxCPM2Runtime {
+@@ -171,6 +171,23 @@ struct VoxCPM2Runtime {
+                                                               const std::vector<float> &        prompt_wav,
+                                                               const VoxCPM2AudioChunkCallback & callback,
+                                                               const VoxCPM2GenerateParams &     params = {});
++    // Any prompt from features (encode_reference_audio's, or an earlier take's take_patches()): [ref_start,
++    // reference_feat, ref_end] if given, prompt_text + target_text, audio_start, then prompt_feat if given to continue
++    // from (both: Python's ref_continuation mode, the closest clone).
++    bool                 generate_from_feat_streaming(const std::string &               target_text,
++                                                      const std::string &               prompt_text,
++                                                      const std::vector<float> &        reference_feat,
++                                                      const std::vector<float> &        prompt_feat,
++                                                      const VoxCPM2AudioChunkCallback & callback,
++                                                      const VoxCPM2GenerateParams &     params = {});
++    // The last take's generated patches ([feat_dim, patch_size] each, in order), for a later take to carry on from
++    std::vector<float>   take_patches() const;
++
++    // A voice LoRA in PEFT safetensors (<module>.lora_A / .lora_B on the attention and MLP linears of base_lm,
++    // residual_lm, feat_decoder / feat_encoder), at scale (alpha / r times the strength); path "" = none. The base LM
++    // takes it as a llama.cpp adapter; the acoustic models' F16 weights get scale * B·A added (read back from the
++    // GGUF file on a change). Loaded once and kept until another path or scale is asked for.
++    bool                 set_lora(const std::string & path, float scale);
+ 
+     void reset_state();
+     void set_n_threads(int n_threads);
+@@ -193,6 +210,37 @@ struct VoxCPM2Runtime {
      int sample_rate() const { return audio_vae.config.output_sample_rate(); }
  
    private:
@@ -236,11 +675,29 @@ index bb0cc6f..5b655b4 100644
 +    };
 +    std::vector<RefCacheEntry>  ref_cache;
 +    std::vector<FeatCacheEntry> feat_cache;
++
++    // The LoRA in use (set_lora): its acoustic-model pairs (merged into the weights at lora_scale) and base-LM adapter
++    struct LoraPair {
++        std::vector<float> a;  // [r, in]
++        std::vector<float> b;  // [out, r]
++        int                r = 0;
++    };
++    std::string                                       acoustic_file;
++    std::string                                       base_lm_file;
++    std::string                                       lora_key;
++    float                                             lora_scale    = 0.0f;
++    bool                                              lora_merged   = false;
++    struct llama_adapter_lora *                       lora_adapter  = nullptr;
++    std::unordered_map<std::string, LoraPair>         lora_acoustic;  // by GGUF tensor name
++    ggml_tensor *                                     acoustic_tensor(const std::string & name) const;
++    bool                                              restore_acoustic_weights();
++    bool                                              merge_acoustic_lora(float scale);
++    void                                              clear_lora();
      ggml_backend_t                                    backend             = nullptr;  // owned
      bool                                              is_initialized      = false;
      bool                                              state_ready         = false;
 diff --git a/tools/server/server-voxcpm2.cpp b/tools/server/server-voxcpm2.cpp
-index 6d22e47..91c97fa 100644
+index 6d22e47..a1ea697 100644
 --- a/tools/server/server-voxcpm2.cpp
 +++ b/tools/server/server-voxcpm2.cpp
 @@ -14,6 +14,9 @@
@@ -263,7 +720,7 @@ index 6d22e47..91c97fa 100644
  
      out_sr = sample_rate;
      int n_samples = data_size / (bits_per_sample / 8);
-@@ -170,11 +174,75 @@ static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t
+@@ -170,11 +174,78 @@ static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t
      return pcm;
  }
  
@@ -336,10 +793,13 @@ index 6d22e47..91c97fa 100644
      VoxCPM2Runtime * runtime = nullptr;
      std::mutex mutex;
 +    std::mutex generate;  // one generation at a time: the runtime keeps one decode state
++    // The last take that ran to its end (under generate), for chaining: its latent patches and text
++    std::vector<float> last_feat;
++    std::string        last_text;
  };
  
  // ─── Static signal handling ───────────────────────────────────────────────
-@@ -264,6 +332,7 @@ int main(int argc, char ** argv) {
+@@ -264,6 +335,7 @@ int main(int argc, char ** argv) {
          }
  
          {
@@ -347,7 +807,7 @@ index 6d22e47..91c97fa 100644
              std::lock_guard<std::mutex> lock(state.mutex);
              if (state.runtime) {
                  state.runtime->free();
-@@ -339,27 +408,22 @@ int main(int argc, char ** argv) {
+@@ -339,27 +411,22 @@ int main(int argc, char ** argv) {
          if (prompt_text.empty()) prompt_text = json_value(data, "reference_text", std::string(""));
          if (prompt_text.empty()) prompt_text = json_value(data, "ref_text", std::string(""));
  
@@ -389,7 +849,21 @@ index 6d22e47..91c97fa 100644
              }
          } else {
              wav = rt->generate(input, gen_params);
-@@ -416,11 +480,21 @@ int main(int argc, char ** argv) {
+@@ -383,6 +450,13 @@ int main(int argc, char ** argv) {
+ 
+     // ── POST /v1/audio/speech/stream ──────────────────────────────────────
+ 
++    // Besides the clip fields above:
++    //   chaining (a reply's pieces carrying on from each other): "prev": true continues from the last take that ran
++    //     to its end (its audio after the prompt clip, its text, "keep_text" else "input", after prompt_text; with a
++    //     reference-only clip: Python's ref_continuation); "prev_ref": true adds that take to the reference clip's
++    //     audio instead. "keep": false leaves the kept take alone (a warm-up).
++    //   "lora": a PEFT safetensors file (VoxCPM2Runtime::set_lora), "lora_scale": alpha / r times the strength. Kept
++    //     until another one (or "") is asked for.
+     svr.Post("/v1/audio/speech/stream", [&](const httplib::Request & req, httplib::Response & res) {
+         LOG_INF("handle_audio_speech_stream\n");
+         json data = json::parse(req.body);
+@@ -416,11 +490,21 @@ int main(int argc, char ** argv) {
              return;
          }
  
@@ -412,7 +886,7 @@ index 6d22e47..91c97fa 100644
                  // Write WAV header first (with unknown data size)
                  {
                      std::string header;
-@@ -436,14 +510,15 @@ int main(int argc, char ** argv) {
+@@ -436,49 +520,60 @@ int main(int argc, char ** argv) {
                      }
                  }
  
@@ -425,16 +899,34 @@ index 6d22e47..91c97fa 100644
  
 -                // Return false to cancel decode when the HTTP client disconnects.
 -                auto chunk_callback = [&sink](const std::vector<float> & chunk, bool /*is_final*/) -> bool {
+-                    if (chunk.empty()) return sink.is_writable();
 +                // Return false to cancel decode when the HTTP client disconnects. Checked every step: a write to a
 +                // socket the client closed can still succeed for a while, and the decode would go on meanwhile.
-+                auto chunk_callback = [&sink, &req](const std::vector<float> & chunk, bool /*is_final*/) -> bool {
-+                    if (req.is_connection_closed()) return false;
-                     if (chunk.empty()) return sink.is_writable();
++                bool left = false;
++                auto chunk_callback = [&sink, &req, &left](const std::vector<float> & chunk, bool /*is_final*/) -> bool {
++                    if (req.is_connection_closed()) return !(left = true);
++                    if (chunk.empty()) return !(left = !sink.is_writable());
                      std::string buf(chunk.size() * 2, '\0');
                      auto * dst = reinterpret_cast<int16_t *>(buf.data());
-@@ -459,15 +534,9 @@ int main(int argc, char ** argv) {
-                 // decode_streaming_from_ready_state for early TTFA (was: full decode + 100ms fake chunks).
+                     for (size_t i = 0; i < chunk.size(); ++i) {
+                         float v = std::max(-1.0f, std::min(1.0f, chunk[i]));
+                         dst[i] = static_cast<int16_t>(v * 32767.0f);
+                     }
+-                    return sink.write(buf.data(), buf.size());
++                    return !(left = !sink.write(buf.data(), buf.size()));
+                 };
+ 
+-                // Full text in → true streaming audio out (incl. clone / continuation).
+-                // Clone uses the same prefill as generate_with_* then patch-wise
+-                // decode_streaming_from_ready_state for early TTFA (was: full decode + 100ms fake chunks).
                  VoxCPM2Runtime * mutable_rt = const_cast<VoxCPM2Runtime *>(rt);
++                if (!mutable_rt->set_lora(json_value(data, "lora", std::string("")), json_value(data, "lora_scale", 1.0f))) {
++                    LOG_ERR("%s\n", mutable_rt->last_error().c_str());
++                    return false;
++                }
++
++                // The clip as reference (no prompt_text) or as the audio to continue from, then the kept take
++                std::vector<float> ref_feat, prompt_feat;
                  if (has_clone) {
 -                    std::string ref_b64 = data.at("reference_audio").get<std::string>();
 -                    std::vector<uint8_t> ref_bytes = base64_decode(ref_b64);
@@ -443,10 +935,42 @@ index 6d22e47..91c97fa 100644
 -                    if (ref_pcm.empty()) {
 -                        return false;
 -                    }
-+                    const std::vector<float> & ref_pcm = clip.pcm;
-                     auto p = gen_params;
+-                    auto p = gen_params;
 -                    p.reference_sample_rate = ref_sr;
-+                    p.reference_sample_rate = clip.sample_rate;
-                     const bool ok = prompt_text.empty()
-                         ? mutable_rt->generate_with_clone_streaming(input, ref_pcm, chunk_callback, p)
-                         : mutable_rt->generate_with_continuation_streaming(
+-                    const bool ok = prompt_text.empty()
+-                        ? mutable_rt->generate_with_clone_streaming(input, ref_pcm, chunk_callback, p)
+-                        : mutable_rt->generate_with_continuation_streaming(
+-                              input, prompt_text, ref_pcm, chunk_callback, p);
+-                    if (!ok) {
+-                        return false;
+-                    }
+-                } else {
+-                    if (!mutable_rt->generate_streaming(input, chunk_callback, gen_params)) {
++                    std::vector<float> feat = mutable_rt->encode_reference_audio(clip.pcm, clip.sample_rate);
++                    if (feat.empty()) {
++                        LOG_ERR("%s\n", mutable_rt->last_error().c_str());
+                         return false;
+                     }
++                    (prompt_text.empty() ? ref_feat : prompt_feat) = std::move(feat);
++                }
++                const bool prev     = json_value(data, "prev", false) && !state.last_feat.empty();
++                const bool prev_ref = json_value(data, "prev_ref", false) && !state.last_feat.empty() && has_clone;
++                if (prev) {
++                    prompt_feat.insert(prompt_feat.end(), state.last_feat.begin(), state.last_feat.end());
++                    prompt_text += state.last_text;
++                } else if (prev_ref) {
++                    ref_feat.insert(ref_feat.end(), state.last_feat.begin(), state.last_feat.end());
++                }
++
++                // Full text in → true streaming audio out: prefill, then patch-wise decode (early TTFA)
++                if (!mutable_rt->generate_from_feat_streaming(input, prompt_text, ref_feat, prompt_feat, chunk_callback,
++                                                              gen_params)) {
++                    LOG_ERR("%s\n", mutable_rt->last_error().c_str());
++                    return false;
++                }
++                if (!left && json_value(data, "keep", true)) {
++                    state.last_feat = mutable_rt->take_patches();
++                    state.last_text = json_value(data, "keep_text", input);
+                 }
+ 
+                 sink.done();
