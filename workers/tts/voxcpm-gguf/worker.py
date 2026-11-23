@@ -46,6 +46,7 @@ import time
 import wave
 from pathlib import Path
 
+import anyio
 import httpx
 import uvicorn
 from fastapi import FastAPI
@@ -262,6 +263,30 @@ threading.Thread(target=encode_voices, daemon=True).start()
 app = FastAPI(title="VoxCPM2 GGUF worker")
 
 
+class ClosingStream(StreamingResponse):
+    """A StreamingResponse that closes its generator when the client goes away. Starlette only cancels the task: the
+    generator stayed suspended, holding the lock and its engine stream, until the garbage collector got to it, and the
+    next request waited for that (10-30 s after a cancelled stream)."""
+
+    def __init__(self, gen, **kwargs):
+        self.gen = gen
+        super().__init__(self.pieces(), **kwargs)
+
+    async def pieces(self):
+        try:
+            # Not abandoned on cancel: a cancel waits for the step, so the generator is never mid-step when closed.
+            while (data := await anyio.to_thread.run_sync(next, self.gen, None)) is not None:
+                yield data
+        finally:
+            self.gen.close()
+
+    async def stream_response(self, send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            await self.body_iterator.aclose()  # cancelled while the piece was being sent: pieces() is at its yield
+
+
 class SynthRequest(BaseModel):
     chunks: list[str]
     voice: str | None = None
@@ -303,7 +328,7 @@ def synthesize(req: SynthRequest) -> StreamingResponse:
                 yield from speak_voiced(seg, ref_clips if seg_style else clips, transcript, req.options, seg_style,
                                         prev=chain and i > 0)
 
-    return StreamingResponse(body(), media_type="application/octet-stream", headers={"X-Sample-Rate": str(SAMPLE_RATE)})
+    return ClosingStream(body(), media_type="application/octet-stream", headers={"X-Sample-Rate": str(SAMPLE_RATE)})
 
 
 if __name__ == "__main__":
