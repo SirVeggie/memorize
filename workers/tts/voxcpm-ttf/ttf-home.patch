@@ -1,5 +1,5 @@
 diff --git a/engine/include/ttf.h b/engine/include/ttf.h
-index 2762637..58761f5 100644
+index 2762637..d8423e9 100644
 --- a/engine/include/ttf.h
 +++ b/engine/include/ttf.h
 @@ -15,6 +15,7 @@
@@ -10,7 +10,35 @@ index 2762637..58761f5 100644
  #include <string>
  #include <vector>
  
-@@ -319,6 +320,18 @@ struct SpeakParams {
+@@ -124,6 +125,15 @@ struct Session {
+ 
+     void reset();
+ 
++    // a LoRA on the IR's linears, ternary or float (PEFT style: y += scale * B (A x)), from a safetensors file whose
++    // <p>.lora_A [r, K] / <p>.lora_B [N, r] name them by p (e.g. base_lm.layers.0.self_attn.q_proj). Loading or
++    // clearing one rebuilds the graphs; set_lora_scale does not (the scale is a tensor the graphs read).
++    // Returns the number of linears it covers; unmatched names go to *skipped.
++    int  load_lora(const std::string & safetensors, float scale, std::vector<std::string> * skipped = nullptr);
++    void set_lora_scale(float scale);
++    void clear_lora();
++    bool has_lora() const { return lora_buf != nullptr; }
++
+     // Greedy decode with no host round trip between steps (GPU; the GPU otherwise idles while the host reads the
+     // logits, picks, uploads the next inputs and launches: ~0.3-0.5 ms a token). The next id is the argmax of the
+     // step's logits (the first index of the largest, as argmax_first), kept on the device, where the next submitted
+@@ -200,6 +210,11 @@ struct Session {
+     // tok/s), the shape rule under a power cap (4080 Laptop 27B: 36.3 vs 35.0). TTF_MM_R=0|1|4 fixes it.
+     int            mm_r = 0;
+     ggml_backend_t backend = nullptr;
++    // the LoRA (load_lora): A [K, r] and B [r, N] (ggml order) by part, and its scale [1]
++    std::map<std::string, std::pair<ggml_tensor *, ggml_tensor *>> lora;
++    ggml_tensor *         lora_k   = nullptr;
++    ggml_context *        lora_ctx = nullptr;
++    ggml_backend_buffer_t lora_buf = nullptr;
+     ggml_context * sctx    = nullptr;  // state tensors
+     ggml_backend_buffer_t sbuf = nullptr;
+     struct Kv {
+@@ -319,6 +334,18 @@ struct SpeakParams {
      // resamples). It is encoded once per call and put before the text as [ref_start, its patches, ref_end]; no
      // transcript needed. Empty = zero-shot (the model's own voice).
      const std::vector<float> * ref_audio = nullptr;
@@ -29,7 +57,7 @@ index 2762637..58761f5 100644
      bool     skip_vae      = false;  // latents only (out.wav empty)
  };
  
-@@ -335,6 +348,9 @@ struct SpeakOut {
+@@ -335,6 +362,9 @@ struct SpeakOut {
  // text_ids: the tokenizer's output (the driver appends audio_start)
  SpeakOut speak(Session & s, const std::vector<int32_t> & text_ids, const SpeakParams & p = {});
  
@@ -39,6 +67,165 @@ index 2762637..58761f5 100644
  // a WAV file (PCM 8/16/24/32-bit or float 32/64, any channels: averaged to mono) resampled to sr (windowed sinc)
  std::vector<float> load_audio(const std::string & path, int sr);
  
+diff --git a/engine/src/ttf_session.cpp b/engine/src/ttf_session.cpp
+index 3b83a62..08d4cb3 100644
+--- a/engine/src/ttf_session.cpp
++++ b/engine/src/ttf_session.cpp
+@@ -317,12 +317,16 @@ struct Builder {
+         const int64_t rows  = ggml_nelements(x) / K;
+         ggml_tensor * x2    = ggml_reshape_2d(ctx, cont(x), K, rows);
+         ggml_tensor * y;
++        ggml_tensor * lt = nullptr;  // the LoRA's scale * B (A x), added inside the product (its output stays D-rounded)
++        if (auto lo = s.lora.find(p); lo != s.lora.end()) {
++            lt = ggml_mul(ctx, ggml_mul_mat(ctx, lo->second.second, ggml_mul_mat(ctx, lo->second.first, x2)), s.lora_k);
++        }
+         if (a.value("adapter", false)) {  // QTad: rD(lin + up(down(x)))
+             ggml_tensor * z  = part(p + ".ad.0", x2, nullptr);
+             ggml_tensor * up = part(p + ".ad.1", z, nullptr);
+-            y                = part(p + ".lin", x2, up);
++            y                = part(p + ".lin", x2, lt ? ggml_add(ctx, up, lt) : up);
+         } else {
+-            y = part(p, x2, nullptr);
++            y = part(p, x2, lt);
+         }
+         if (acc) {
+             ggml_tensor * acc2 = ggml_reshape_2d(ctx, cont(acc), y->ne[0], rows);
+@@ -536,6 +540,10 @@ struct Builder {
+             w = weight(p + ".weight");
+         }
+         ggml_tensor * y = ggml_mul_mat(ctx, w, in(n, 0));
++        if (auto lo = s.lora.find(p); lo != s.lora.end()) {  // + scale * B (A x)
++            y = ggml_add(ctx, y, ggml_mul(ctx, ggml_mul_mat(ctx, lo->second.second, ggml_mul_mat(ctx, lo->second.first, in(n, 0))),
++                                          s.lora_k));
++        }
+         if (n.value("attr", json::object()).value("bias", false)) {
+             y = ggml_add(ctx, y, weight(p + ".bias"));
+         }
+@@ -1040,6 +1048,7 @@ Session::~Session() {
+         }
+     }
+     built.clear();
++    clear_lora();
+     for (auto & [k, g] : gmem) {
+         ggml_gallocr_free(g.galloc);
+     }
+@@ -1058,6 +1067,116 @@ Session::~Session() {
+     }
+ }
+ 
++int Session::load_lora(const std::string & path, float scale, std::vector<std::string> * skipped) {
++    FILE * f = std::fopen(path.c_str(), "rb");
++    if (!f) {
++        throw std::runtime_error("cannot open " + path);
++    }
++    std::vector<uint8_t> b;
++    uint8_t              buf[1 << 16];
++    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) {
++        b.insert(b.end(), buf, buf + n);
++    }
++    std::fclose(f);
++    uint64_t hl = 0;
++    if (b.size() < 8 || (std::memcpy(&hl, b.data(), 8), 8 + hl > b.size())) {
++        throw std::runtime_error(path + ": not a safetensors file");
++    }
++    const json     hdr  = json::parse(std::string((const char *) b.data() + 8, hl));
++    const uint8_t * base = b.data() + 8 + hl;
++    auto tensor_f32 = [&](const json & t, std::vector<int64_t> & shape) {  // as f32, torch-order shape
++        shape                     = t.at("shape").get<std::vector<int64_t>>();
++        const std::string dt      = t.at("dtype");
++        const size_t      o0      = t.at("data_offsets").at(0), o1 = t.at("data_offsets").at(1);
++        int64_t           n       = 1;
++        for (int64_t d : shape) {
++            n *= d;
++        }
++        std::vector<float> out((size_t) n);
++        const uint8_t *    q = base + o0;
++        for (int64_t i = 0; i < n; ++i) {
++            if (dt == "F32" && o1 - o0 == (size_t) n * 4) {
++                std::memcpy(&out[i], q + i * 4, 4);
++            } else if ((dt == "BF16" || dt == "F16") && o1 - o0 == (size_t) n * 2) {
++                uint16_t h;
++                std::memcpy(&h, q + i * 2, 2);
++                out[i] = dt == "BF16" ? ggml_bf16_to_fp32(ggml_bf16_t{ h }) : ggml_fp16_to_fp32(h);
++            } else {
++                throw std::runtime_error(path + ": tensor type " + dt + " not supported");
++            }
++        }
++        return out;
++    };
++    clear_lora();
++    // pairs whose part is a linear of the IR
++    std::vector<std::string> names;
++    for (auto it = hdr.begin(); it != hdr.end(); ++it) {
++        const std::string & k = it.key();
++        const size_t        e = k.rfind(".lora_A");
++        if (e == std::string::npos || e + 7 != k.size()) {
++            continue;
++        }
++        const std::string p = k.substr(0, e);
++        const bool linear = m.parts.count(p) || m.parts.count(p + ".lin") || m.get(p + ".weight") || m.get(p + ".weight.F32");
++        if (!hdr.contains(p + ".lora_B") || !linear) {
++            if (skipped) {
++                skipped->push_back(p);
++            }
++            continue;
++        }
++        names.push_back(p);
++    }
++    ggml_init_params ip = { ggml_tensor_overhead() * (names.size() * 2 + 1), nullptr, true };
++    lora_ctx            = ggml_init(ip);
++    lora_k              = ggml_new_tensor_1d(lora_ctx, GGML_TYPE_F32, 1);
++    for (const auto & p : names) {
++        std::vector<int64_t> sa, sb;
++        const auto           A = hdr.at(p + ".lora_A"), B = hdr.at(p + ".lora_B");
++        sa = A.at("shape").get<std::vector<int64_t>>();
++        sb = B.at("shape").get<std::vector<int64_t>>();
++        if (sa.size() != 2 || sb.size() != 2 || sa[0] != sb[1]) {
++            throw std::runtime_error(path + ": " + p + ": unexpected LoRA shapes");
++        }
++        lora[p] = { ggml_new_tensor_2d(lora_ctx, GGML_TYPE_F32, sa[1], sa[0]),    // [K, r]
++                    ggml_new_tensor_2d(lora_ctx, GGML_TYPE_F32, sb[1], sb[0]) };  // [r, N]
++    }
++    lora_buf = ggml_backend_alloc_ctx_tensors(lora_ctx, backend);
++    for (const auto & p : names) {
++        std::vector<int64_t> sh;
++        const std::vector<float> a = tensor_f32(hdr.at(p + ".lora_A"), sh);
++        ggml_backend_tensor_set(lora[p].first, a.data(), 0, a.size() * 4);
++        const std::vector<float> bb = tensor_f32(hdr.at(p + ".lora_B"), sh);
++        ggml_backend_tensor_set(lora[p].second, bb.data(), 0, bb.size() * 4);
++    }
++    set_lora_scale(scale);
++    built.clear();
++    seen_keys.clear();
++    return (int) names.size();
++}
++
++void Session::set_lora_scale(float scale) {
++    if (lora_k) {
++        ggml_backend_tensor_set(lora_k, &scale, 0, 4);
++    }
++}
++
++void Session::clear_lora() {
++    if (!lora_buf) {
++        return;
++    }
++    if (!pipe_q.empty()) {
++        ggml_backend_synchronize(backend);
++    }
++    built.clear();
++    seen_keys.clear();
++    lora.clear();
++    ggml_backend_buffer_free(lora_buf);
++    ggml_free(lora_ctx);
++    lora_buf = nullptr;
++    lora_ctx = nullptr;
++    lora_k   = nullptr;
++}
++
+ void Session::reset() {
+     if (!pipe_q.empty()) {  // queued greedy steps finish first (they write the state being cleared)
+         ggml_backend_synchronize(backend);
 diff --git a/engine/src/ttf_speak.cpp b/engine/src/ttf_speak.cpp
 index 751ce3e..9cdf5b2 100644
 --- a/engine/src/ttf_speak.cpp
@@ -301,7 +488,7 @@ index 751ce3e..9cdf5b2 100644
          q.seed += 1;
      }
 diff --git a/engine/tools/ttf_home.cpp b/engine/tools/ttf_home.cpp
-index 8630882..0853168 100644
+index 8630882..17f9ade 100644
 --- a/engine/tools/ttf_home.cpp
 +++ b/engine/tools/ttf_home.cpp
 @@ -4,6 +4,7 @@
@@ -439,7 +626,7 @@ index 8630882..0853168 100644
          try {
              if (method == "OPTIONS") {
                  http_reply(fd, 204, "text/plain", "");
-@@ -1549,6 +1564,139 @@ int run_speech(const ttf::Model & m, Args a) {
+@@ -1549,6 +1564,185 @@ int run_speech(const ttf::Model & m, Args a) {
      return 0;
  }
  
@@ -453,6 +640,11 @@ index 8630882..0853168 100644
 +//     cached by path, size, mtime and pad. A client that disconnects stops the generation.
 +//   POST /v1/audio/encode   {"wav": "clip.wav", "pad": 0} -> {"patches": n}: encode a clip ahead (a voice's first request
 +//     then starts at once)
++//   chaining (a reply's pieces carrying on from each other): the server keeps the last finished take's patches and
++//     text ("keep_text", else input). "prev": true continues from it (after the prompt clip, its text after
++//     prompt_text); "prev_ref": true adds it to the reference audio instead (after ref_wav).
++//   LoRA: "lora": a safetensors file (PEFT names: <linear>.lora_A / .lora_B), "lora_scale": alpha / r times the
++//     strength. Loaded on first use and kept until another one (or "" ) is asked for; that rebuilds the graphs once.
 +int run_speech_serve(const ttf::Model & m, const Args & a) {
 +    const json &      attr = m.ir.at("driver").at("attr");
 +    const int         isr  = attr.value("in_sample_rate", 16000);
@@ -461,6 +653,8 @@ index 8630882..0853168 100644
 +    ttf::Session      s(m, a.threads, a.ctx ? a.ctx : 4096);
 +    const std::string name = a.model.substr(a.model.find_last_of('/') + 1);
 +    std::map<std::string, std::vector<float>> clips;  // encoded clips
++    std::vector<float>                        last_feat;  // the last finished take, for chaining
++    std::string                               last_text, lora_key;
 +    auto clip = [&](const std::string & path, double pad) -> const std::vector<float> & {
 +        struct stat st {};
 +        if (::stat(path.c_str(), &st) != 0) {
@@ -520,13 +714,47 @@ index 8630882..0853168 100644
 +                if (pw.empty() != pt.empty()) {
 +                    throw std::runtime_error("prompt_wav and prompt_text go together");
 +                }
++                const bool prev = q.value("prev", false) && !last_feat.empty();
++                const bool prev_ref = q.value("prev_ref", false) && !last_feat.empty();
++                std::vector<float> rf, pf;
 +                if (!ref.empty()) {
-+                    sp.ref_feat = &clip(ref, 0);
++                    rf = clip(ref, 0);
 +                }
 +                if (!pw.empty()) {
-+                    sp.prompt_feat = &clip(pw, q.value("prompt_pad", 0.0));
++                    pf = clip(pw, q.value("prompt_pad", 0.0));
 +                }
-+                std::vector<int32_t> ids = encode(txt, pt + input, false);
++                if (prev_ref) {
++                    rf.insert(rf.end(), last_feat.begin(), last_feat.end());
++                }
++                if (prev) {
++                    pf.insert(pf.end(), last_feat.begin(), last_feat.end());
++                }
++                sp.ref_feat    = rf.empty() ? nullptr : &rf;
++                sp.prompt_feat = pf.empty() ? nullptr : &pf;
++                const std::string ptext = pt + (prev ? last_text : "");
++                const std::string lora  = q.value("lora", std::string());
++                std::string       lkey  = lora;
++                if (!lora.empty()) {
++                    struct stat st {};
++                    if (::stat(lora.c_str(), &st) != 0) {
++                        throw std::runtime_error("cannot read " + lora);
++                    }
++                    lkey += "|" + std::to_string(st.st_mtime);
++                }
++                if (lkey != lora_key) {
++                    lora_key.clear();
++                    s.clear_lora();
++                    if (!lora.empty()) {
++                        std::vector<std::string> skipped;
++                        const double             tl = now_ms();
++                        const int                n  = s.load_lora(lora, q.value("lora_scale", 1.0f), &skipped);
++                        std::fprintf(stderr, "[LoRA %s: %d linears in %.0f ms%s]\n", lora.c_str(), n, now_ms() - tl,
++                                     skipped.empty() ? "" : (", " + std::to_string(skipped.size()) + " not in the model, e.g. " + skipped[0]).c_str());
++                    }
++                    lora_key = lkey;
++                }
++                s.set_lora_scale(q.value("lora_scale", 1.0f));
++                std::vector<int32_t> ids = encode(txt, ptext + input, false);
 +                sp.target_tokens         = (int) encode(txt, input, false).size();
 +                if (ids.empty() || sp.target_tokens == 0) {
 +                    throw std::runtime_error("no text");
@@ -555,7 +783,12 @@ index 8630882..0853168 100644
 +                    left = !send_all(fd, pcm);
 +                    return !left;
 +                };
++                last_feat.clear();
 +                const ttf::SpeakOut o = ttf::speak(s, ids, sp);
++                if (!left) {
++                    last_feat = o.feat;
++                    last_text = q.value("keep_text", input);
++                }
 +                const double        sec = (double) n_out / osr, ms = now_ms() - t0;
 +                std::fprintf(stderr, "[%d patches, %.2f s audio in %.2f s (RTF %.3f), first audio %.0f ms%s]\n", o.n_patches,
 +                             sec, ms / 1000, ms / 1000 / std::max(sec, 1e-9), first,
@@ -579,7 +812,7 @@ index 8630882..0853168 100644
  // ---- tokenizer only: no weights loaded
  int run_tokenize(const std::string & path, bool specials, bool escapes) {
      gguf_init_params gp = { true, nullptr };
-@@ -1591,6 +1739,7 @@ const char * USAGE =
+@@ -1591,6 +1785,7 @@ const char * USAGE =
      "usage: ttf-home MODEL \"text\" [options]     run the model (text model: continuation; speech model: -o out.wav)\n"
      "       ttf-home MODEL --chat [--system S] [--think | --no-think] [--effort xhigh|medium|low]   text model, stdin turns\n"
      "       ttf-home MODEL --serve [--host 127.0.0.1] [--port 8080]   chat page at /, OpenAI-style /v1/chat/completions\n"
@@ -587,7 +820,7 @@ index 8630882..0853168 100644
      "       ttf-home MODEL --bench [--pp 512] [--tg 128] [--reps 3] [--depth 16]\n"
      "       ttf-home MODEL --list FILE           speech model, one job per line: out.wav<TAB>text[<TAB>seed[<TAB>ref.wav]]\n"
      "       ttf-home MODEL --tokenize [--specials] [--escapes] < lines\n"
-@@ -1796,6 +1945,9 @@ int main(int argc, char ** argv) {
+@@ -1796,6 +1991,9 @@ int main(int argc, char ** argv) {
          if (drv == "lm") {
              return run_lm(*m, a);
          }
