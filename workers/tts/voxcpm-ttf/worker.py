@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 from pathlib import Path
 
 import httpx
@@ -44,6 +45,12 @@ MODEL = os.path.expanduser(os.environ["VOXCPM_TTF_MODEL"])      # ttf-VoxCPM2.tt
 VOICES_DIR = Path(os.environ.get("VOXCPM_VOICES", HERE.parent / "voxcpm" / "voices"))
 # See the voxcpm worker: silence after a continued clip makes the take start without the speaker's pause.
 PROMPT_PAD = float(os.environ.get("VOXCPM_PROMPT_PAD", "2.5"))
+PROMPT_PAD_SHARE = 0.15  # at most this share of the clip's length: see the voxcpm worker (a short clip went silent)
+
+
+def prompt_pad(clip: Path) -> float:
+    with wave.open(str(clip)) as w:
+        return min(PROMPT_PAD, PROMPT_PAD_SHARE * w.getnframes() / w.getframerate())
 
 
 def free_port() -> int:
@@ -128,7 +135,7 @@ def speak(text: str, clip: Path | None, transcript: str | None, options: dict):
     if clip:
         body["ref_wav"] = str(clip)
         if transcript:
-            body.update(prompt_wav=str(clip), prompt_text=transcript, prompt_pad=PROMPT_PAD)
+            body.update(prompt_wav=str(clip), prompt_text=transcript, prompt_pad=prompt_pad(clip))
     with client.stream("POST", "/v1/audio/speech", json=body) as r:
         if r.status_code != 200:
             raise RuntimeError(f"ttf-home: {r.read().decode(errors='replace')}")
@@ -154,7 +161,7 @@ def encode_voices() -> None:
     """Encode every clip ahead (as reference, and padded for continuation when it has a transcript), so a voice's
     first request starts as fast as the next. One clip at a time under the lock: a request waits for one at most."""
     for clip in voice_files().values():
-        clips = [(clip, 0.0)] + ([(clip, PROMPT_PAD)] if transcript_of(clip) else [])
+        clips = [(clip, 0.0)] + ([(clip, prompt_pad(clip))] if transcript_of(clip) else [])
         for path, pad in clips:
             with lock:
                 try:

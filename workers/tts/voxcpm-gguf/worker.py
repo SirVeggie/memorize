@@ -7,7 +7,7 @@ Starts llama.cpp-omni's llama-tts-server as a child on a free local port and put
                     -> raw mono int16 PCM, streamed as the engine decodes it; rate in X-Sample-Rate
 
 Compared with the PyTorch worker (workers/tts/voxcpm): no LoRAs, no chaining of pieces, no silence trim or stall
-cut-off. [tag] styles still work, but each styled piece starts fresh.
+cut-off after the voice has started. [tag] styles still work, but each styled piece starts fresh.
 
 Setup (next to the llama.cpp checkout; config.yaml's llama_cpp_omni macro):
   git clone https://github.com/tc-mb/llama.cpp-omni && cd llama.cpp-omni
@@ -18,6 +18,7 @@ and into ${models}/voxcpm2-gguf: VoxCPM2-Acoustic-F16.gguf and VoxCPM2-BaseLM-Q8
 """
 from __future__ import annotations
 
+import array
 import atexit
 import ctypes
 import os
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 from pathlib import Path
 
 import httpx
@@ -43,6 +45,11 @@ ACOUSTIC = os.path.expanduser(os.environ["VOXCPM_GGUF_ACOUSTIC"])    # VoxCPM2-A
 VOICES_DIR = Path(os.environ.get("VOXCPM_VOICES", HERE.parent / "voxcpm" / "voices"))
 # See the voxcpm worker: silence after a continued clip makes the take start without the speaker's pause.
 PROMPT_PAD = float(os.environ.get("VOXCPM_PROMPT_PAD", "2.5"))
+PROMPT_PAD_SHARE = 0.15  # at most this share of the clip's length: see the voxcpm worker (a short clip went silent)
+# A take still silent after MAX_LEAD seconds went on with the padded clip's silence instead of speaking, and runs to the
+# step limit (32 s) without a word: see speak_voiced.
+MAX_LEAD = 3.0
+LOUD = int(32768 * 10 ** (-45 / 20))  # a sample above -45 dBFS: the voice has started
 
 
 def free_port() -> int:
@@ -89,6 +96,11 @@ def transcript_of(path: Path) -> str | None:
         return None
     text = txt.read_text(encoding="utf-8").strip()
     return text if text.rstrip("\"'”’)").endswith((".", "!", "?", "…")) else None
+
+
+def prompt_pad(path: Path) -> float:
+    with wave.open(str(path)) as w:
+        return min(PROMPT_PAD, PROMPT_PAD_SHARE * w.getnframes() / w.getframerate())
 
 
 def clip_ref(path: Path, pad: float) -> dict:
@@ -151,6 +163,32 @@ def speak(text: str, clip: dict | None, transcript: str | None, options: dict):
                 yield data
 
 
+def speak_voiced(text: str, clips: list[dict | None], transcript: str | None, options: dict):
+    """speak(), holding back the take's leading silence until the voice starts. A take with no voice after MAX_LEAD
+    seconds is let run out (cancelled, the engine would go on decoding it into the next request) and tried again with
+    the next clip of clips (the unpadded one) and seed."""
+    seed = int(options.get("seed", time.time_ns() % 2 ** 31))
+    for attempt, clip in enumerate(clips):
+        held: bytes | None = b""
+        silent = False
+        for data in speak(text, clip, transcript, {**options, "seed": seed + attempt}):
+            if held is None:
+                yield data
+            elif not silent:
+                held += data
+                if max(map(abs, array.array("h", data))) > LOUD:
+                    yield held
+                    held = None
+                elif len(held) > MAX_LEAD * SAMPLE_RATE * 2:
+                    silent = True
+        if not silent:
+            if held:  # a short take that ended silent: nothing to try again for
+                yield held
+            return
+        print(f"[voxcpm-gguf] no voice after {MAX_LEAD:g}s (seed {seed + attempt}), "
+              f"{'trying again' if attempt + 1 < len(clips) else 'giving up'}: {text[:80]!r}", flush=True)
+
+
 def silence(seconds: float) -> bytes:
     return b"\0\0" * int(seconds * SAMPLE_RATE)
 
@@ -167,7 +205,7 @@ def encode_voices() -> None:
     a time under the lock: a request waits for one at most."""
     for path in voice_files().values():
         transcript = transcript_of(path)
-        for pad, prompt_text in [(0.0, None)] + ([(PROMPT_PAD, transcript)] if transcript else []):
+        for pad, prompt_text in [(0.0, None)] + ([(prompt_pad(path), transcript)] if transcript else []):
             body = {"input": "Hi.", "max_steps": 1, **clip_ref(path, pad)}
             if prompt_text:
                 body["prompt_text"] = prompt_text
@@ -206,7 +244,8 @@ def voices() -> dict:
 def synthesize(req: SynthRequest) -> StreamingResponse:
     path = voice_files().get(req.voice or "default")  # unknown names: the default (designed) voice
     transcript = transcript_of(path) if path and flag(req.options, "transcript", True) else None
-    clip = clip_ref(path, PROMPT_PAD if transcript else 0.0) if path else None
+    clips = [clip_ref(path, prompt_pad(path)), clip_ref(path, 0.0)] if path and transcript else \
+        [clip_ref(path, 0.0) if path else None]
     style = (req.instructions or "").strip().strip("()")
     segments = [s for chunk in req.chunks for s in styled_segments(chunk, style, flag(req.options, "tags", True))]
     after = str(req.options.get("after") or "").strip()
@@ -218,7 +257,7 @@ def synthesize(req: SynthRequest) -> StreamingResponse:
             for i, (seg_style, seg) in enumerate(segments):
                 if i:
                     yield silence(0.2)
-                yield from speak(f"({seg_style}){seg}" if seg_style else seg, clip, transcript, req.options)
+                yield from speak_voiced(f"({seg_style}){seg}" if seg_style else seg, clips, transcript, req.options)
 
     return StreamingResponse(body(), media_type="application/octet-stream", headers={"X-Sample-Rate": str(SAMPLE_RATE)})
 

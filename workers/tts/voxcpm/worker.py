@@ -198,18 +198,24 @@ _caches: dict[tuple, dict] = {}
 # Padding the continued clip with silence makes that pause already over: measured with a slow clip, the voice then
 # starts after ~110 ms instead of ~660 ms, with the same pacing afterwards. 1.8 s was nearly as good; 0 turns it off.
 PROMPT_PAD = float(os.environ.get("VOXCPM_PROMPT_PAD", "2.5"))
+# A short clip can't take the whole pad: with 2.5 s after a 6.4 s clip (28% silence) the model often went on with the
+# silence and never spoke (10 of 18 takes, to the step limit); 1.5 s (19%) and less never did. So the pad is at most
+# this share of the clip's length: the full pad from a ~17 s clip up.
+PROMPT_PAD_SHARE = 0.15
 PADDED_DIR = Path(tempfile.gettempdir()) / "memorize-voxcpm-prompts"
 
 
 def padded_clip(path: Path) -> Path:
-    """The clip with PROMPT_PAD seconds of silence after it, written once per clip version."""
+    """The clip with up to PROMPT_PAD seconds of silence after it (see PROMPT_PAD_SHARE), written once per clip
+    version."""
     if PROMPT_PAD <= 0:
         return path
-    out = PADDED_DIR / f"{path.stem}-{int(path.stat().st_mtime)}-{PROMPT_PAD:g}.wav"
+    out = PADDED_DIR / f"{path.stem}-{int(path.stat().st_mtime)}-{PROMPT_PAD:g}-{PROMPT_PAD_SHARE:g}.wav"
     if not out.exists():
         x, rate = sf.read(path, dtype="float32")
+        pad = min(PROMPT_PAD, PROMPT_PAD_SHARE * len(x) / rate)
         PADDED_DIR.mkdir(parents=True, exist_ok=True)
-        sf.write(out, np.concatenate([x, np.zeros((int(PROMPT_PAD * rate),) + x.shape[1:], dtype=x.dtype)]), rate)
+        sf.write(out, np.concatenate([x, np.zeros((int(pad * rate),) + x.shape[1:], dtype=x.dtype)]), rate)
     return out
 
 
