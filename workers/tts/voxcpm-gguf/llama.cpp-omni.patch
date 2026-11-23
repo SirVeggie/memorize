@@ -697,7 +697,7 @@ index bb0cc6f..5f00425 100644
      bool                                              is_initialized      = false;
      bool                                              state_ready         = false;
 diff --git a/tools/server/server-voxcpm2.cpp b/tools/server/server-voxcpm2.cpp
-index 6d22e47..a1ea697 100644
+index 6d22e47..0e7f5df 100644
 --- a/tools/server/server-voxcpm2.cpp
 +++ b/tools/server/server-voxcpm2.cpp
 @@ -14,6 +14,9 @@
@@ -859,7 +859,7 @@ index 6d22e47..a1ea697 100644
 +    //     reference-only clip: Python's ref_continuation); "prev_ref": true adds that take to the reference clip's
 +    //     audio instead. "keep": false leaves the kept take alone (a warm-up).
 +    //   "lora": a PEFT safetensors file (VoxCPM2Runtime::set_lora), "lora_scale": alpha / r times the strength. Kept
-+    //     until another one (or "") is asked for.
++    //     until another one (or "") is asked for; a request without "lora" leaves it as it is.
      svr.Post("/v1/audio/speech/stream", [&](const httplib::Request & req, httplib::Response & res) {
          LOG_INF("handle_audio_speech_stream\n");
          json data = json::parse(req.body);
@@ -886,7 +886,7 @@ index 6d22e47..a1ea697 100644
                  // Write WAV header first (with unknown data size)
                  {
                      std::string header;
-@@ -436,49 +520,60 @@ int main(int argc, char ** argv) {
+@@ -436,49 +520,61 @@ int main(int argc, char ** argv) {
                      }
                  }
  
@@ -920,7 +920,8 @@ index 6d22e47..a1ea697 100644
 -                // Clone uses the same prefill as generate_with_* then patch-wise
 -                // decode_streaming_from_ready_state for early TTFA (was: full decode + 100ms fake chunks).
                  VoxCPM2Runtime * mutable_rt = const_cast<VoxCPM2Runtime *>(rt);
-+                if (!mutable_rt->set_lora(json_value(data, "lora", std::string("")), json_value(data, "lora_scale", 1.0f))) {
++                if (data.contains("lora") &&
++                    !mutable_rt->set_lora(json_value(data, "lora", std::string("")), json_value(data, "lora_scale", 1.0f))) {
 +                    LOG_ERR("%s\n", mutable_rt->last_error().c_str());
 +                    return false;
 +                }
