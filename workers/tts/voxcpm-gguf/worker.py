@@ -11,7 +11,8 @@ cut-off after the voice has started. [tag] styles still work, but each styled pi
 
 Setup (next to the llama.cpp checkout; config.yaml's llama_cpp_omni macro):
   git clone https://github.com/tc-mb/llama.cpp-omni && cd llama.cpp-omni
-  git apply <memorize>/workers/tts/voxcpm-gguf/llama.cpp-omni.patch   # VOXCPM2_MAX_CTX, clips by path and cached, anti-aliased resampling
+  git apply <memorize>/workers/tts/voxcpm-gguf/llama.cpp-omni.patch   # VOXCPM2_MAX_CTX, clips by path and cached, anti-aliased resampling,
+                                                                       # one take at a time, a closed stream stops its take
   cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
   cmake --build build -j --target llama-tts-server
 and into ${models}/voxcpm2-gguf: VoxCPM2-Acoustic-F16.gguf and VoxCPM2-BaseLM-Q8_0.gguf from DennisHuang648/VoxCPM2-GGUF.
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import array
 import atexit
+import contextlib
 import ctypes
 import os
 import re
@@ -82,7 +84,7 @@ while True:  # the engine loads the model before it listens
     except (httpx.HTTPError, KeyError, ValueError):
         time.sleep(0.25)
 SAMPLE_RATE = models[0]["sample_rate"]
-lock = threading.Lock()  # the engine's streaming endpoint doesn't serialise requests itself
+lock = threading.Lock()  # requests in order (the engine only runs one at a time; a waiting one could go first)
 
 
 def voice_files() -> dict[str, Path]:
@@ -165,22 +167,23 @@ def speak(text: str, clip: dict | None, transcript: str | None, options: dict):
 
 def speak_voiced(text: str, clips: list[dict | None], transcript: str | None, options: dict):
     """speak(), holding back the take's leading silence until the voice starts. A take with no voice after MAX_LEAD
-    seconds is let run out (cancelled, the engine would go on decoding it into the next request) and tried again with
-    the next clip of clips (the unpadded one) and seed."""
+    seconds is cancelled and tried again with the next clip of clips (the unpadded one) and seed."""
     seed = int(options.get("seed", time.time_ns() % 2 ** 31))
     for attempt, clip in enumerate(clips):
         held: bytes | None = b""
         silent = False
-        for data in speak(text, clip, transcript, {**options, "seed": seed + attempt}):
-            if held is None:
-                yield data
-            elif not silent:
+        with contextlib.closing(speak(text, clip, transcript, {**options, "seed": seed + attempt})) as take:
+            for data in take:
+                if held is None:
+                    yield data
+                    continue
                 held += data
                 if max(map(abs, array.array("h", data))) > LOUD:
                     yield held
                     held = None
                 elif len(held) > MAX_LEAD * SAMPLE_RATE * 2:
                     silent = True
+                    break
         if not silent:
             if held:  # a short take that ended silent: nothing to try again for
                 yield held

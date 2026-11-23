@@ -14,7 +14,7 @@ index b2544e3..e3a0026 100644
      cparams_local.embeddings  = true;
      cparams_local.offload_kqv = true;
 diff --git a/tools/omni/voxcpm2/voxcpm2_runtime.cpp b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
-index 1360ccd..47ff75a 100644
+index 1360ccd..86ea882 100644
 --- a/tools/omni/voxcpm2/voxcpm2_runtime.cpp
 +++ b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
 @@ -1,5 +1,7 @@
@@ -191,15 +191,7 @@ index 1360ccd..47ff75a 100644
          }
      }
  
-@@ -1206,6 +1281,7 @@ bool VoxCPM2Runtime::run_decode_front_half(const std::vector<float> &    noise,
-         result.continue_logit = stop_logits[0];
-         result.stop_logit     = stop_logits[1];
-         result.should_stop    = stop_logits[1] > stop_logits[0];
-+        if (std::getenv("VOXCPM2_STOP_LOG")) { std::fprintf(stderr, "STOPLOG pos=%d cont=%.3f stop=%.3f\n", current_position, stop_logits[0], stop_logits[1]); }  // DEBUG46
-     }
- 
-     result.position = current_position;
-@@ -1468,9 +1544,14 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
+@@ -1468,9 +1543,14 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
          fail("reference_wav must not be empty");
          return {};
      }
@@ -215,7 +207,7 @@ index 1360ccd..47ff75a 100644
      const int          audio_patch_len = patch_size() * audio_vae.config.hop_length();
      if (audio_patch_len <= 0) {
          fail("invalid AudioVAE hop length or patch size");
-@@ -1534,6 +1615,7 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
+@@ -1534,6 +1614,7 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
  
      auto result = tensor_to_vector(patch_major);
      ggml_gallocr_free(galloc);
@@ -248,7 +240,7 @@ index bb0cc6f..5b655b4 100644
      bool                                              is_initialized      = false;
      bool                                              state_ready         = false;
 diff --git a/tools/server/server-voxcpm2.cpp b/tools/server/server-voxcpm2.cpp
-index 6d22e47..42cd637 100644
+index 6d22e47..91c97fa 100644
 --- a/tools/server/server-voxcpm2.cpp
 +++ b/tools/server/server-voxcpm2.cpp
 @@ -14,6 +14,9 @@
@@ -271,7 +263,7 @@ index 6d22e47..42cd637 100644
  
      out_sr = sample_rate;
      int n_samples = data_size / (bits_per_sample / 8);
-@@ -170,6 +174,69 @@ static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t
+@@ -170,11 +174,75 @@ static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t
      return pcm;
  }
  
@@ -341,7 +333,21 @@ index 6d22e47..42cd637 100644
  // ─── Server state ─────────────────────────────────────────────────────────
  
  struct voxcpm2_server_state {
-@@ -339,27 +406,21 @@ int main(int argc, char ** argv) {
+     VoxCPM2Runtime * runtime = nullptr;
+     std::mutex mutex;
++    std::mutex generate;  // one generation at a time: the runtime keeps one decode state
+ };
+ 
+ // ─── Static signal handling ───────────────────────────────────────────────
+@@ -264,6 +332,7 @@ int main(int argc, char ** argv) {
+         }
+ 
+         {
++            std::lock_guard<std::mutex> busy(state.generate);
+             std::lock_guard<std::mutex> lock(state.mutex);
+             if (state.runtime) {
+                 state.runtime->free();
+@@ -339,27 +408,22 @@ int main(int argc, char ** argv) {
          if (prompt_text.empty()) prompt_text = json_value(data, "reference_text", std::string(""));
          if (prompt_text.empty()) prompt_text = json_value(data, "ref_text", std::string(""));
  
@@ -370,6 +376,7 @@ index 6d22e47..42cd637 100644
 -                    LOG_INF("clone (reference_audio only, no prompt_text)\n");
 -                    wav = rt->generate_with_clone(input, ref_pcm, gen_params);
 -                }
++        std::lock_guard<std::mutex> busy(state.generate);
 +        if (!clip.pcm.empty()) {
 +            gen_params.reference_sample_rate = clip.sample_rate;
 +            if (!prompt_text.empty()) {
@@ -382,7 +389,7 @@ index 6d22e47..42cd637 100644
              }
          } else {
              wav = rt->generate(input, gen_params);
-@@ -416,11 +477,18 @@ int main(int argc, char ** argv) {
+@@ -416,11 +480,21 @@ int main(int argc, char ** argv) {
              return;
          }
  
@@ -398,11 +405,14 @@ index 6d22e47..42cd637 100644
          res.set_chunked_content_provider(
              "audio/wav",
 -            [rt, input, gen_params, sr, data](size_t /*offset*/, httplib::DataSink & sink) -> bool {
-+            [rt, input, gen_params, sr, data, clip](size_t /*offset*/, httplib::DataSink & sink) -> bool {
++            [rt, input, gen_params, sr, data, clip, &state, &req](size_t /*offset*/, httplib::DataSink & sink) -> bool {
++                // A client that closed its stream lets the next request in only once this decode has stopped.
++                std::lock_guard<std::mutex> busy(state.generate);
++
                  // Write WAV header first (with unknown data size)
                  {
                      std::string header;
-@@ -436,8 +504,7 @@ int main(int argc, char ** argv) {
+@@ -436,14 +510,15 @@ int main(int argc, char ** argv) {
                      }
                  }
  
@@ -412,7 +422,17 @@ index 6d22e47..42cd637 100644
                  std::string prompt_text = json_value(data, "prompt_text", std::string(""));
                  if (prompt_text.empty()) prompt_text = json_value(data, "reference_text", std::string(""));
                  if (prompt_text.empty()) prompt_text = json_value(data, "ref_text", std::string(""));
-@@ -459,15 +526,9 @@ int main(int argc, char ** argv) {
+ 
+-                // Return false to cancel decode when the HTTP client disconnects.
+-                auto chunk_callback = [&sink](const std::vector<float> & chunk, bool /*is_final*/) -> bool {
++                // Return false to cancel decode when the HTTP client disconnects. Checked every step: a write to a
++                // socket the client closed can still succeed for a while, and the decode would go on meanwhile.
++                auto chunk_callback = [&sink, &req](const std::vector<float> & chunk, bool /*is_final*/) -> bool {
++                    if (req.is_connection_closed()) return false;
+                     if (chunk.empty()) return sink.is_writable();
+                     std::string buf(chunk.size() * 2, '\0');
+                     auto * dst = reinterpret_cast<int16_t *>(buf.data());
+@@ -459,15 +534,9 @@ int main(int argc, char ** argv) {
                  // decode_streaming_from_ready_state for early TTFA (was: full decode + 100ms fake chunks).
                  VoxCPM2Runtime * mutable_rt = const_cast<VoxCPM2Runtime *>(rt);
                  if (has_clone) {
