@@ -139,7 +139,7 @@ def model_status(cat: Category, m: ModelConfig, gpu: dict[str, Any]) -> dict[str
             "error": w.error, "pid": w.proc.pid if w.proc else None, "port": w.port, "inflight": w.inflight,
             "uptime_s": round(now - w.started_at) if w.started_at else 0, "idle_s": round(now - w.last_used),
             "ttl": w.ttl, "unload_in_s": max(0, round(w.ttl - (now - w.last_used))) if w.ttl > 0 else None,
-            "load_s": round(w.load_s, 1), "vram": vram, "ram": ram_of(pids),
+            "load_s": round(w.load_s, 1), "vram": vram, "ram": ram_of(pids), "over": w.over,
         })
     return item
 
@@ -247,6 +247,7 @@ def access_of(p: auth.Principal) -> dict[str, Any]:
 class AdminModel(BaseModel):
     model: str
     ttl: float | None = None  # idle seconds before unloading; 0 = never; None = the model's configured ttl
+    force: bool = False  # load: past the ceiling, without evicting anything; fails if the card runs out
 
 
 def admin_category(model: str, p: auth.Principal) -> tuple[Category, str]:
@@ -268,14 +269,15 @@ def admin_category(model: str, p: auth.Principal) -> tuple[Category, str]:
 @router.post("/admin/load")
 async def admin_load(body: AdminModel, request: Request) -> dict:
     """Start loading a model (in the background; the status shows "loading") and optionally set its idle timer.
-    It goes through the scheduler like any request: it may evict others, or be refused (shown in the decision log)."""
+    It goes through the scheduler like any request: it may evict others, or be refused (shown in the decision log).
+    With force, it evicts nothing and loads past the ceiling; if the card runs out of memory, the load fails."""
     p = auth.require_admin(request, "models", "included")
     who = p.who
     cat, name = admin_category(body.model, p)
 
     async def load() -> None:
         try:
-            await admit_model(cat, name, fallbacks=False)
+            await admit_model(cat, name, fallbacks=False, force=body.force)
             if body.ttl is not None and cat.current is not None:
                 cat.current.ttl = max(0.0, body.ttl)
         except Exception as e:

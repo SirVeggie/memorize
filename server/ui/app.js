@@ -221,6 +221,7 @@
   function stateCell(m) {
     let h = `<span class="state ${m.state}"><i></i>${m.state === "busy" ? `busy · ${m.inflight}` : m.state}</span>`;
     if (m.shared_with) h += `<div class="sub">via ${esc(m.shared_with)}</div>`;
+    if (m.over) h += `<div class="sub">past the ceiling</div>`;
     if (m.error) h += `<div class="err">${esc(m.error)}</div>`;
     else if (m.load_error && m.state === "unloaded") h += `<div class="err">Load failed: ${esc(m.load_error)}</div>`;
     return h;
@@ -238,7 +239,7 @@
     const loaded = isLoaded(m);
     return `<div class="actions">${timerControl(m)}${loaded
       ? `<button class="btn" data-act="ttl" data-model="${esc(m.name)}">Set timer</button><button class="btn" data-act="unload" data-model="${esc(m.name)}">Unload</button>`
-      : `<button class="btn" data-act="load" data-model="${esc(m.name)}" ${m.state === "loading" ? "disabled" : ""}>Load</button>`}${
+      : `<button class="btn" data-act="load" data-model="${esc(m.name)}" ${m.state === "loading" ? "disabled" : ""}>Load</button><button class="btn btn-ghost" data-act="force" data-model="${esc(m.name)}" ${m.state === "loading" ? "disabled" : ""}>Force load</button>`}${
       !loaded && m.footprint && m.footprint.source === "learned" && !m.shared_with ? `<button class="btn btn-ghost" data-act="forget" data-model="${esc(m.name)}">Reset size</button>` : ""}</div>`;
   }
 
@@ -354,6 +355,7 @@
         const v = timerChoice[model] ?? "";
         const ttl = v === "" || v === "custom" ? null : +v;
         if (act.dataset.act === "load") { await api("/admin/load", { model, ttl }); toast(`Loading ${model}`); }
+        if (act.dataset.act === "force") { await api("/admin/load", { model, ttl, force: true }); toast(`Loading ${model} without unloading others`); }
         if (act.dataset.act === "unload") { await api("/admin/unload", { model }); toast(`Unloaded ${model}`); }
         if (act.dataset.act === "ttl") { await api("/admin/ttl", { model, ttl }); toast(`Timer set for ${model}`); }
         if (act.dataset.act === "forget") { await api("/admin/footprint/reset", { model }); toast(`${model} will measure its size on the next load`); }

@@ -36,6 +36,7 @@ class Unit:
     inflight: int
     evict: Callable[[str], Awaitable[None]]  # takes the reason, for the log
     external: int | None = None  # a VRAM reservation (core.RESERVE) with this priority, not a model
+    over: bool = False  # loaded past the ceiling (a try or a forced load): the monitor doesn't evict others for it
 
 
 @dataclass
@@ -53,6 +54,7 @@ class SetConfig:
     warm: list[str] | None = None  # requests for these models load the set's other members in the background
     description: str = ""
     vram_ceiling: int | None = None  # this set's models may load up to here (e.g. one big LLM alone on the card)
+    try_first: bool | None = None  # None = budget.try_first
 
     def contains(self, model: str) -> bool:
         return any(fnmatch.fnmatchcase(model, p) for alts in self.members for p in alts)
@@ -77,6 +79,9 @@ class Scheduler:
         # Below this much available RAM, idle models are unloaded (core.monitor), before the system starts to swap
         self.ram_low = int(float(b.get("ram_low_gb", self.ram_reserve / GB / 2)) * GB)
         self.margin = int(float(b.get("margin_gb", 0.3)) * GB)
+        # A load that would evict for VRAM first tries without evicting, if its footprint fits on the card past the
+        # ceiling; only when it fails (out of memory) are the evictions made and the load tried again
+        self.try_first = bool(b.get("try_first", False))
         # VRAM reservations' priorities by their key's level (max outranks everything and is never taken back), and the
         # room they keep now (set by core.measure_units), which loads leave free
         levels = b.get("reserve_priority") or {}
@@ -101,7 +106,8 @@ class Scheduler:
                 live=None if not live else (["*"] if live is True else [str(x) for x in live]),
                 warm=None if not warm else (["*"] if warm is True else [str(w) for w in warm]),
                 description=str(s.get("description", "")),
-                vram_ceiling=int(float(c) * GB) if (c := for_platform(s.get("vram_ceiling_gb"))) else None)
+                vram_ceiling=int(float(c) * GB) if (c := for_platform(s.get("vram_ceiling_gb"))) else None,
+                try_first=None if (t := for_platform(s.get("try_first"))) is None else bool(t))
         self.seeds: dict[str, dict[str, float]] = {k: dict(v) for k, v in (raw.get("footprints") or {}).items()}
         self.state_dir = state_dir
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -279,6 +285,47 @@ class Scheduler:
     def ceiling(self, model: str) -> int:
         return max([s.vram_ceiling for s in self.sets_of(model) if s.vram_ceiling] or [self.vram_ceiling])
 
+    def tries_first(self, model: str) -> bool:
+        """Whether a load of `model` that would evict for VRAM tries without evicting first (its sets' try_first, the
+        highest priority's first, else budget.try_first)."""
+        for s in sorted(self.sets_of(model), key=lambda s: -s.priority):
+            if s.try_first is not None:
+                return s.try_first
+        return self.try_first
+
+    def _slot_blocked(self, model: str, slot: str, units: list[Unit], now: float, only_idle: bool) -> str | None:
+        """Whatever the slot holds is replaced by the load, so the same rules as eviction apply to it, except that
+        swapping within a set (one TTS for another) is always allowed: a client of that set asked for it."""
+        mine = self.priority(model)
+        for u in units:
+            if u.slot != slot or u.name == model:
+                continue
+            defend, protected = self.rank(u.name, now)
+            shares = any(s.contains(model) for s in self.sets_of(u.name))
+            allowed = shares or (not protected and (defend == -1 or (not only_idle and defend <= mine)))
+            if only_idle and (u.inflight or defend != -1):
+                allowed = False
+            if not allowed:
+                return f"{model} would replace {u.name} in {slot}, which is in use or higher priority"
+        return None
+
+    def try_plan(self, model: str, slot: str, units: list[Unit], used_vram: int, free_ram: int,
+                 total_vram: int | None) -> Plan:
+        """Loading `model` past the ceiling without evicting anything (but what its slot holds): its RAM must fit, and
+        its footprint must fit on the card (total_vram, without the margin), or with total_vram None not at all (a
+        forced load, which fails if the card runs out)."""
+        vram, ram, source = self.footprint(model)
+        plan = Plan(True, model, vram, ram)
+        if reason := self._slot_blocked(model, slot, units, time.monotonic(), False):
+            plan.ok, plan.reason = False, reason
+            return plan
+        same_slot = [u for u in units if u.slot == slot and u.name != model]
+        if ram > free_ram + sum(u.ram for u in same_slot):
+            plan.ok, plan.reason = False, f"{model} needs {ram / GB:.1f} GB RAM, {source} size, more than is available"
+        elif total_vram is not None and vram > total_vram - used_vram - self.reserved + sum(u.vram for u in same_slot):
+            plan.ok, plan.reason = False, f"{model} needs {vram / GB:.1f} GB VRAM, {source} size, more than the card has free"
+        return plan
+
     def plan(self, model: str, slot: str, units: list[Unit], used_vram: int, free_ram: int, only_idle: bool = False) -> Plan:
         """Can `model` load into `slot` now, and what has to go first? used_vram is the card's use right now (everything
         on it), free_ram the RAM available beyond the reserve. only_idle: evict only models no set is using (warm-ups)."""
@@ -286,18 +333,9 @@ class Scheduler:
         vram, ram, source = self.footprint(model)
         need_v, need_r = (vram + self.margin if vram > 0 else 0), ram
         mine = self.priority(model)
-        # Whatever the slot holds is replaced by the load, so the same rules as eviction apply to it, except that
-        # swapping within a set (one TTS for another) is always allowed: a client of that set asked for it.
+        if reason := self._slot_blocked(model, slot, units, now, only_idle):
+            return Plan(False, model, need_v, need_r, reason=reason)
         same_slot = [u for u in units if u.slot == slot and u.name != model]
-        for u in same_slot:
-            defend, protected = self.rank(u.name, now)
-            shares = any(s.contains(model) for s in self.sets_of(u.name))
-            allowed = shares or (not protected and (defend == -1 or (not only_idle and defend <= mine)))
-            if only_idle and (u.inflight or defend != -1):
-                allowed = False
-            if not allowed:
-                return Plan(False, model, need_v, need_r,
-                            reason=f"{model} would replace {u.name} in {slot}, which is in use or higher priority")
         free_v = self.ceiling(model) - used_vram - self.reserved + sum(u.vram for u in same_slot)
         free_r = free_ram + sum(u.ram for u in same_slot)
         plan = Plan(True, model, need_v, need_r)

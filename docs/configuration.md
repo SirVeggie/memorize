@@ -41,6 +41,15 @@ with the windows closed, plus the driver's ~0.4 GB. If it doesn't fit:
 2. If that isn't enough, the set's `on_full` decides: `fallback` (the model's `fallback`, e.g. `zonos3-mini-cpu`,
    `moonshine-medium` for `qwen-asr-0.6b`), `wait` (up to `wait_s`), or `refuse` (503 with `Retry-After`).
 
+Footprints are peaks plus a margin, so a load may evict a model when it would in fact have fit. Two ways around that:
+- **Force load** in the web UI (or `POST /admin/load` with `"force": true`) evicts nothing and loads past the ceiling;
+  if the card runs out of memory, that model just fails to load and the others stay. While it's past the ceiling, the
+  monitor doesn't unload idle models on its account.
+- `try_first: true` (in `budget`, or on a set, which wins) does the same for every load that would evict for VRAM, as
+  long as its footprint (without the margin) fits on the whole card: only if that load fails are the evictions made and
+  the load tried again. A load that runs out of memory may take as long as a normal load before it fails. Linux only,
+  in effect: Windows pages GPU memory instead of failing, so a load past the ceiling there succeeds but runs slowly.
+
 The other way round, a model can run on the CPU and bring in a faster copy under high demand: its `burst` names a
 model in another slot (e.g. `sv-embed` for `sv-embed-cpu`). When `burstAt` requests (default 2) are in flight on it,
 or an embedding request carries `burstBatch` inputs or more, the burst model is loaded in the background, by the same

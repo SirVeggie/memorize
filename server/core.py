@@ -162,6 +162,7 @@ class Worker:
         self.load_s = 0.0
         self.ttl = cfg.ttl  # idle seconds before unloading; the web UI can change it for this load
         self.error: str | None = None  # last request failure; the next request restarts the worker
+        self.over = False  # loaded past the ceiling (scheduler.Unit.over)
 
     @property
     def base(self) -> str:
@@ -695,7 +696,8 @@ async def measure_units(fresh: bool = True, reservations: bool = False) -> tuple
         if w is None or not w.alive():
             continue
         pids = process_tree(w.proc.pid)
-        units.append(Unit(w.name, cat.name, sum(per.get(p, 0) for p in pids), ram_of(pids) or 0, w.inflight, cat.unload))
+        units.append(Unit(w.name, cat.name, sum(per.get(p, 0) for p in pids), ram_of(pids) or 0, w.inflight, cat.unload,
+                          over=w.over))
     if reservations:
         units += [reservation_unit(r, per) for r in RESERVE.items.values() if r.state == "held"]
     return units, gpu
@@ -735,10 +737,17 @@ async def evict(units: list[Unit], why: str) -> None:
 Option = tuple[str, str, str, Callable[[], Awaitable[Any]]]  # (requested model, scheduled name, slot, load)
 
 
-async def admit(options: list[Option], only_idle: bool = False) -> str:
+def mark_over(name: str) -> None:
+    for c in ALL_CATEGORIES:
+        if c.current is not None and c.current.name == name:
+            c.current.over = True
+
+
+async def admit(options: list[Option], only_idle: bool = False, force: bool = False) -> str:
     """Make room for the first option that can load (the requested model, then its fallbacks) and load it, one load at a
     time. Returns the requested-model name that was loaded. Raises 503 when nothing fits (after waiting, if its set
-    says so)."""
+    says so). force: load without evicting anything, past the ceiling; if the card runs out, the load just fails.
+    A model whose set tries first (try_first) does that before evicting, when its footprint fits on the card."""
     first = options[0][1]
     policy = SCHED.policy(first)
     on_full = policy.on_full if policy else "fallback"
@@ -754,6 +763,30 @@ async def admit(options: list[Option], only_idle: bool = False) -> str:
                                                   for c in ALL_CATEGORIES):
                     return requested  # e.g. the fallback is already up
                 plan = SCHED.plan(name, slot, units, used_v, free_r, only_idle=only_idle)
+                t0 = time.monotonic()
+                if force or (plan.ok and plan.evict and not only_idle and SCHED.tries_first(name)):
+                    trial = SCHED.try_plan(name, slot, units, used_v, free_r, None if force else gpu.get("total"))
+                    if not trial.ok:
+                        if force:
+                            reasons.append(trial.reason)
+                            continue
+                    else:
+                        what = "forced" if force else "tried"
+                        try:
+                            await load()
+                        except HTTPException as e:
+                            SCHED.log(f"{what} load failed", name, str(e.detail))
+                            if force:
+                                raise
+                            log(f"loading {name} without evicting failed, evicting as planned: {e.detail}")
+                        else:
+                            mark_over(name)
+                            for u in (await measure_units())[0]:
+                                if u.name == name:
+                                    SCHED.observe(name, u.vram, u.ram)
+                            SCHED.log("loaded", name, f"{trial.need_vram / scheduler.GB:.1f} GB, {what} past the "
+                                      f"ceiling without evicting, in {time.monotonic() - t0:.0f} s")
+                            return requested
                 if not plan.ok:
                     reasons.append(plan.reason)
                     continue
@@ -775,7 +808,8 @@ async def admit(options: list[Option], only_idle: bool = False) -> str:
         raise HTTPException(503, reason, headers={"Retry-After": "30"})
 
 
-async def admit_model(container: Group | Category, model: str, fallbacks: bool = True, only_idle: bool = False) -> str:
+async def admit_model(container: Group | Category, model: str, fallbacks: bool = True, only_idle: bool = False,
+                      force: bool = False) -> str:
     """Admit a model (a variant loads its base's worker), trying its fallback chain if it doesn't fit."""
     if LOAD_LOCK.locked():  # it waits for another load: read its files meanwhile
         prefetch(model)
@@ -788,7 +822,7 @@ async def admit_model(container: Group | Category, model: str, fallbacks: bool =
         wn = slot.worker_name(m)
         options.append((m, wn, slot.name, (lambda s=slot, w=wn: s._ensure(w))))
         m = container.models[m].fallback if fallbacks else None
-    chosen = await admit(options, only_idle=only_idle)
+    chosen = await admit(options, only_idle=only_idle, force=force)
     if chosen != model:
         FALLBACK_RETRY[model] = time.monotonic() + 60
     return chosen
@@ -848,6 +882,11 @@ async def monitor() -> None:
                 save_stats()
             ceiling = max([SCHED.ceiling(u.name) for u in units] or [SCHED.vram_ceiling])  # a big LLM may go higher
             over = (gpu.get("used") or 0) + SCHED.reserved - ceiling  # reservations' room counts as taken
+            if over <= 0:  # models loaded past the ceiling on purpose fit by now
+                for c in ALL_CATEGORIES:
+                    if c.current is not None:
+                        c.current.over = False
+            over -= sum(u.vram for u in units if u.over)  # one loaded past the ceiling on purpose doesn't count
             if over > 512 * 2**20 and not LOAD_LOCK.locked():
                 now = time.monotonic()
                 idle = sorted((u for u in units if not u.inflight and SCHED.rank(u.name, now) == (-1, False)),

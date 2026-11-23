@@ -658,6 +658,7 @@ budget:
   # worker, rather than the whole system swapping); a model's ramMax overrides it. Windows: no cap.
   worker_ram_max_gb: {windows: 0, linux: 12}
   margin_gb: 0.3          # added to every footprint
+  try_first: false        # a load that would evict for VRAM first tries without (sets may override); see docs
   active_window: 300      # a set used in the last 5 minutes is "active": only a higher priority may evict its models
   live_grace: 60          # a live set stays live this long after its last request (and while any stream is open)
   default_priority: 30    # models in no set
