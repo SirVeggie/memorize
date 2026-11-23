@@ -11,7 +11,7 @@ cut-off. [tag] styles still work, but each styled piece starts fresh.
 
 Setup (next to the llama.cpp checkout; config.yaml's llama_cpp_omni macro):
   git clone https://github.com/tc-mb/llama.cpp-omni && cd llama.cpp-omni
-  git apply <memorize>/workers/tts/voxcpm-gguf/llama.cpp-omni.patch   # VOXCPM2_MAX_CTX, cached clip encodings, anti-aliased clip resampling
+  git apply <memorize>/workers/tts/voxcpm-gguf/llama.cpp-omni.patch   # VOXCPM2_MAX_CTX, clips by path and cached, anti-aliased resampling
   cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
   cmake --build build -j --target llama-tts-server
 and into ${models}/voxcpm2-gguf: VoxCPM2-Acoustic-F16.gguf and VoxCPM2-BaseLM-Q8_0.gguf from DennisHuang648/VoxCPM2-GGUF.
@@ -19,9 +19,7 @@ and into ${models}/voxcpm2-gguf: VoxCPM2-Acoustic-F16.gguf and VoxCPM2-BaseLM-Q8
 from __future__ import annotations
 
 import atexit
-import base64
 import ctypes
-import io
 import os
 import re
 import signal
@@ -30,7 +28,6 @@ import subprocess
 import sys
 import threading
 import time
-import wave
 from pathlib import Path
 
 import httpx
@@ -94,25 +91,10 @@ def transcript_of(path: Path) -> str | None:
     return text if text.rstrip("\"'”’)").endswith((".", "!", "?", "…")) else None
 
 
-_clips: dict[tuple, str] = {}
-
-
-def clip_b64(path: Path, pad: float) -> str:
-    """The clip as a base64 16-bit mono WAV (what the engine reads), with pad seconds of silence after it."""
-    key = (str(path), path.stat().st_mtime, pad)
-    if key not in _clips:
-        with wave.open(str(path)) as w:
-            rate, channels, width, frames = w.getframerate(), w.getnchannels(), w.getsampwidth(), w.readframes(w.getnframes())
-        if width != 2:
-            raise ValueError(f"{path.name}: the engine reads 16-bit PCM WAVs only")
-        out = io.BytesIO()
-        with wave.open(out, "wb") as w:
-            w.setnchannels(channels)
-            w.setsampwidth(2)
-            w.setframerate(rate)
-            w.writeframes(frames + b"\0" * (int(pad * rate) * channels * 2))
-        _clips[key] = base64.b64encode(out.getvalue()).decode()
-    return _clips[key]
+def clip_ref(path: Path, pad: float) -> dict:
+    """The clip for the engine: its path (the engine reads each file once, so a request stays small) and the seconds
+    of silence to put after it."""
+    return {"reference_audio_path": str(path.resolve()), "reference_pad": pad}
 
 
 # The same tags as the voxcpm worker: [style] sets the delivery up to the next tag, [normal] goes back to the request's
@@ -147,12 +129,12 @@ def flag(options: dict, name: str, default: bool) -> bool:
     return value if isinstance(value, bool) else str(value).lower() in ("1", "true", "yes", "on")
 
 
-def speak(text: str, clip: str | None, transcript: str | None, options: dict):
+def speak(text: str, clip: dict | None, transcript: str | None, options: dict):
     body = {"input": text, "cfg_value": float(options.get("cfg_value", 2.0)),
             "inference_timesteps": int(options.get("inference_timesteps", 10)),
             "seed": int(options.get("seed", time.time_ns() % 2 ** 31))}
     if clip:
-        body["reference_audio"] = clip
+        body.update(clip)
         if transcript:
             body["prompt_text"] = transcript
     with client.stream("POST", "/v1/audio/speech/stream", json=body) as r:
@@ -186,7 +168,7 @@ def encode_voices() -> None:
     for path in voice_files().values():
         transcript = transcript_of(path)
         for pad, prompt_text in [(0.0, None)] + ([(PROMPT_PAD, transcript)] if transcript else []):
-            body = {"input": "Hi.", "max_steps": 1, "reference_audio": clip_b64(path, pad)}
+            body = {"input": "Hi.", "max_steps": 1, **clip_ref(path, pad)}
             if prompt_text:
                 body["prompt_text"] = prompt_text
             with lock:
@@ -224,7 +206,7 @@ def voices() -> dict:
 def synthesize(req: SynthRequest) -> StreamingResponse:
     path = voice_files().get(req.voice or "default")  # unknown names: the default (designed) voice
     transcript = transcript_of(path) if path and flag(req.options, "transcript", True) else None
-    clip = clip_b64(path, PROMPT_PAD if transcript else 0.0) if path else None
+    clip = clip_ref(path, PROMPT_PAD if transcript else 0.0) if path else None
     style = (req.instructions or "").strip().strip("()")
     segments = [s for chunk in req.chunks for s in styled_segments(chunk, style, flag(req.options, "tags", True))]
     after = str(req.options.get("after") or "").strip()

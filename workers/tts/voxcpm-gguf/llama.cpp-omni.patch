@@ -14,7 +14,7 @@ index b2544e3..e3a0026 100644
      cparams_local.embeddings  = true;
      cparams_local.offload_kqv = true;
 diff --git a/tools/omni/voxcpm2/voxcpm2_runtime.cpp b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
-index 1360ccd..86ea882 100644
+index 1360ccd..47ff75a 100644
 --- a/tools/omni/voxcpm2/voxcpm2_runtime.cpp
 +++ b/tools/omni/voxcpm2/voxcpm2_runtime.cpp
 @@ -1,5 +1,7 @@
@@ -191,7 +191,15 @@ index 1360ccd..86ea882 100644
          }
      }
  
-@@ -1468,9 +1543,14 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
+@@ -1206,6 +1281,7 @@ bool VoxCPM2Runtime::run_decode_front_half(const std::vector<float> &    noise,
+         result.continue_logit = stop_logits[0];
+         result.stop_logit     = stop_logits[1];
+         result.should_stop    = stop_logits[1] > stop_logits[0];
++        if (std::getenv("VOXCPM2_STOP_LOG")) { std::fprintf(stderr, "STOPLOG pos=%d cont=%.3f stop=%.3f\n", current_position, stop_logits[0], stop_logits[1]); }  // DEBUG46
+     }
+ 
+     result.position = current_position;
+@@ -1468,9 +1544,14 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
          fail("reference_wav must not be empty");
          return {};
      }
@@ -207,7 +215,7 @@ index 1360ccd..86ea882 100644
      const int          audio_patch_len = patch_size() * audio_vae.config.hop_length();
      if (audio_patch_len <= 0) {
          fail("invalid AudioVAE hop length or patch size");
-@@ -1534,6 +1614,7 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
+@@ -1534,6 +1615,7 @@ std::vector<float> VoxCPM2Runtime::encode_reference_audio(const std::vector<floa
  
      auto result = tensor_to_vector(patch_major);
      ggml_gallocr_free(galloc);
@@ -239,3 +247,186 @@ index bb0cc6f..5b655b4 100644
      ggml_backend_t                                    backend             = nullptr;  // owned
      bool                                              is_initialized      = false;
      bool                                              state_ready         = false;
+diff --git a/tools/server/server-voxcpm2.cpp b/tools/server/server-voxcpm2.cpp
+index 6d22e47..42cd637 100644
+--- a/tools/server/server-voxcpm2.cpp
++++ b/tools/server/server-voxcpm2.cpp
+@@ -14,6 +14,9 @@
+ #include <string>
+ #include <cstring>
+ #include <atomic>
++#include <filesystem>
++#include <map>
++#include <tuple>
+ #include <signal.h>
+ 
+ #include "httplib.h"
+@@ -154,7 +157,8 @@ static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t
+             offset += size;
+         }
+     }
+-    if (audio_format != 1 || data_size <= 0 || num_channels < 1) return {};
++    if (audio_format != 1 || bits_per_sample != 16 || data_size <= 0 || num_channels < 1) return {};
++    data_size = static_cast<int32_t>(std::min<size_t>(static_cast<size_t>(data_size), data.size() - offset));  // a cut-off file
+ 
+     out_sr = sample_rate;
+     int n_samples = data_size / (bits_per_sample / 8);
+@@ -170,6 +174,69 @@ static std::vector<float> voxcpm2_load_wav_from_memory(const std::vector<uint8_t
+     return pcm;
+ }
+ 
++// ─── Reference clip of a request ──────────────────────────────────────────
++// "reference_audio_path" names a WAV on this machine (read once, then kept by path, size and modification time), or
++// "reference_audio" carries the WAV itself as base64; "reference_pad" appends that many seconds of silence. A worker
++// that reuses a few voices sends the path, so its requests don't carry and unpack megabytes of clip each time.
++
++struct voxcpm2_clip {
++    std::vector<float> pcm;
++    int                sample_rate = 0;
++};
++
++static bool voxcpm2_reference_clip(const json & data, voxcpm2_clip & clip, std::string & error) {
++    const double pad = json_value(data, "reference_pad", 0.0);
++    std::string  path = json_value(data, "reference_audio_path", std::string(""));
++    if (!path.empty()) {
++        using key_t = std::tuple<std::string, uintmax_t, int64_t, double>;
++        static std::mutex                        mutex;
++        static std::map<key_t, voxcpm2_clip>     cache;  // a few voices; an edited clip gets a new key
++        std::error_code ec;
++        const auto size  = std::filesystem::file_size(path, ec);
++        const auto mtime = ec ? 0 : std::filesystem::last_write_time(path, ec).time_since_epoch().count();
++        if (ec) {
++            error = "reference_audio_path: " + path + ": " + ec.message();
++            return false;
++        }
++        const key_t key{ path, size, static_cast<int64_t>(mtime), pad };
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            auto it = cache.find(key);
++            if (it != cache.end()) {
++                clip = it->second;
++                return true;
++            }
++        }
++        std::ifstream f(path, std::ios::binary);
++        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++        clip.pcm = voxcpm2_load_wav_from_memory(bytes, clip.sample_rate);
++        if (clip.pcm.empty()) {
++            error = "reference_audio_path: " + path + " is not a 16-bit PCM WAV";
++            return false;
++        }
++        clip.pcm.resize(clip.pcm.size() + static_cast<size_t>(std::max(0.0, pad) * clip.sample_rate), 0.0f);
++        std::lock_guard<std::mutex> lock(mutex);
++        for (auto it = cache.begin(); it != cache.end();) {  // drop older versions of the same file
++            it = std::get<0>(it->first) == path ? cache.erase(it) : std::next(it);
++        }
++        cache[key] = clip;
++        return true;
++    }
++    if (data.contains("reference_audio") && data.at("reference_audio").is_string()) {
++        const std::string & ref_b64 = data.at("reference_audio").get_ref<const std::string &>();
++        if (ref_b64.empty()) {
++            return true;
++        }
++        clip.pcm = voxcpm2_load_wav_from_memory(base64_decode(ref_b64), clip.sample_rate);
++        if (clip.pcm.empty()) {
++            error = "Invalid reference_audio WAV data";
++            return false;
++        }
++        clip.pcm.resize(clip.pcm.size() + static_cast<size_t>(std::max(0.0, pad) * clip.sample_rate), 0.0f);
++    }
++    return true;
++}
++
+ // ─── Server state ─────────────────────────────────────────────────────────
+ 
+ struct voxcpm2_server_state {
+@@ -339,27 +406,21 @@ int main(int argc, char ** argv) {
+         if (prompt_text.empty()) prompt_text = json_value(data, "reference_text", std::string(""));
+         if (prompt_text.empty()) prompt_text = json_value(data, "ref_text", std::string(""));
+ 
++        voxcpm2_clip clip;
++        std::string  clip_error;
++        if (!voxcpm2_reference_clip(data, clip, clip_error)) {
++            res_error(res, format_error_response(clip_error));
++            return;
++        }
+         std::vector<float> wav;
+-        if (data.contains("reference_audio") && data.at("reference_audio").is_string()) {
+-            std::string ref_b64 = data.at("reference_audio").get<std::string>();
+-            if (!ref_b64.empty()) {
+-                std::vector<uint8_t> ref_bytes = base64_decode(ref_b64);
+-                int ref_sr = 0;
+-                std::vector<float> ref_pcm = voxcpm2_load_wav_from_memory(ref_bytes, ref_sr);
+-                if (ref_pcm.empty()) {
+-                    res_error(res, format_error_response("Invalid reference_audio WAV data"));
+-                    return;
+-                }
+-                gen_params.reference_sample_rate = ref_sr;
+-                if (!prompt_text.empty()) {
+-                    LOG_INF("clone+continuation (prompt_text len=%zu)\n", prompt_text.size());
+-                    wav = rt->generate_with_continuation(input, prompt_text, ref_pcm, gen_params);
+-                } else {
+-                    LOG_INF("clone (reference_audio only, no prompt_text)\n");
+-                    wav = rt->generate_with_clone(input, ref_pcm, gen_params);
+-                }
++        if (!clip.pcm.empty()) {
++            gen_params.reference_sample_rate = clip.sample_rate;
++            if (!prompt_text.empty()) {
++                LOG_INF("clone+continuation (prompt_text len=%zu)\n", prompt_text.size());
++                wav = rt->generate_with_continuation(input, prompt_text, clip.pcm, gen_params);
+             } else {
+-                wav = rt->generate(input, gen_params);
++                LOG_INF("clone (reference_audio only, no prompt_text)\n");
++                wav = rt->generate_with_clone(input, clip.pcm, gen_params);
+             }
+         } else {
+             wav = rt->generate(input, gen_params);
+@@ -416,11 +477,18 @@ int main(int argc, char ** argv) {
+             return;
+         }
+ 
++        voxcpm2_clip clip;
++        std::string  clip_error;
++        if (!voxcpm2_reference_clip(data, clip, clip_error)) {
++            res_error(res, format_error_response(clip_error));
++            return;
++        }
++
+         int sr = rt->sample_rate();
+ 
+         res.set_chunked_content_provider(
+             "audio/wav",
+-            [rt, input, gen_params, sr, data](size_t /*offset*/, httplib::DataSink & sink) -> bool {
++            [rt, input, gen_params, sr, data, clip](size_t /*offset*/, httplib::DataSink & sink) -> bool {
+                 // Write WAV header first (with unknown data size)
+                 {
+                     std::string header;
+@@ -436,8 +504,7 @@ int main(int argc, char ** argv) {
+                     }
+                 }
+ 
+-                bool has_clone = data.contains("reference_audio") && data.at("reference_audio").is_string()
+-                                 && !data.at("reference_audio").get<std::string>().empty();
++                const bool has_clone = !clip.pcm.empty();
+                 std::string prompt_text = json_value(data, "prompt_text", std::string(""));
+                 if (prompt_text.empty()) prompt_text = json_value(data, "reference_text", std::string(""));
+                 if (prompt_text.empty()) prompt_text = json_value(data, "ref_text", std::string(""));
+@@ -459,15 +526,9 @@ int main(int argc, char ** argv) {
+                 // decode_streaming_from_ready_state for early TTFA (was: full decode + 100ms fake chunks).
+                 VoxCPM2Runtime * mutable_rt = const_cast<VoxCPM2Runtime *>(rt);
+                 if (has_clone) {
+-                    std::string ref_b64 = data.at("reference_audio").get<std::string>();
+-                    std::vector<uint8_t> ref_bytes = base64_decode(ref_b64);
+-                    int ref_sr = 0;
+-                    std::vector<float> ref_pcm = voxcpm2_load_wav_from_memory(ref_bytes, ref_sr);
+-                    if (ref_pcm.empty()) {
+-                        return false;
+-                    }
++                    const std::vector<float> & ref_pcm = clip.pcm;
+                     auto p = gen_params;
+-                    p.reference_sample_rate = ref_sr;
++                    p.reference_sample_rate = clip.sample_rate;
+                     const bool ok = prompt_text.empty()
+                         ? mutable_rt->generate_with_clone_streaming(input, ref_pcm, chunk_callback, p)
+                         : mutable_rt->generate_with_continuation_streaming(
