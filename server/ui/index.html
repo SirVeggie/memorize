@@ -42,6 +42,12 @@
   </section>
 
   <section data-page="models" hidden>
+    <div class="panel model-bar">
+      <input class="input" id="model-q" type="search" placeholder="Filter models…" aria-label="Filter models" autocomplete="off" spellcheck="false">
+      <div class="seg" id="model-group"></div>
+      <label class="row small muted" style="gap:8px;cursor:pointer">Loaded only<span class="pill"><input type="checkbox" id="model-loaded"><span class="pill-track"><span class="pill-knob"></span></span></span></label>
+      <span class="small muted" id="model-count" style="margin-left:auto"></span>
+    </div>
     <div id="groups" style="display:flex;flex-direction:column;gap:14px"></div>
   </section>
 

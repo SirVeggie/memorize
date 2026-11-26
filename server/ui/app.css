@@ -137,6 +137,21 @@ tr.dim td{opacity:.5}
 .select.timer{width:118px}
 .input.minutes{width:70px;text-align:right}
 
+/* models */
+.model-bar{flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 12px}
+.model-bar .input{width:280px;max-width:100%}
+.mlist{display:flex;flex-direction:column;margin:0 -8px}
+.mrow{display:grid;grid-template-columns:minmax(0,1fr) 150px minmax(190px,260px) auto;grid-template-areas:"name state stats act";gap:6px 18px;align-items:center;padding:9px 8px;border-top:1px solid var(--border);border-radius:10px}
+.mrow:first-child{border-top-color:transparent}
+.mrow.on{background:rgba(157,184,164,.035)}
+.mrow .sub.mono{font-size:11px}
+.m-name{grid-area:name;min-width:0} .m-state{grid-area:state} .m-stats{grid-area:stats;display:flex;flex-direction:column;gap:3px;min-width:0} .m-act{grid-area:act}
+.m-title{display:flex;flex-wrap:wrap;align-items:center;gap:3px 7px;margin-bottom:1px}
+.m-title .chip{height:19px;padding:0 7px;font-size:11px}
+.m-stats .facts{gap:2px 10px}
+@media(max-width:1100px){.mrow{grid-template-columns:150px minmax(0,1fr) auto;grid-template-areas:"name name act" "state stats stats"}}
+@media(max-width:640px){.mrow{grid-template-columns:minmax(0,1fr);grid-template-areas:"name" "state" "stats" "act"}.m-act .actions{justify-content:flex-start;flex-wrap:wrap}}
+
 /* sets */
 .sets{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
 .set{padding:12px;border-radius:12px;background:rgba(0,0,0,.18);box-shadow:inset 0 1px 3px rgba(0,0,0,.35);display:flex;flex-direction:column;gap:8px}

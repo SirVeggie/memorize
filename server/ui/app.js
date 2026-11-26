@@ -135,6 +135,7 @@
     document.querySelectorAll("main > section").forEach((s) => { s.hidden = s.dataset.page !== tab; });
     if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
     if (tab === "keys") loadKeys();
+    if (tab === "models") $("model-q").focus();
     if (last) renderAll(last);
   }
   $("tabs").onclick = (e) => { const b = e.target.closest(".seg-btn"); if (b) setTab(b.dataset.tab); };
@@ -143,13 +144,13 @@
   // ---------------------------------------------------------------- status
   let last = null;
   const timerChoice = {};   // model -> chosen timer value, kept across re-renders
-  const llmFilter = { q: "", loadedOnly: false };
+  const modelFilter = { q: "", group: "", loadedOnly: false };
   let recentFilter = "";
   let showProcs = false;    // the per-process detail behind "other apps"
 
   function editing() {
     const a = document.activeElement;
-    return a && $("app").contains(a) && (a.tagName === "SELECT" || (a.tagName === "INPUT" && a.type !== "checkbox"));
+    return a && $("app").contains(a) && a.id !== "model-q" && (a.tagName === "SELECT" || (a.tagName === "INPUT" && a.type !== "checkbox"));
   }
 
   function renderAll(d) {
@@ -249,53 +250,63 @@
     return `idle ${dur(m.idle_s)} · ${left}<div class="sub">timer ${ttlLabel(m.ttl)} · up ${dur(m.uptime_s)}${m.load_s ? ` · loaded in ${dur(m.load_s)}` : ""}</div>`;
   }
 
-  function modelCell(m) {
+  function memLine(m) {
+    if (m.shared_with) return "";
+    if (isLoaded(m)) return `${gb(m.vram)} VRAM${m.ram ? ` · ${gb(m.ram)} RAM` : ""}`;
+    if (m.footprint) return m.footprint.vram ? `~${gb(m.footprint.vram)} VRAM` : "CPU";
+    return "";
+  }
+
+  // Only the stats a model has: a row that never served a request says so in one line instead of a run of dashes.
+  function statsFacts(m, g) {
+    const s = m.stats;
+    if (!s.requests) return `<span class="sub">no requests yet</span>`;
+    const f = [`<span><b>${num(s.requests)}</b> req${s.errors ? ` <span class="err">${s.errors} failed</span>` : ""}</span>`];
+    if (s.first_ms != null) f.push(`<span>first ${g === "llm" || g === "decision" ? "token" : "audio"} <b>${ms(s.first_ms)}</b></span>`);
+    if (s.rtf != null) f.push(`<span>RTF <b>${s.rtf.toFixed(2)}×</b></span>`);
+    if (s.audio_s) f.push(`<span>audio <b>${dur(s.audio_s)}</b></span>`);
+    if (s.tok_s != null) f.push(`<span><b>${s.tok_s}</b> tok/s</span>`);
+    if (s.tokens_in || s.tokens_out) f.push(`<span>tokens <b>${num(s.tokens_in || 0)}</b> in · <b>${num(s.tokens_out || 0)}</b> out</span>`);
+    return `<div class="facts">${f.join("")}</div>`;
+  }
+
+  function modelRow(m, g) {
     const tags = [m.default ? "default" : "", m.base ? `variant of ${m.base}` : "", m.post ? `+${m.post}` : "", m.fallback ? `falls back to ${m.fallback}` : ""].filter(Boolean);
-    return `<span class="name">${esc(m.name)}</span>${m.aliases && m.aliases.length ? ` <span class="sub">${m.aliases.map(esc).join(", ")}</span>` : ""}
-      ${m.description ? `<div class="sub">${esc(m.description)}</div>` : ""}
-      ${tags.length || m.sets.length ? `<div class="chips" style="margin-top:3px">${tags.map((t) => `<span class="chip ghost">${esc(t)}</span>`).join("")}${m.sets.map((s) => `<span class="chip ghost">${esc(s)}</span>`).join("")}</div>` : ""}`;
+    const mem = memLine(m);
+    return `<div class="mrow ${isLoaded(m) || m.state === "loading" ? "on" : ""}">
+      <div class="m-name"><div class="m-title"><span class="name">${esc(m.name)}</span>${m.aliases && m.aliases.length ? `<span class="sub">${m.aliases.map(esc).join(", ")}</span>` : ""}
+        ${tags.map((t) => `<span class="chip ghost">${esc(t)}</span>`).join("")}${m.sets.map((s) => `<span class="chip ghost">${esc(s)}</span>`).join("")}</div>
+        ${m.description ? `<div class="sub">${esc(m.description)}</div>` : ""}</div>
+      <div class="m-state">${stateCell(m)}${mem ? `<div class="sub mono">${mem}</div>` : ""}</div>
+      <div class="m-stats">${isLoaded(m) || m.stats.load_s ? `<div class="small">${idleCell(m)}</div>` : ""}${statsFacts(m, g)}</div>
+      <div class="m-act">${actions(m)}</div></div>`;
   }
 
-  function memCell(m, field) {
-    if (isLoaded(m) && !m.shared_with) return gb(m[field]);
-    if (field === "vram" && m.footprint && !m.shared_with) return `<span class="muted">${m.footprint.vram ? "~" + gb(m.footprint.vram) : "CPU"}</span>`;
-    return "–";
-  }
-
-  function groupTable(g) {
-    const speech = g.group === "stt" || g.group === "tts" || g.group === "post";
-    const llm = g.group === "llm";
-    const tokens = llm || g.group === "decision";
-    let models = g.models;
-    if (llm) {
-      const q = llmFilter.q.toLowerCase();
-      models = models.filter((m) => (!llmFilter.loadedOnly || isLoaded(m) || m.state === "loading") && (!q || (m.name + " " + m.description).toLowerCase().includes(q)));
-    }
-    const head = `<tr><th>Model</th><th>State</th><th class="num">VRAM</th><th class="num">RAM</th><th>Idle</th><th class="num">Requests</th>` +
-      (speech ? `<th class="num">First audio</th><th class="num">RTF</th><th class="num">Audio</th>` : "") +
-      (tokens ? `<th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Tok/s</th><th class="num">First token</th>` : "") + `<th></th></tr>`;
-    const rows = models.map((m) => {
-      const s = m.stats;
-      return `<tr><td class="model">${modelCell(m)}</td><td>${stateCell(m)}</td>
-        <td class="num">${memCell(m, "vram")}</td><td class="num">${memCell(m, "ram")}</td><td class="wrap">${idleCell(m)}</td>
-        <td class="num">${s.requests || 0}${s.errors ? ` <span class="err">(${s.errors})</span>` : ""}</td>` +
-        (speech ? `<td class="num">${ms(s.first_ms)}</td><td class="num">${s.rtf != null ? s.rtf.toFixed(2) + "×" : "–"}</td><td class="num">${s.audio_s ? dur(s.audio_s) : "–"}</td>` : "") +
-        (tokens ? `<td class="num">${s.tokens_in ? num(s.tokens_in) : "–"}</td><td class="num">${s.tokens_out ? num(s.tokens_out) : "–"}</td><td class="num">${s.tok_s ?? "–"}</td><td class="num">${ms(s.first_ms)}</td>` : "") +
-        `<td>${actions(m)}</td></tr>`;
-    }).join("");
-    const tools = llm ? `<div class="head-right"><input class="input" id="llm-q" placeholder="Filter" value="${esc(llmFilter.q)}" style="width:180px">
-      <span class="small muted">Loaded only</span><label class="pill"><input type="checkbox" id="llm-loaded" ${llmFilter.loadedOnly ? "checked" : ""}><span class="pill-track"><span class="pill-knob"></span></span></label></div>` : "";
-    const note = { stt: "models in one slot swap; other slots stay loaded", tts: "one loaded at a time; variants share their base's worker",
-      llm: "each has its own slot: several stay loaded when they fit", decision: "Jev-style API: /decision/v1/systemone", embed: "the CPU variant takes over when there's no room",
-      post: "load with the TTS models that use them" }[g.group];
-    return `<div class="panel"><div class="panel-head"><h2>${GROUP_LABEL[g.group]}</h2><span class="small muted">${note}</span>${tools}</div>
-      <div class="scroll"><table>${head}${rows || `<tr><td colspan="12" class="sub">No models match.</td></tr>`}</table></div></div>`;
-  }
+  const modelText = (m) => [m.name, ...(m.aliases || []), m.description, m.base, m.post, m.fallback, ...m.sets].filter(Boolean).join(" ").toLowerCase();
 
   function renderGroups(d) {
-    const focus = document.activeElement && document.activeElement.id;
-    $("groups").innerHTML = d.groups.filter((g) => g.models.length).map(groupTable).join("");
-    if (focus === "llm-q") { const q = $("llm-q"); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+    const groups = d.groups.filter((g) => g.models.length);
+    if (modelFilter.group && !groups.some((g) => g.group === modelFilter.group)) modelFilter.group = "";
+    $("model-group").innerHTML = [["", "All"], ...groups.map((g) => [g.group, GROUP_SHORT[g.group] || g.group])].map(([v, label]) =>
+      `<button class="seg-btn ${modelFilter.group === v ? "on" : ""}" data-g="${esc(v)}">${esc(label)}</button>`).join("");
+    const words = modelFilter.q.toLowerCase().split(/\s+/).filter(Boolean);
+    let shown = 0, total = 0, loaded = 0;
+    const html = groups.filter((g) => !modelFilter.group || g.group === modelFilter.group).map((g) => {
+      total += g.models.length;
+      const models = g.models.filter((m) => (!modelFilter.loadedOnly || isLoaded(m) || m.state === "loading") && words.every((w) => modelText(m).includes(w)));
+      shown += models.length;
+      const on = g.models.filter(isLoaded).length;
+      loaded += on;
+      if (!models.length) return "";
+      const note = { stt: "models in one slot swap; other slots stay loaded", tts: "one loaded at a time; variants share their base's worker",
+        llm: "each has its own slot: several stay loaded when they fit", decision: "Jev-style API: /decision/v1/systemone", embed: "the CPU variant takes over when there's no room",
+        post: "load with the TTS models that use them" }[g.group];
+      return `<div class="panel"><div class="panel-head"><h2>${GROUP_LABEL[g.group] || esc(g.group)}</h2><span class="small muted">${note || ""}</span>
+          <div class="head-right small muted">${models.length < g.models.length ? `${models.length} of ` : ""}${g.models.length} model${g.models.length === 1 ? "" : "s"}${on ? ` · <span class="state loaded">${on} loaded</span>` : ""}</div></div>
+        <div class="mlist">${models.map((m) => modelRow(m, g.group)).join("")}</div></div>`;
+    }).join("");
+    $("groups").innerHTML = html || `<div class="panel"><p class="sub" style="margin:0">No models match.</p></div>`;
+    $("model-count").textContent = `${shown < total ? `${shown} of ` : ""}${total} models · ${loaded} loaded`;
   }
 
   function renderLoaded(d) {
@@ -370,7 +381,7 @@
       sel.blur();
       if (sel.value === "custom") { renderAll(last); const i = document.querySelector(`input[data-minutes="${CSS.escape(sel.dataset.timer)}"]`); if (i) i.focus(); }
     }
-    if (e.target.id === "llm-loaded") { llmFilter.loadedOnly = e.target.checked; renderAll(last); }
+    if (e.target.id === "model-loaded") { modelFilter.loadedOnly = e.target.checked; if (last) renderGroups(last); }
   });
   document.addEventListener("keydown", (e) => {
     const i = e.target.closest && e.target.closest("input[data-minutes]");
@@ -381,7 +392,9 @@
       i.blur(); renderAll(last);
     } else if (e.key === "Escape") { timerChoice[i.dataset.minutes] = ""; i.blur(); renderAll(last); }
   });
-  document.addEventListener("input", (e) => { if (e.target.id === "llm-q") { llmFilter.q = e.target.value; renderGroups(last); } });
+  $("model-q").addEventListener("input", (e) => { modelFilter.q = e.target.value; if (last) renderGroups(last); });
+  $("model-q").addEventListener("keydown", (e) => { if (e.key === "Escape" && e.target.value) { e.preventDefault(); e.target.value = ""; modelFilter.q = ""; if (last) renderGroups(last); } });
+  $("model-group").onclick = (e) => { const b = e.target.closest(".seg-btn"); if (b) { modelFilter.group = b.dataset.g; if (last) renderGroups(last); } };
   $("recent-filter").onclick = (e) => {
     const b = e.target.closest(".seg-btn"); if (!b) return;
     recentFilter = b.dataset.f;
