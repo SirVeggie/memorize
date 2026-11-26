@@ -379,12 +379,18 @@ class Group:
 
     @property
     def current(self) -> Worker | None:
-        """The loaded worker of the default model's slot."""
+        """The loaded worker of the default model's slot; for speech, the loaded model used last."""
+        if self.name in SPEECH:
+            up = [c.current for c in self.slots.values() if c.current is not None and c.current.alive()]
+            if up:
+                return max(up, key=lambda w: SCHED.last_used.get(w.name, 0))
         return self.main.current if self.main else None
 
     def resolve(self, requested: str | None) -> str:
         if requested and requested.lower() in self.lookup:
             return self.lookup[requested.lower()]
+        if self.name in SPEECH and (w := self.current) is not None:  # the speech model used last, while it's loaded
+            return w.name
         if self.main is None:
             raise HTTPException(503, f"no {self.name} models configured")
         return self.main.resolve(None)
@@ -466,7 +472,8 @@ class Group:
 
 GROUPS = ("stt", "tts", "llm", "decision", "embed")
 SECTIONS = (*GROUPS, "post")
-OWN_SLOTS = ("llm", "decision")  # llama-server groups: a slot per model
+OWN_SLOTS = ("llm", "decision", "stt", "tts")  # a slot per model: the scheduler decides which fit side by side
+SPEECH = ("stt", "tts")  # groups whose older loaded models give way first (scheduler.rank)
 
 
 def read_config(path: Path) -> dict[str, Any]:
@@ -561,7 +568,7 @@ def load_config(path: Path) -> tuple[dict[str, Group], dict[str, Category], dict
                 # Inherit everything from the base except its names (so also its slot: they share a worker).
                 m = {**{k: v for k, v in parent.items() if k != "aliases"}, **m}
                 m.setdefault("slot", parent.get("slot") or (m["base"] if cat in OWN_SLOTS else cat))
-            # LLMs each get their own slot unless they name one: the scheduler decides which fit side by side.
+            # Models each get their own slot unless they name one: the scheduler decides which fit side by side.
             slot = str(m.get("slot") or (name if cat in OWN_SLOTS else cat))
             by_slot.setdefault(slot, {})[name] = build(cat, name, m)
         default = section.get("default")
@@ -637,6 +644,7 @@ def estimate(name: str) -> tuple[int, int] | None:
 
 
 SCHED.estimate = estimate
+SCHED.speech_role = lambda name: ((g, CATEGORIES[g].worker_name(name)) if (g := group_of(name)) in SPEECH else None)
 
 
 def model_files(name: str) -> list[Path]:

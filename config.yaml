@@ -20,8 +20,9 @@
 #   cpuPriority   normal (default), low or idle: low for batch work on the CPU (embeddings), so it doesn't slow live
 #                 speech or the desktop. Linux: nice 10 / 19; Windows: below normal / idle priority class.
 #   ramMax        GB of RAM past which the worker is stopped (Linux with systemd; default budget.worker_ram_max_gb)
-#   slot          models in one slot swap; models in different slots stay loaded side by side. Default: the group
-#                 (stt, tts, embed), so those swap; each LLM has its own slot (the scheduler decides what fits).
+#   slot          models in one slot swap; models in different slots stay loaded side by side. Default: each STT,
+#                 TTS and LLM has its own slot (the scheduler decides what fits; of several loaded STT or TTS models,
+#                 all but the one used last rank as priority 0, so they unload first); embed models share one.
 #   base          makes this a variant of another model: it uses that model's worker (switching between
 #                 them never reloads) and inherits all of its settings except aliases; set only what differs.
 #   description, features, guide   shown to clients (guide: a Markdown file, read on every request)

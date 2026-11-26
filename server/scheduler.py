@@ -128,6 +128,10 @@ class Scheduler:
         self.live_streams: dict[str, int] = collections.Counter()  # open streams per model
         self.decisions: collections.deque = collections.deque(maxlen=200)
         self.estimate: Callable[[str], tuple[int, int] | None] = lambda name: None  # set by core.py
+        # (group, worker) of an STT or TTS model, else None (set by core.py). Several speech models may stay loaded,
+        # but only the one used last in its group defends with its priority: the others give way first.
+        self.speech_role: Callable[[str], tuple[str, str] | None] = lambda name: None
+        self.latest: dict[str, str] = {}  # speech group -> the worker used last
 
     # ---- persistence ------------------------------------------------------- #
     def _read(self, name: str, default: Any) -> Any:
@@ -147,6 +151,16 @@ class Scheduler:
 
     def touch(self, model: str) -> None:
         self.last_used[model] = time.monotonic()
+        if role := self.speech_role(model):
+            self.latest[role[0]] = role[1]
+
+    def superseded(self, model: str) -> bool:
+        """An STT or TTS model that another of its group was used after: it ranks as priority 0, unless a stream is
+        open on it."""
+        role = self.speech_role(model)
+        if not role or self.latest.get(role[0], role[1]) == role[1]:
+            return False
+        return not any(n and self.speech_role(m) == role for m, n in self.live_streams.items())
 
     def stream_opened(self, model: str) -> None:
         self.live_streams[model] += 1
@@ -259,8 +273,11 @@ class Scheduler:
         return "idle"
 
     def rank(self, model: str, now: float) -> tuple[int, bool]:
-        """(priority that defends this loaded model, protected). An idle model defends with -1."""
+        """(priority that defends this loaded model, protected). An idle model defends with -1, a superseded speech
+        model with 0."""
         best, protected = -1, False
+        if self.superseded(model):
+            return (-1 if now - self.last_used.get(model, 0) >= self.active_window else 0), False
         sets = self.sets_of(model)
         for s in sets:
             state = self.set_state(s, now)

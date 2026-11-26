@@ -314,10 +314,8 @@
       const on = g.models.filter(isLoaded).length;
       loaded += on;
       if (!models.length) return "";
-      const note = { stt: "models in one slot swap; other slots stay loaded", tts: "one loaded at a time; variants share their base's worker",
-        llm: "each has its own slot: several stay loaded when they fit", decision: "Jev-style API: /decision/v1/systemone", embed: "the CPU variant takes over when there's no room",
-        post: "load with the TTS models that use them" }[g.group];
-      return `<div class="panel"><div class="panel-head"><h2>${GROUP_LABEL[g.group] || esc(g.group)}</h2><span class="small muted">${note || ""}</span>
+      const note = { stt: "/stt/v1", tts: "/tts/v1", llm: "/llm/v1", decision: "/decision/v1", embed: "/embed/v1" }[g.group];
+      return `<div class="panel"><div class="panel-head"><h2>${GROUP_LABEL[g.group] || esc(g.group)}</h2>${note ? `<code class="small muted">${note}</code>` : ""}
           <div class="head-right small muted">${models.length < g.models.length ? `${models.length} of ` : ""}${g.models.length} model${g.models.length === 1 ? "" : "s"}${on ? ` · <span class="state loaded">${on} loaded</span>` : ""}</div></div>
         <div class="mlist">${models.map((m) => modelRow(m, g.group)).join("")}</div></div>`;
     }).join("");
