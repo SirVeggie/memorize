@@ -1,7 +1,8 @@
-"""Memorize: one server for the local AI models on this machine (speech to text, text to speech, LLMs, embeddings).
+"""Memorize: VRAM management for this machine. It hosts the software that uses the GPU (speech to text, text to
+speech, LLMs, decision and embedding models, other programs) as workers.
 
-It starts each model on demand, unloads it when idle, and decides what may hold GPU memory at the same time
-(core.py, scheduler.py). One port (`listen` in config.yaml, 6366): /stt/v1, /tts/v1 (speech.py), /llm/v1, /decision/v1, /embed/v1
+It starts each worker on demand, unloads it when idle, decides what may hold GPU memory at the same time and takes
+VRAM reservations from programs outside it (core.py, scheduler.py). One port (`listen` in config.yaml, 6366): /stt/v1, /tts/v1 (speech.py), /llm/v1, /decision/v1, /embed/v1
 (fronts.py), all of them under /v1 too, and the web UI at /ui with its API (admin.py).
 
 Run:  python server/main.py

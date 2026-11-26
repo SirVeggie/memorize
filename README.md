@@ -1,11 +1,12 @@
 # Memorize
 
-One local server for all your AI models: speech to text, text to speech, LLMs, decision models and embeddings,
-behind a single OpenAI-compatible API.
+Memorize manages your GPU's memory. It hosts any software that needs VRAM — speech to text, text to speech, LLMs,
+decision models, embedding servers, or other programs — as workers it starts on demand, and decides what may hold
+the card at the same time, so loading too much never grinds the machine to a halt.
 
-Memorize starts each model as its own worker process on its first request and unloads it when it's been idle. Before
-anything loads, it checks the GPU budget and makes room by evicting idle or lower-priority models, so loading too much
-never grinds the machine to a halt.
+Before anything loads, it checks the VRAM budget and makes room by evicting idle or lower-priority workers; idle ones
+unload on their own. Programs outside Memorize (a game, a streaming host) can reserve VRAM too, and get it back from
+whatever they outrank. The AI models it hosts sit behind a single OpenAI-compatible API.
 
 - **One port, one API**: `/v1/chat/completions`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/embeddings`,
   as OpenAI clients expect, plus streaming WebSockets for live transcription and text-to-speech.

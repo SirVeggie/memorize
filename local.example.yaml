@@ -5,6 +5,9 @@ macros:
   models: {windows: D:/gguf, linux: ~/gguf}   # the GGUF files
   llama_cpp: {windows: C:/tools/llama.cpp, linux: ~/llama.cpp}
   llama_server: {windows: "${llama_cpp}/llama-server.exe", linux: "${llama_cpp}/build/bin/llama-server"}
+  # A model that needs a llama.cpp fork gets its own server macro, e.g. Ternary Bonsai's PTQ1_0 files on PrismML's fork
+  # (a release archive from github.com/PrismML-Eng/llama.cpp/releases), used in llm.yaml as cmd: ${prism_server} ...
+  # prism_server: {windows: "${llama_cpp}/releases/prism/llama-server.exe", linux: "${llama_cpp}/releases/prism/llama-server"}
 
 converse:
   llm: qwen3-8b-voice   # the conversation LLM (from llm.yaml)
