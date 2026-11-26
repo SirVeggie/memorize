@@ -156,7 +156,7 @@
   function renderAll(d) {
     renderMeter(d);
     if (editing()) return; // don't throw away a half-typed value or close an open dropdown
-    if (tab === "overview") { renderSystem(d); renderBudget(d.scheduler); renderReservations(d.scheduler.reservations || []); renderLoaded(d); renderSets(d.scheduler); }
+    if (tab === "overview") { renderSystem(d); renderBudget(d.scheduler, (d.system.gpu || {}).total); renderReservations(d.scheduler.reservations || []); renderLoaded(d); renderSets(d.scheduler); }
     if (tab === "models") renderGroups(d);
     if (tab === "activity") { renderRecent(d.recent); renderDecisions(d.scheduler.decisions); }
   }
@@ -186,8 +186,9 @@
     $("system").innerHTML = h;
   }
 
-  function renderBudget(s) {
-    const b = s.budget, total = Math.max(b.ceiling, b.used) * 1.08;
+  // The bar spans the whole card (gpuTotal), so its empty end is memory actually free and the ceiling sits where it is.
+  function renderBudget(s, gpuTotal) {
+    const b = s.budget, total = Math.max(gpuTotal || b.ceiling * 1.08, b.ceiling, b.used + (b.reserved || 0));
     const w = (v) => Math.max(0, v / total * 100);
     let bar = b.units.filter((u) => u.vram > 64 * 2 ** 20).map((u, i) =>
       `<span style="width:${w(u.vram)}%;background:${PALETTE[i % PALETTE.length]}">${w(u.vram) > 7 ? esc(u.name) + " " + gb(u.vram) : ""}</span>`).join("");
@@ -346,7 +347,7 @@
   document.addEventListener("click", (e) => {
     if (!e.target.closest("#procs-toggle")) return;
     showProcs = !showProcs;
-    if (last) renderBudget(last.scheduler);
+    if (last) renderBudget(last.scheduler, (last.system.gpu || {}).total);
   });
   document.addEventListener("click", async (e) => {
     const act = e.target.closest("button[data-act]");
