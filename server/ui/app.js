@@ -121,9 +121,10 @@
     const el = e.target.closest?.("[data-tip]");
     if (!el) { tip.hidden = true; return; }
     tip.textContent = el.dataset.tip; tip.hidden = false;
-    const r = el.getBoundingClientRect(), w = tip.offsetWidth;
+    tip.classList.toggle("wrap", el.dataset.tip.length > 60);  // long text (model descriptions) wraps
+    const r = el.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
     tip.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2)) + "px";
-    tip.style.top = r.bottom + 6 + "px";
+    tip.style.top = (r.bottom + 6 + h > innerHeight - 8 ? r.top - 6 - h : r.bottom + 6) + "px";
   });
   document.addEventListener("click", () => { tip.hidden = true; });
 
@@ -237,12 +238,15 @@
     return `<select class="select timer" data-timer="${esc(m.name)}" aria-label="Idle unload timer">${opts}</select>`;
   }
 
+  // Load is the main action; Force load and Reset size sit behind the arrow beside it.
+  let openMenu = null;      // model whose load menu is open, kept across re-renders
   function actions(m) {
-    const loaded = isLoaded(m);
-    return `<div class="actions">${timerControl(m)}${loaded
-      ? `<button class="btn" data-act="ttl" data-model="${esc(m.name)}">Set timer</button><button class="btn" data-act="unload" data-model="${esc(m.name)}">Unload</button>`
-      : `<button class="btn" data-act="load" data-model="${esc(m.name)}" ${m.state === "loading" ? "disabled" : ""}>Load</button><button class="btn btn-ghost" data-act="force" data-model="${esc(m.name)}" ${m.state === "loading" ? "disabled" : ""}>Force load</button>`}${
-      !loaded && m.footprint && m.footprint.source === "learned" && !m.shared_with ? `<button class="btn btn-ghost" data-act="forget" data-model="${esc(m.name)}">Reset size</button>` : ""}</div>`;
+    const loaded = isLoaded(m), n = esc(m.name), off = m.state === "loading" ? "disabled" : "";
+    if (loaded) return `<div class="actions">${timerControl(m)}<button class="btn" data-act="ttl" data-model="${n}">Set timer</button><button class="btn" data-act="unload" data-model="${n}">Unload</button></div>`;
+    const reset = m.footprint && m.footprint.source === "learned" && !m.shared_with;
+    const menu = openMenu === m.name ? `<div class="menu"><button class="menu-item" data-act="force" data-model="${n}">Force load<span class="sub">load without unloading others</span></button>${
+      reset ? `<button class="menu-item" data-act="forget" data-model="${n}">Reset size<span class="sub">measure again on the next load</span></button>` : ""}</div>` : "";
+    return `<div class="actions">${timerControl(m)}<div class="split-btn"><button class="btn" data-act="load" data-model="${n}" ${off}>Load</button><button class="btn caret ${openMenu === m.name ? "on" : ""}" data-menu="${n}" aria-label="More load actions" ${off}><span class="icon"><svg viewBox="0 0 16 16"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg></span></button>${menu}</div></div>`;
   }
 
   function idleCell(m) {
@@ -258,7 +262,7 @@
     return "";
   }
 
-  // Only the stats a model has: a row that never served a request says so in one line instead of a run of dashes.
+  // Only the stats a model has: a row that never served a request says so instead of a run of dashes.
   function statsFacts(m, g) {
     const s = m.stats;
     if (!s.requests) return `<span class="sub">no requests yet</span>`;
@@ -268,19 +272,30 @@
     if (s.audio_s) f.push(`<span>audio <b>${dur(s.audio_s)}</b></span>`);
     if (s.tok_s != null) f.push(`<span><b>${s.tok_s}</b> tok/s</span>`);
     if (s.tokens_in || s.tokens_out) f.push(`<span>tokens <b>${num(s.tokens_in || 0)}</b> in · <b>${num(s.tokens_out || 0)}</b> out</span>`);
-    return `<div class="facts">${f.join("")}</div>`;
+    return f.join("");
+  }
+
+  // The description's first sentence stays in the row; the whole text is behind the help icon.
+  function shortDesc(d) {
+    if (!d) return "";
+    return (d.match(/^.*?[.!?](?=\s|$)/) || [d])[0];  // a long one is cut with an ellipsis by CSS
   }
 
   function modelRow(m, g) {
     const tags = [m.default ? "default" : "", m.base ? `variant of ${m.base}` : "", m.post ? `+${m.post}` : "", m.fallback ? `falls back to ${m.fallback}` : ""].filter(Boolean);
-    const mem = memLine(m);
+    const mem = memLine(m), short = shortDesc(m.description);
+    const idle = !isLoaded(m) ? (m.stats.load_s ? `<span>last load <b>${dur(m.stats.load_s)}</b></span>` : "")
+      : `<span>idle <b>${dur(m.idle_s)}</b> · ${m.unload_in_s == null ? "stays loaded" : `unloads in <b>${dur(m.unload_in_s)}</b>`}</span><span>timer <b>${ttlLabel(m.ttl)}</b> · up <b>${dur(m.uptime_s)}</b></span>`;
+    const err = m.error ? esc(m.error) : m.load_error && m.state === "unloaded" ? "Load failed: " + esc(m.load_error) : "";
     return `<div class="mrow ${isLoaded(m) || m.state === "loading" ? "on" : ""}">
-      <div class="m-name"><div class="m-title"><span class="name">${esc(m.name)}</span>${m.aliases && m.aliases.length ? `<span class="sub">${m.aliases.map(esc).join(", ")}</span>` : ""}
-        ${tags.map((t) => `<span class="chip ghost">${esc(t)}</span>`).join("")}${m.sets.map((s) => `<span class="chip ghost">${esc(s)}</span>`).join("")}</div>
-        ${m.description ? `<div class="sub">${esc(m.description)}</div>` : ""}</div>
-      <div class="m-state">${stateCell(m)}${mem ? `<div class="sub mono">${mem}</div>` : ""}</div>
-      <div class="m-stats">${isLoaded(m) || m.stats.load_s ? `<div class="small">${idleCell(m)}</div>` : ""}${statsFacts(m, g)}</div>
-      <div class="m-act">${actions(m)}</div></div>`;
+      <div class="m-title"><span class="name">${esc(m.name)}</span>${m.aliases && m.aliases.length ? `<span class="sub">${m.aliases.map(esc).join(", ")}</span>` : ""}
+        ${tags.map((t) => `<span class="chip ghost">${esc(t)}</span>`).join("")}${m.sets.map((s) => `<span class="chip ghost">${esc(s)}</span>`).join("")}
+        ${short ? `<span class="sub m-desc">${esc(short)}</span>` : ""}${m.description && (m.description !== short || short.length > 90) ? `<span class="tip-dot" data-tip="${esc(m.description)}" tabindex="0">?</span>` : ""}</div>
+      <div class="m-line">
+        <span class="state ${m.state}"><i></i>${m.state === "busy" ? `busy · ${m.inflight}` : m.state}</span>
+        <div class="facts">${mem ? `<span><b>${mem}</b></span>` : ""}${m.shared_with ? `<span>via <b>${esc(m.shared_with)}</b></span>` : ""}${m.over ? "<span>past the ceiling</span>" : ""}${idle}${statsFacts(m, g)}</div>
+        ${actions(m)}</div>
+      ${err ? `<div class="err">${err}</div>` : ""}</div>`;
   }
 
   const modelText = (m) => [m.name, ...(m.aliases || []), m.description, m.base, m.post, m.fallback, ...m.sets].filter(Boolean).join(" ").toLowerCase();
@@ -344,6 +359,13 @@
   }
 
   // model and set actions
+  document.addEventListener("click", (e) => {
+    const caret = e.target.closest("button[data-menu]");
+    if (!caret && openMenu === null) return;
+    openMenu = caret && openMenu !== caret.dataset.menu ? caret.dataset.menu : null;
+    if (last) renderAll(last);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && openMenu !== null) { openMenu = null; if (last) renderAll(last); } });
   document.addEventListener("click", (e) => {
     if (!e.target.closest("#procs-toggle")) return;
     showProcs = !showProcs;
