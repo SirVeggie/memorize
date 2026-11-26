@@ -138,7 +138,7 @@ def model_status(cat: Category, m: ModelConfig, gpu: dict[str, Any]) -> dict[str
             "shared_with": worker_name if worker_name != m.name else None,
             "error": w.error, "pid": w.proc.pid if w.proc else None, "port": w.port, "inflight": w.inflight,
             "uptime_s": round(now - w.started_at) if w.started_at else 0, "idle_s": round(now - w.last_used),
-            "ttl": w.ttl, "unload_in_s": max(0, round(w.ttl - (now - w.last_used))) if w.ttl > 0 else None,
+            "ttl": w.ttl, "unload_in_s": None if (left := w.unload_in()) is None else round(left),
             "load_s": round(w.load_s, 1), "vram": vram, "ram": ram_of(pids), "over": w.over,
         })
     return item
@@ -303,15 +303,14 @@ async def admin_unload(body: AdminModel, request: Request) -> dict:
 @router.post("/admin/ttl")
 async def admin_ttl(body: AdminModel, request: Request) -> dict:
     """Set a model's idle timer (None = its configured ttl). It is remembered across unloads and restarts; on a loaded
-    model it applies at once and counts from now."""
+    model it applies at once, keeping the idle time so far (one already run out leaves 5 minutes)."""
     p = auth.require_admin(request, "models", "included")
     cat, name = admin_category(body.model, p)
     worker = cat.worker_name(name)
     SCHED.set_timer(worker, body.ttl)
     ttl = SCHED.timers.get(worker, cat.models[worker].ttl)
     if cat.is_loaded(name) and cat.current is not None:
-        cat.current.ttl = cat.current.cfg.ttl if body.ttl is None else max(0.0, body.ttl)
-        cat.current.last_used = time.monotonic()  # the new timer counts from now
+        cat.current.set_ttl(cat.current.cfg.ttl if body.ttl is None else body.ttl)
         ttl = cat.current.ttl
     return {"model": worker, "ttl": ttl}
 

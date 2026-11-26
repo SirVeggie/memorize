@@ -161,8 +161,27 @@ class Worker:
         self.started_at = 0.0
         self.load_s = 0.0
         self.ttl = SCHED.timers.get(cfg.name, cfg.ttl)  # idle seconds before unloading; the web UI can change it
+        self.grace_until = 0.0  # monotonic: stays loaded until then, after a timer was cut below its idle time
         self.error: str | None = None  # last request failure; the next request restarts the worker
         self.over = False  # loaded past the ceiling (scheduler.Unit.over)
+
+    @property
+    def set_ttl(self, ttl: float) -> None:
+        """A new idle timer that keeps the idle time so far. One already run out gives the model 5 minutes, in case
+        the change was a misclick."""
+        self.ttl = max(0.0, ttl)
+        now = time.monotonic()
+        if self.ttl > 0 and now - self.last_used >= self.ttl:
+            self.grace_until = now + 300
+        else:
+            self.grace_until = 0.0
+
+    def unload_in(self) -> float | None:
+        """Seconds until the idle timer unloads it, None when it never does."""
+        if self.ttl <= 0:
+            return None
+        now = time.monotonic()
+        return max(0.0, self.ttl - (now - self.last_used), self.grace_until - now)
 
     @property
     def base(self) -> str:
@@ -1074,7 +1093,7 @@ async def idle_reaper() -> None:
             heartbeat()  # tells the workers' guards Memorize is still here
         for cat in ALL_CATEGORIES:
             w = cat.current
-            if w and w.ttl > 0 and w.inflight == 0 and time.monotonic() - w.last_used > w.ttl:
+            if w and w.inflight == 0 and w.unload_in() == 0:
                 log(f"{w.name} idle for {w.ttl:.0f}s, unloading")
                 SCHED.log("unloaded", w.name, f"idle for {w.ttl / 60:.0f} min")
                 await cat.unload(f"idle for {w.ttl:.0f}s")
