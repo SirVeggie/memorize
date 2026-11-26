@@ -8,6 +8,8 @@ fallback (e.g. a CPU variant) is tried, then the request waits or is refused, de
 Footprints are learned: the peak VRAM and RAM each model used while loaded, kept in state/footprints.json (per system).
 Until a model has been seen, a seed from config.yaml or an estimate from its files is used.
 
+Idle timers set from the web UI are kept in state/timers.json, so a model keeps its timer across unloads and restarts.
+
 This module only plans and keeps the books; core.py measures, loads and evicts.
 """
 from __future__ import annotations
@@ -123,6 +125,8 @@ class Scheduler:
         # "<set>/<member index>" -> the alternative clients asked for last, which warming then loads
         self.preferred: dict[str, str] = dict(saved.get("preferred") or {})
         self.preferred_dirty = False
+        # model -> idle seconds before unloading (0 = never), set from the web UI; overrides the configured ttl
+        self.timers: dict[str, float] = {k: float(v) for k, v in self._read("timers.json", {}).items()}
         self.peaks: dict[str, dict[str, int]] = {}  # this load's peak per loaded model
         self.last_used: dict[str, float] = {}  # monotonic, per model
         self.live_streams: dict[str, int] = collections.Counter()  # open streams per model
@@ -229,6 +233,14 @@ class Scheduler:
         if est:
             return est[0], est[1], "estimate"
         return 4 * GB, 2 * GB, "guess"
+
+    def set_timer(self, model: str, ttl: float | None) -> None:
+        """Remembers `model`'s idle timer; None goes back to its configured ttl."""
+        if ttl is None:
+            self.timers.pop(model, None)
+        else:
+            self.timers[model] = max(0.0, ttl)
+        self._write("timers.json", self.timers)
 
     def set_pinned(self, name: str, on: bool) -> None:
         (self.pinned.add if on else self.pinned.discard)(name)

@@ -117,7 +117,7 @@ def model_status(cat: Category, m: ModelConfig, gpu: dict[str, Any]) -> dict[str
     fp = SCHED.footprint(worker_name)
     item: dict[str, Any] = {
         "name": m.name, "group": m.category, "slot": cat.name, "base": m.base, "post": m.post,
-        "aliases": m.aliases, "description": m.description, "default_ttl": m.ttl,
+        "aliases": m.aliases, "description": m.description, "default_ttl": m.ttl, "timer": SCHED.timers.get(worker_name),
         "default": m.name == (CATEGORIES[m.category].default if m.category in CATEGORIES else m.name),
         "fallback": m.fallback, "sets": [x.name for x in SCHED.sets_of(m.name)],
         "footprint": {"vram": fp[0], "source": fp[2]},
@@ -278,8 +278,10 @@ async def admin_load(body: AdminModel, request: Request) -> dict:
     async def load() -> None:
         try:
             await admit_model(cat, name, fallbacks=False, force=body.force)
-            if body.ttl is not None and cat.current is not None:
-                cat.current.ttl = max(0.0, body.ttl)
+            if body.ttl is not None:
+                SCHED.set_timer(cat.worker_name(name), body.ttl)
+                if cat.current is not None:
+                    cat.current.ttl = max(0.0, body.ttl)
         except Exception as e:
             log(f"loading {name} from the {who} failed: {getattr(e, 'detail', e)}")
 
@@ -300,14 +302,18 @@ async def admin_unload(body: AdminModel, request: Request) -> dict:
 
 @router.post("/admin/ttl")
 async def admin_ttl(body: AdminModel, request: Request) -> dict:
-    """Change the idle timer of a loaded model (until it unloads; the next load uses the configured ttl)."""
+    """Set a model's idle timer (None = its configured ttl). It is remembered across unloads and restarts; on a loaded
+    model it applies at once and counts from now."""
     p = auth.require_admin(request, "models", "included")
     cat, name = admin_category(body.model, p)
-    if not cat.is_loaded(name) or cat.current is None:
-        raise HTTPException(409, f"{name} is not loaded")
-    cat.current.ttl = cat.current.cfg.ttl if body.ttl is None else max(0.0, body.ttl)
-    cat.current.last_used = time.monotonic()  # the new timer counts from now
-    return {"model": cat.current.name, "ttl": cat.current.ttl}
+    worker = cat.worker_name(name)
+    SCHED.set_timer(worker, body.ttl)
+    ttl = SCHED.timers.get(worker, cat.models[worker].ttl)
+    if cat.is_loaded(name) and cat.current is not None:
+        cat.current.ttl = cat.current.cfg.ttl if body.ttl is None else max(0.0, body.ttl)
+        cat.current.last_used = time.monotonic()  # the new timer counts from now
+        ttl = cat.current.ttl
+    return {"model": worker, "ttl": ttl}
 
 
 @router.post("/admin/footprint/reset")

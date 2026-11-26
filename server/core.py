@@ -160,7 +160,7 @@ class Worker:
         self.last_used = time.monotonic()
         self.started_at = 0.0
         self.load_s = 0.0
-        self.ttl = cfg.ttl  # idle seconds before unloading; the web UI can change it for this load
+        self.ttl = SCHED.timers.get(cfg.name, cfg.ttl)  # idle seconds before unloading; the web UI can change it
         self.error: str | None = None  # last request failure; the next request restarts the worker
         self.over = False  # loaded past the ceiling (scheduler.Unit.over)
 

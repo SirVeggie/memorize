@@ -144,7 +144,7 @@
 
   // ---------------------------------------------------------------- status
   let last = null;
-  const timerChoice = {};   // model -> chosen timer value, kept across re-renders
+  const timerChoice = {};   // model -> "custom" while its minutes field is open; the saved timer comes from the server
   const modelFilter = { q: "", group: "", loadedOnly: false };
   let recentFilter = "";
   let showProcs = false;    // the per-process detail behind "other apps"
@@ -231,7 +231,7 @@
   }
 
   function timerControl(m) {
-    const cur = timerChoice[m.name] ?? "";
+    const cur = timerChoice[m.name] ?? (m.timer == null ? "" : String(m.timer));
     if (cur === "custom") return `<input class="input mono minutes" data-minutes="${esc(m.name)}" placeholder="min" inputmode="numeric">`;
     let opts = TIMERS.map(([v, label]) => `<option value="${v}" ${v === cur ? "selected" : ""}>${v === "" ? `Default · ${ttlLabel(m.default_ttl)}` : label}</option>`).join("");
     if (cur !== "" && !TIMERS.some(([v]) => v === cur)) opts += `<option value="${cur}" selected>${ttlLabel(+cur)}</option>`;
@@ -242,7 +242,7 @@
   let openMenu = null;      // model whose load menu is open, kept across re-renders
   function actions(m) {
     const loaded = isLoaded(m), n = esc(m.name), off = m.state === "loading" ? "disabled" : "";
-    if (loaded) return `<div class="actions">${timerControl(m)}<button class="btn" data-act="ttl" data-model="${n}">Set timer</button><button class="btn" data-act="unload" data-model="${n}">Unload</button></div>`;
+    if (loaded) return `<div class="actions">${timerControl(m)}<button class="btn" data-act="unload" data-model="${n}">Unload</button></div>`;
     const reset = m.footprint && m.footprint.source === "learned" && !m.shared_with;
     const menu = openMenu === m.name ? `<div class="menu"><button class="menu-item" data-act="force" data-model="${n}">Force load<span class="sub">load without unloading others</span></button>${
       reset ? `<button class="menu-item" data-act="forget" data-model="${n}">Reset size<span class="sub">measure again on the next load</span></button>` : ""}</div>` : "";
@@ -384,23 +384,26 @@
         toast(set.dataset.active === "1" ? `Pinned ${set.dataset.set}` : `Released ${set.dataset.set}`);
       } else {
         const model = act.dataset.model;
-        const v = timerChoice[model] ?? "";
-        const ttl = v === "" || v === "custom" ? null : +v;
-        if (act.dataset.act === "load") { await api("/admin/load", { model, ttl }); toast(`Loading ${model}`); }
-        if (act.dataset.act === "force") { await api("/admin/load", { model, ttl, force: true }); toast(`Loading ${model} without unloading others`); }
+        if (act.dataset.act === "load") { await api("/admin/load", { model }); toast(`Loading ${model}`); }
+        if (act.dataset.act === "force") { await api("/admin/load", { model, force: true }); toast(`Loading ${model} without unloading others`); }
         if (act.dataset.act === "unload") { await api("/admin/unload", { model }); toast(`Unloaded ${model}`); }
-        if (act.dataset.act === "ttl") { await api("/admin/ttl", { model, ttl }); toast(`Timer set for ${model}`); }
         if (act.dataset.act === "forget") { await api("/admin/footprint/reset", { model }); toast(`${model} will measure its size on the next load`); }
       }
     } catch (err) { fail(err); }
     refresh();
   });
+  // A timer applies as soon as it is picked and is remembered for the model (null = its configured ttl).
+  async function setTimer(model, ttl) {
+    try { await api("/admin/ttl", { model, ttl }); toast(ttl == null ? `${model} uses its default timer` : `Timer set for ${model}`); }
+    catch (err) { fail(err); }
+    refresh();
+  }
   document.addEventListener("change", (e) => {
     const sel = e.target.closest("select[data-timer]");
     if (sel) {
-      timerChoice[sel.dataset.timer] = sel.value;
       sel.blur();
-      if (sel.value === "custom") { renderAll(last); const i = document.querySelector(`input[data-minutes="${CSS.escape(sel.dataset.timer)}"]`); if (i) i.focus(); }
+      if (sel.value === "custom") { timerChoice[sel.dataset.timer] = "custom"; renderAll(last); const i = document.querySelector(`input[data-minutes="${CSS.escape(sel.dataset.timer)}"]`); if (i) i.focus(); }
+      else setTimer(sel.dataset.timer, sel.value === "" ? null : +sel.value);
     }
     if (e.target.id === "model-loaded") { modelFilter.loadedOnly = e.target.checked; if (last) renderGroups(last); }
   });
@@ -409,9 +412,10 @@
     if (!i) return;
     if (e.key === "Enter") {
       const m = parseFloat(i.value);
-      timerChoice[i.dataset.minutes] = isNaN(m) ? "" : String(Math.max(0, Math.round(m * 60)));
-      i.blur(); renderAll(last);
-    } else if (e.key === "Escape") { timerChoice[i.dataset.minutes] = ""; i.blur(); renderAll(last); }
+      delete timerChoice[i.dataset.minutes];
+      i.blur();
+      if (isNaN(m)) renderAll(last); else setTimer(i.dataset.minutes, Math.max(0, Math.round(m * 60)));
+    } else if (e.key === "Escape") { delete timerChoice[i.dataset.minutes]; i.blur(); renderAll(last); }
   });
   $("model-q").addEventListener("input", (e) => { modelFilter.q = e.target.value; if (last) renderGroups(last); });
   $("model-q").addEventListener("keydown", (e) => { if (e.key === "Escape" && e.target.value) { e.preventDefault(); e.target.value = ""; modelFilter.q = ""; if (last) renderGroups(last); } });
