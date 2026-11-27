@@ -92,7 +92,7 @@ keepWorkers:
 # Each stays loaded next to the current TTS model. They provide WS /process?rate=<input rate>.
 post:
   lavasr:
-    description: LavaSR v2 · bandwidth extension to 48 kHz · ~75× real time
+    description: Bandwidth extension to 48 kHz · ~75× real time
     cwd: workers/post/lavasr
     cmd: ["${python}", worker.py]
     env:
@@ -102,7 +102,7 @@ stt:
   default: moonshine-medium
   models:
     moonshine-medium:
-      description: Moonshine medium · live streaming
+      description: Live streaming
       aliases: [moonshine, whisper-1]
       guide: guides/moonshine.md
       features: &moonshine_features {languages: [en], live_stream: true, timestamps: true}
@@ -120,7 +120,7 @@ stt:
         MOONSHINE_API_KEY: ""     # Memorize checks the key
         MOONSHINE_MODEL_ARCH: "5"
     moonshine-small:
-      description: Moonshine small · live streaming · lighter than medium
+      description: Live streaming · lighter than medium
       guide: guides/moonshine.md
       features: *moonshine_features
       settings: *moonshine_settings
@@ -132,7 +132,7 @@ stt:
         MOONSHINE_API_KEY: ""
         MOONSHINE_MODEL_ARCH: "4"
     qwen-asr-0.6b:
-      description: Qwen3-ASR 0.6B · multilingual · more accurate than Moonshine · whole recordings only, no live stream
+      description: Multilingual · more accurate than Moonshine · whole recordings only, no live stream
       aliases: [qwen-asr, qwen3-asr]
       slot: qwen-asr
       fallback: moonshine-medium   # CPU, when there's no VRAM for it
@@ -195,7 +195,7 @@ tts:
   default: kokoro
   models:
     kokoro:
-      description: Kokoro-82M · voices like af_heart, am_michael, bf_emma
+      description: Voices like af_heart, am_michael, bf_emma
       aliases: [tts-1, kokoro-82m]
       fallback: kokoro-cpu
       streaming: sentence
@@ -221,7 +221,6 @@ tts:
     kokoro-clean:
       base: kokoro
       post: lavasr
-      description: Kokoro-82M · 48 kHz output
     kokoro-cpu:
       streaming: sentence
       guide: guides/kokoro.md
@@ -235,7 +234,7 @@ tts:
         KOKORO_DEVICE: cpu
         KOKORO_DEFAULT_VOICE: af_heart
     zonos3-mini: &zonos3
-      description: ZONOS3-Mini (Zyphra) · 800M MoE, 100M active · 44.1 kHz · 10 English voices and cloning · emotion and delivery via style tags
+      description: Zyphra · 800M MoE, 100M active · 44.1 kHz · 10 English voices and cloning · emotion and delivery via style tags
       aliases: [zonos3, zonos]
       fallback: zonos3-mini-cpu
       streaming: sentence
@@ -394,12 +393,12 @@ tts:
       <<: *zonos3                   # same settings, own worker (a base: variant would share the GPU worker)
       aliases: [zonos-cpu]
       fallback: null                # (the GPU entry's fallback would otherwise be inherited)
-      description: ZONOS3-Mini · first audio ~0.7 s · ~1.6× real time
+      description: First audio ~0.7 s · ~1.6× real time
       env:
         ZONOS_BACKEND: cpu
         ZONOS_BUILD: build-cpu
     voxcpm2:
-      description: VoxCPM2 2B · streaming · 48 kHz · voice design · cloning · voice LoRAs
+      description: 2B parameters · streaming · 48 kHz · voice design · cloning · voice LoRAs
       aliases: [voxcpm, vox]
       streaming: native
       guide: guides/voxcpm2.md
@@ -479,7 +478,7 @@ tts:
         # Also cache the AOTAutograd stage (off by default in torch 2.6, on from 2.7), so a load redoes less of the compile
         TORCHINDUCTOR_AUTOGRAD_CACHE: "1"
     voxcpm-0.5b: &voxcpm1
-      description: VoxCPM 0.5B · streaming · 16 kHz, 48 kHz via LavaSR · cloning with a transcript · no voice design or style tags
+      description: Streaming · 16 kHz native · cloning with a transcript · no voice design or style tags
       aliases: [vox-0.5b]
       streaming: native
       guide: guides/voxcpm-0.5b.md
@@ -516,7 +515,7 @@ tts:
         TORCHINDUCTOR_AUTOGRAD_CACHE: "1"
     voxcpm1.5:
       <<: *voxcpm1                        # same settings and clips, own worker (other weights)
-      description: VoxCPM 1.5 (0.8B) · streaming · 44.1 kHz · cloning with a transcript · no voice design or style tags
+      description: 0.8B parameters · streaming · 44.1 kHz · cloning with a transcript · no voice design or style tags
       aliases: [vox-1.5]
       guide: guides/voxcpm1.5.md
       post: null                          # 44.1 kHz already (LavaSR would pass it through)
@@ -527,7 +526,7 @@ tts:
         TORCHINDUCTOR_CACHE_DIR: .inductor-cache
         TORCHINDUCTOR_AUTOGRAD_CACHE: "1"
     voxcpm2-gguf:
-      description: VoxCPM2 as GGUF on llama.cpp-omni · no PyTorch, loads in seconds · 48 kHz · voice design · cloning · continuous voice · voice LoRAs
+      description: On llama.cpp-omni · no PyTorch, loads in seconds · 48 kHz · voice design · cloning · continuous voice · voice LoRAs
       aliases: [vox-gguf]
       streaming: native
       features:
@@ -580,7 +579,7 @@ tts:
         # A token is ~0.16 s of audio: 4096 is ~10 minutes for a clip, the text and what it says.
         VOXCPM2_MAX_CTX: "4096"
     voxcpm2-ttf:
-      description: VoxCPM2 as .ttf on ttf-home · no PyTorch, loads in seconds · 48 kHz · voice design · cloning · continuous voice · voice LoRAs · non-commercial license
+      description: On ttf-home · no PyTorch, loads in seconds · 48 kHz · voice design · cloning · continuous voice · voice LoRAs · non-commercial license
       aliases: [vox-ttf]
       streaming: native
       features:
