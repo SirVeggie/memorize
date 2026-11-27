@@ -321,7 +321,8 @@
     return `<div class="mrow ${isLoaded(m) || m.state === "loading" ? "on" : ""}">
       <div class="m-title"><span class="name">${esc(m.name)}</span>${m.aliases && m.aliases.length ? `<span class="sub">${m.aliases.map(esc).join(", ")}</span>` : ""}
         ${tags.map((t) => `<span class="chip ghost">${esc(t)}</span>`).join("")}${m.sets.map((s) => `<span class="chip ghost">${esc(s)}</span>`).join("")}
-        ${short ? `<span class="sub m-desc">${esc(short)}</span>` : ""}${m.description && (m.description !== short || short.length > 90) ? `<span class="tip-dot" data-tip="${esc(m.description)}" tabindex="0">?</span>` : ""}</div>
+        ${short ? `<span class="sub m-desc">${esc(short)}</span>` : ""}${m.description && m.description !== short ? `<span class="tip-dot" data-tip="${esc(m.description)}" tabindex="0">?</span>` : ""}${
+          m.description && m.description === short ? `<span class="tip-dot" data-tip="${esc(m.description)}" data-if-cut tabindex="0" hidden>?</span>` : ""}</div>
       <div class="m-line">
         <span class="state ${m.state}"><i></i>${m.state === "busy" ? `busy · ${m.inflight}` : m.state}</span>
         <div class="facts">${mem ? `<span><b>${mem}</b></span>` : ""}${m.shared_with ? `<span>via <b>${esc(m.shared_with)}</b></span>` : ""}${m.over ? "<span>past the ceiling</span>" : ""}${idle}${statsFacts(m, g)}</div>
@@ -351,8 +352,18 @@
         <div class="mlist">${models.map((m) => modelRow(m, g.group)).join("")}</div></div>`;
     }).join("");
     patch($("groups"), html || `<div class="panel"><p class="sub" style="margin:0">No models match.</p></div>`);
+    syncCutTips();
     $("model-count").textContent = `${shown < total ? `${shown} of ` : ""}${total} models · ${loaded} loaded`;
   }
+
+  // A description shown whole needs no help icon; one the row's width cuts off gets it.
+  function syncCutTips() {
+    document.querySelectorAll("#groups [data-if-cut]").forEach((dot) => {
+      const d = dot.previousElementSibling;
+      dot.hidden = !(d && d.scrollWidth > d.clientWidth + 1);
+    });
+  }
+  window.addEventListener("resize", syncCutTips);
 
   function renderLoaded(d) {
     const rows = d.groups.flatMap((g) => g.models.filter((m) => (isLoaded(m) || m.state === "loading") && !m.shared_with));
