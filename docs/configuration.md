@@ -27,6 +27,17 @@ Models load on their first request (nothing is preloaded, so the VRAM stays free
 If a request fails because a worker broke (it lost the GPU after a driver reset, or stopped answering), the worker
 is marked and the next request restarts it.
 
+### Config changes
+
+`config.yaml` and the files it includes are watched (every 2 s), and a change is applied as soon as it loads: new
+and edited models, descriptions, timers, sets, the budget and footprints. A loaded model keeps running on the
+launch settings it was started with (command, working folder, environment, health path, CPU priority, RAM limit);
+the Models tab marks it "config changed" until it is unloaded and loads again. A changed `ttl` applies to a loaded
+model at once, unless its timer was set in the web UI. A model that is removed unloads once its requests are done.
+If the file doesn't load (a YAML or config error), the last good config stays in use and the web UI shows the error.
+`listen`, `cors`, `keepWorkers`, `keepWarm` and `converse` are read only at start: the web UI says when one of them
+changed and needs a restart. `POST /admin/config/reload` (admin `models` all) reloads at once.
+
 ## Memory scheduling
 
 Before any model loads, `scheduler.py` checks that its footprint fits under the VRAM ceiling and leaves
@@ -222,8 +233,8 @@ Zonos' adapter 3.12). `tools/setup.py` makes them all with [uv](https://docs.ast
 
 ## Adding a model
 
-Add an entry to `config.yaml` (speech), `llm.yaml` (LLMs) or `local.yaml` (decision, embeddings) and restart Memorize.
-A TTS worker needs to provide `GET /health`, `GET /voices` and `POST /synthesize`. The request is `{"chunks": [...], "voice", "speed", "options"}` and the response is streamed int16 PCM with an `X-Sample-Rate` header.
+Add an entry to `config.yaml` (speech), `llm.yaml` (LLMs) or `local.yaml` (decision, embeddings) and save: it's picked up
+without a restart (see below). A TTS worker needs to provide `GET /health`, `GET /voices` and `POST /synthesize`. The request is `{"chunks": [...], "voice", "speed", "options"}` and the response is streamed int16 PCM with an `X-Sample-Rate` header.
 With `streaming: native`, `chunks` holds the whole input as one string and the worker should send audio as it generates it.
 Give a TTS model `voices` and/or `voicesDir` so voice queries don't have to load it.
 To add another streaming type, add a name to `STREAMING_MODES` (`core.py`) and a text-splitting function to `CHUNKERS` (`speech.py`).

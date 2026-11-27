@@ -74,6 +74,7 @@ button{font:inherit;color:inherit}
 .tooltip.floating{position:fixed;z-index:20;padding:5px 9px;border-radius:8px;pointer-events:none;white-space:nowrap}
 .menu-title{font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
 
+#config-note{display:flex;flex-direction:column;gap:6px}
 .notice{display:flex;gap:8px;padding:8px 10px;border-radius:9px;font-size:12px;line-height:1.4}
 .notice.info{color:#b9c9dc;background:rgba(143,179,217,.08)} .notice.warn{color:var(--warn);background:rgba(217,182,111,.08)} .notice.error{color:var(--danger);background:rgba(255,138,138,.08)}
 

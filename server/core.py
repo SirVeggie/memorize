@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import copy
 import dataclasses
 import hashlib
 import json
@@ -132,11 +133,17 @@ class ModelConfig:
 STREAMING_MODES = ("sentence", "native")
 
 
+def launch_spec(cfg: ModelConfig) -> list[Any]:
+    """The settings a worker process is started with: a loaded worker whose spec differs from its model's config runs
+    on an older config until it is loaded again."""
+    return [cfg.cmd, str(cfg.cwd), cfg.env, cfg.health, cfg.cpu_priority, cfg.ram_max]
+
+
 def fingerprint(cfg: ModelConfig) -> str:
     """What a worker was started from: its config, and the size and time of the files its command names (for a Python
     script, every .py file beside it). A worker left from the last run is adopted only if this still matches, so a
     changed config or worker code loads afresh."""
-    h = hashlib.sha256(json.dumps([cfg.cmd, str(cfg.cwd), cfg.env, cfg.health, cfg.cpu_priority, cfg.ram_max]).encode())
+    h = hashlib.sha256(json.dumps(launch_spec(cfg)).encode())
     for part in cfg.cmd:
         f = Path(part) if Path(part).is_absolute() else cfg.cwd / part
         with contextlib.suppress(OSError):
@@ -165,7 +172,6 @@ class Worker:
         self.error: str | None = None  # last request failure; the next request restarts the worker
         self.over = False  # loaded past the ceiling (scheduler.Unit.over)
 
-    @property
     def set_ttl(self, ttl: float) -> None:
         """A new idle timer that keeps the idle time so far. One already run out gives the model 5 minutes, in case
         the change was a misclick."""
@@ -1211,6 +1217,107 @@ async def preload() -> None:
                 pass
         except Exception as e:
             log(f"preload of {name} failed: {getattr(e, 'detail', e)}")
+
+
+# --------------------------------------------------------------------------- #
+# Config reload: config.yaml and the files it includes are watched, and a change is applied as soon as it loads. Loaded
+# workers keep running on what they were started with (the web UI marks those whose launch settings changed); the
+# next load uses the new config. A model that is gone unloads once its requests are done. A config that doesn't load
+# is reported and the last good one stays. The settings below are read only at start and need a restart.
+# --------------------------------------------------------------------------- #
+RESTART_KEYS = ("listen", "cors", "keepWorkers", "keepWarm", "converse")
+CONFIG_STATE: dict[str, Any] = {"loaded_at": time.time(), "error": None, "restart": []}
+_STARTED_WITH = {k: copy.deepcopy(RAW_CONFIG.get(k)) for k in RESTART_KEYS}
+_RETIRING: list[Category] = []  # slots whose models left the config, kept until their worker has unloaded
+_retire_tasks: dict[str, asyncio.Task] = {}
+
+
+def config_stamp() -> tuple:
+    """The size and time of config.yaml and its includes, to notice a change."""
+    out = []
+    for f in [CONFIG_PATH, *(CONFIG_PATH.parent / inc for inc in RAW_CONFIG.get("include") or [])]:
+        try:
+            st = f.stat()
+            out.append((str(f), st.st_size, st.st_mtime_ns))
+        except OSError:
+            out.append((str(f), None, None))
+    return tuple(out)
+
+
+def _merge(old: Category | None, new: Category) -> Category:
+    """The slot with its new models, keeping the old object (its loaded worker, lock and load errors) if there was one."""
+    if old is None:
+        return new
+    old.models, old.default, old.lookup, old.swap_wait = new.models, new.default, new.lookup, new.swap_wait
+    return old
+
+
+async def _retire(cat: Category) -> None:
+    """Unload a worker whose model left the config, once its requests are done (a load under way finishes first)."""
+    try:
+        async with cat.lock:
+            pass
+        w = cat.current
+        if w is not None and w.inflight:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(w.idle.wait(), 600)
+        if cat.current is w and w is not None and (cat in _RETIRING or w.name not in cat.models):
+            SCHED.log("unloaded", w.name, "removed from the config")
+            await cat.unload("removed from the config")
+    finally:
+        _retire_tasks.pop(cat.name, None)
+        if cat in _RETIRING and cat.current is None:
+            _RETIRING.remove(cat)
+            ALL_CATEGORIES.remove(cat)
+
+
+def reload_config(why: str = "config changed") -> dict[str, Any]:
+    """Load the config again and apply it in place (modules hold the group objects). Returns CONFIG_STATE."""
+    try:
+        groups, post, raw = load_config(CONFIG_PATH)
+        Scheduler.configure(object.__new__(Scheduler), raw)  # check the budget and sets before changing anything
+    except Exception as e:
+        CONFIG_STATE["error"] = f"{type(e).__name__}: {e}"
+        log(f"config not reloaded ({why}), keeping the last one: {CONFIG_STATE['error']}")
+        return CONFIG_STATE
+    old = {c.name: c for c in ALL_CATEGORIES}
+    for g, new in groups.items():
+        slots = {s: _merge(old.pop(c.name, None), c) for s, c in new.slots.items()}
+        Group.__init__(CATEGORIES[g], g, slots, new.default)
+    kept = {n: _merge(old.pop(c.name, None), c) for n, c in post.items()}
+    POST.clear()
+    POST.update(kept)
+    _RETIRING[:] = [c for c in old.values() if c.current is not None or c.loading]
+    ALL_CATEGORIES[:] = [*(c for g in CATEGORIES.values() for c in g.slots.values()), *POST.values(), *_RETIRING]
+    for cat in ALL_CATEGORIES:
+        w = cat.current
+        if w is None:
+            continue
+        if cat in _RETIRING or w.name not in cat.models:
+            if cat.name not in _retire_tasks:
+                _retire_tasks[cat.name] = asyncio.create_task(_retire(cat))
+        elif w.name not in SCHED.timers and w.ttl != cat.models[w.name].ttl:
+            w.set_ttl(cat.models[w.name].ttl)  # the idle timer is Memorize's own: it applies to a loaded worker too
+    restart = [k for k in RESTART_KEYS if raw.get(k) != _STARTED_WITH[k]]
+    SCHED.configure(raw)
+    RAW_CONFIG.clear()
+    RAW_CONFIG.update(raw)
+    CONFIG_STATE.update(loaded_at=time.time(), error=None, restart=restart)
+    models = sum(len(g.models) for g in CATEGORIES.values()) + len(POST)
+    log(f"config reloaded ({why}): {models} models" + (f"; restart to apply {', '.join(restart)}" if restart else ""))
+    return CONFIG_STATE
+
+
+async def watch_config() -> None:
+    """Reload the config when config.yaml or an included file changes (checked every 2 s). A save caught half-written
+    fails to load and is reported; the finished save changes the file again and loads."""
+    seen = config_stamp()
+    while True:
+        await asyncio.sleep(2)
+        now = config_stamp()
+        if now != seen:
+            seen = now
+            reload_config()
 
 
 # --------------------------------------------------------------------------- #

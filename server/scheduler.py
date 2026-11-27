@@ -74,6 +74,36 @@ class Plan:
 
 class Scheduler:
     def __init__(self, raw: dict[str, Any], state_dir: Path) -> None:
+        self.configure(raw)
+        self.state_dir = state_dir
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        # Per system: the same model measures differently on Windows and Linux (Windows counts CUDA's host memory as
+        # the process's own), so each keeps its own figures. A file from before that is taken as this system's.
+        saved = self._read("footprints.json", {})
+        if not saved or set(saved) - {"windows", "linux"}:
+            saved = {PLATFORM: saved}
+        self.learned_all: dict[str, dict[str, dict[str, float]]] = saved
+        self.learned: dict[str, dict[str, float]] = saved.setdefault(PLATFORM, {})
+        saved = self._read("sets.json", {})
+        self.pinned: set[str] = {n for n in saved.get("pinned", []) if n in self.sets}
+        # "<set>/<member index>" -> the alternative clients asked for last, which warming then loads
+        self.preferred: dict[str, str] = dict(saved.get("preferred") or {})
+        self.preferred_dirty = False
+        self.reserved = 0
+        # model -> idle seconds before unloading (0 = never), set from the web UI; overrides the configured ttl
+        self.timers: dict[str, float] = {k: float(v) for k, v in self._read("timers.json", {}).items()}
+        self.peaks: dict[str, dict[str, int]] = {}  # this load's peak per loaded model
+        self.last_used: dict[str, float] = {}  # monotonic, per model
+        self.live_streams: dict[str, int] = collections.Counter()  # open streams per model
+        self.decisions: collections.deque = collections.deque(maxlen=200)
+        self.estimate: Callable[[str], tuple[int, int] | None] = lambda name: None  # set by core.py
+        # (group, worker) of an STT or TTS model, else None (set by core.py). Several speech models may stay loaded,
+        # but only the one used last in its group defends with its priority: the others give way first.
+        self.speech_role: Callable[[str], tuple[str, str] | None] = lambda name: None
+        self.latest: dict[str, str] = {}  # speech group -> the worker used last
+
+    def configure(self, raw: dict[str, Any]) -> None:
+        """The budget, sets and footprint seeds from the config; again when the config file changes."""
         b = {k: for_platform(v) for k, v in (raw.get("budget") or {}).items()}
         b = {k: v for k, v in b.items() if v is not None}
         self.vram_ceiling = int(float(b.get("vram_ceiling_gb", 19.5)) * GB)
@@ -88,7 +118,6 @@ class Scheduler:
         # room they keep now (set by core.measure_units), which loads leave free
         levels = b.get("reserve_priority") or {}
         self.reserve_priority = {"low": int(levels.get("low", 40)), "high": int(levels.get("high", 80)), "max": MAX_PRIORITY}
-        self.reserved = 0
         self.active_window = float(b.get("active_window", 300))
         self.live_grace = float(b.get("live_grace", 60))
         self.default_priority = int(b.get("default_priority", 30))
@@ -111,31 +140,6 @@ class Scheduler:
                 vram_ceiling=int(float(c) * GB) if (c := for_platform(s.get("vram_ceiling_gb"))) else None,
                 try_first=None if (t := for_platform(s.get("try_first"))) is None else bool(t))
         self.seeds: dict[str, dict[str, float]] = {k: dict(v) for k, v in (raw.get("footprints") or {}).items()}
-        self.state_dir = state_dir
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        # Per system: the same model measures differently on Windows and Linux (Windows counts CUDA's host memory as
-        # the process's own), so each keeps its own figures. A file from before that is taken as this system's.
-        saved = self._read("footprints.json", {})
-        if not saved or set(saved) - {"windows", "linux"}:
-            saved = {PLATFORM: saved}
-        self.learned_all: dict[str, dict[str, dict[str, float]]] = saved
-        self.learned: dict[str, dict[str, float]] = saved.setdefault(PLATFORM, {})
-        saved = self._read("sets.json", {})
-        self.pinned: set[str] = {n for n in saved.get("pinned", []) if n in self.sets}
-        # "<set>/<member index>" -> the alternative clients asked for last, which warming then loads
-        self.preferred: dict[str, str] = dict(saved.get("preferred") or {})
-        self.preferred_dirty = False
-        # model -> idle seconds before unloading (0 = never), set from the web UI; overrides the configured ttl
-        self.timers: dict[str, float] = {k: float(v) for k, v in self._read("timers.json", {}).items()}
-        self.peaks: dict[str, dict[str, int]] = {}  # this load's peak per loaded model
-        self.last_used: dict[str, float] = {}  # monotonic, per model
-        self.live_streams: dict[str, int] = collections.Counter()  # open streams per model
-        self.decisions: collections.deque = collections.deque(maxlen=200)
-        self.estimate: Callable[[str], tuple[int, int] | None] = lambda name: None  # set by core.py
-        # (group, worker) of an STT or TTS model, else None (set by core.py). Several speech models may stay loaded,
-        # but only the one used last in its group defends with its priority: the others give way first.
-        self.speech_role: Callable[[str], tuple[str, str] | None] = lambda name: None
-        self.latest: dict[str, str] = {}  # speech group -> the worker used last
 
     # ---- persistence ------------------------------------------------------- #
     def _read(self, name: str, default: Any) -> Any:

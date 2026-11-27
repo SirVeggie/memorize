@@ -104,7 +104,7 @@ llm:
       cmd: ${llama_server} -m ${models}/qwen/Qwen3-8B-Q4_K_M.gguf --port ${PORT} -c 32768 -ngl 999
 ```
 
-Restart Memorize after changing a config file. Voice clips for cloning go in `workers/tts/<model>/voices/<name>.wav`
+Memorize picks up a changed config file by itself, within a couple of seconds ([details](docs/configuration.md#config-changes)). Voice clips for cloning go in `workers/tts/<model>/voices/<name>.wav`
 and are used as `"voice": "<name>"`.
 
 ## Using it from code

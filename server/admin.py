@@ -13,8 +13,9 @@ from pydantic import BaseModel
 import auth
 import reserve
 import scheduler
-from core import (ALL_CATEGORIES, CATEGORIES, LOAD_LOCK, POST, RAW_CONFIG, RECENT, RESERVE, SCHED, SERVER, Category,
-                  ModelConfig, admit_model, evict, group_of, log, measure_units, model_loaded, reclaim, reserve_vram,
+from core import (ALL_CATEGORIES, CATEGORIES, CONFIG_STATE, LOAD_LOCK, POST, RAW_CONFIG, RECENT, RESERVE, SCHED, SERVER,
+                  Category, ModelConfig, admit_model, evict, group_of, launch_spec, log, measure_units, model_loaded,
+                  reclaim, reload_config, reserve_vram,
                   resize_reservation,
                   stats, warm_set)
 from machine import GPU, process_tree, psutil, ram_of
@@ -140,6 +141,8 @@ def model_status(cat: Category, m: ModelConfig, gpu: dict[str, Any]) -> dict[str
             "uptime_s": round(now - w.started_at) if w.started_at else 0, "idle_s": round(now - w.last_used),
             "ttl": w.ttl, "unload_in_s": None if (left := w.unload_in()) is None else round(left),
             "load_s": round(w.load_s, 1), "vram": vram, "ram": ram_of(pids), "over": w.over,
+            # started from an older config: a reload (unload, then load) applies the new one
+            "stale": worker_name in cat.models and launch_spec(w.cfg) != launch_spec(cat.models[worker_name]),
         })
     return item
 
@@ -234,7 +237,8 @@ async def admin_status(request: Request) -> dict:
     recent = [r for r in list(RECENT)[:100] if sees(r["model"])]
     if p.level("stats") != "all":
         recent = [r | {"key": r["key"] if r["key"] == p.key.name else ("another key" if r["key"] else None)} for r in recent]
-    return {"system": system, "groups": groups, "recent": recent, "config_ttl": RAW_CONFIG.get("ttl", 0),
+    config = {"error": CONFIG_STATE["error"], "restart": CONFIG_STATE["restart"]} if p.level("models") == "all" else {}
+    return {"system": system, "groups": groups, "recent": recent, "config_ttl": RAW_CONFIG.get("ttl", 0), "config": config,
             "scheduler": await scheduler_status(gpu, sees, p), "access": access_of(p)}
 
 
@@ -310,9 +314,17 @@ async def admin_ttl(body: AdminModel, request: Request) -> dict:
     SCHED.set_timer(worker, body.ttl)
     ttl = SCHED.timers.get(worker, cat.models[worker].ttl)
     if cat.is_loaded(name) and cat.current is not None:
-        cat.current.set_ttl(cat.current.cfg.ttl if body.ttl is None else body.ttl)
+        cat.current.set_ttl(ttl)
         ttl = cat.current.ttl
     return {"model": worker, "ttl": ttl}
+
+
+@router.post("/admin/config/reload")
+def admin_config_reload(request: Request) -> dict:
+    """Load config.yaml again now (it is also reloaded by itself when it changes). Returns the error if it doesn't
+    load, and the settings that need a restart."""
+    p = auth.require_admin(request, "models", "all")
+    return reload_config(f"asked by the {p.who}")
 
 
 @router.post("/admin/footprint/reset")

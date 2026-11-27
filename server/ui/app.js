@@ -187,6 +187,7 @@
 
   function renderAll(d) {
     renderMeter(d);
+    renderConfig(d.config || {});
     if (editing()) return; // don't throw away a half-typed value or close an open dropdown
     if (tab === "overview") { renderSystem(d); renderBudget(d.scheduler, (d.system.gpu || {}).total); renderReservations(d.scheduler.reservations || []); renderLoaded(d); renderSets(d.scheduler); }
     if (tab === "models") renderGroups(d);
@@ -197,6 +198,14 @@
     const g = d.system.gpu || {};
     const pct = g.total ? Math.min(100, (g.used || 0) / g.total * 100) : 0;
     patch($("meter"), `GPU ${gb(g.used)} / ${gb(g.total)} <span class="progress"><span class="progress-fill" style="width:${pct}%;display:block"></span></span>`);
+  }
+
+  // config.yaml is reloaded by itself when it changes: say when the last change didn't load, or needs a restart
+  function renderConfig(c) {
+    let h = c.error ? `<div class="notice error"><span>config.yaml didn't load, so the last good config is still in use: <code>${esc(c.error)}</code></span></div>` : "";
+    if (c.restart && c.restart.length) h += `<div class="notice warn"><span>Restart the server to apply the changed ${c.restart.map((k) => `<code>${esc(k)}</code>`).join(", ")} setting${c.restart.length === 1 ? "" : "s"}.</span></div>`;
+    $("config-note").hidden = !h;
+    patch($("config-note"), h);
   }
 
   function splitBar(mine, total, used) {
@@ -256,6 +265,7 @@
     let h = `<span class="state ${m.state}"><i></i>${m.state === "busy" ? `busy · ${m.inflight}` : m.state}</span>`;
     if (m.shared_with) h += `<div class="sub">via ${esc(m.shared_with)}</div>`;
     if (m.over) h += `<div class="sub">past the ceiling</div>`;
+    if (m.stale) h += `<div class="sub">config changed: unload to apply</div>`;
     if (m.error) h += `<div class="err">${esc(m.error)}</div>`;
     else if (m.load_error && m.state === "unloaded") h += `<div class="err">Load failed: ${esc(m.load_error)}</div>`;
     return h;
@@ -325,7 +335,7 @@
           m.description && m.description === short ? `<span class="tip-dot" data-tip="${esc(m.description)}" data-if-cut tabindex="0" hidden>?</span>` : ""}</div>
       <div class="m-line">
         <span class="state ${m.state}"><i></i>${m.state === "busy" ? `busy · ${m.inflight}` : m.state}</span>
-        <div class="facts">${mem ? `<span><b>${mem}</b></span>` : ""}${m.shared_with ? `<span>via <b>${esc(m.shared_with)}</b></span>` : ""}${m.over ? "<span>past the ceiling</span>" : ""}${idle}${statsFacts(m, g)}</div>
+        <div class="facts">${mem ? `<span><b>${mem}</b></span>` : ""}${m.shared_with ? `<span>via <b>${esc(m.shared_with)}</b></span>` : ""}${m.over ? "<span>past the ceiling</span>" : ""}${m.stale ? '<span data-tip="Its launch settings changed in the config; it runs on the old ones until it loads again">config changed · unload to apply</span>' : ""}${idle}${statsFacts(m, g)}</div>
         ${actions(m)}</div>
       ${err ? `<div class="err">${err}</div>` : ""}</div>`;
   }

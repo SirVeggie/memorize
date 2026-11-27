@@ -35,7 +35,8 @@ from core import ALL_CATEGORIES, DECISION, EMBED, LLM, RAW_CONFIG, STT, TTS, log
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
     await core.adopt_workers()
-    tasks = [asyncio.create_task(t()) for t in (core.idle_reaper, core.preload, core.keep_warm, core.monitor)]
+    tasks = [asyncio.create_task(t()) for t in (core.idle_reaper, core.preload, core.keep_warm, core.monitor,
+                                                         core.watch_config)]
     try:
         yield
     finally:
