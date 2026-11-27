@@ -52,13 +52,13 @@ embed:
   default: my-embed
   models:
     my-embed:
-      description: Image/text embeddings on the GPU
+      description: Image/text embeddings
       fallback: my-embed-cpu   # when there's no room on the GPU
       cwd: ../my-embed
       cmd: ["${python}", -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
       env: {EMBED_DEVICE: cuda}
     my-embed-cpu:
-      description: The same on the CPU
+      description: Image/text embeddings
       cwd: ../my-embed
       cmd: ["${python}", -m, uvicorn, app.main:app, --host, 127.0.0.1, --port, "${PORT}"]
       env: {EMBED_DEVICE: cpu}
