@@ -59,6 +59,37 @@
   }
   const fail = (e) => { if (e.message !== "401") toast(e.message, true); };
 
+  // Renders reuse the elements already on the page: only what changed is touched, so the 2 s poll doesn't
+  // rebuild buttons under the pointer (their hover flickered) or restart transitions.
+  function patch(el, html) {
+    if (el._html === html) return;
+    el._html = html;
+    const box = document.createElement(el.tagName);  // parsed in the same context as el.innerHTML (tables get their tbody)
+    box.innerHTML = html;
+    morphChildren(el, box);
+  }
+  function morphChildren(to, from) {
+    const a = [...to.childNodes], b = [...from.childNodes];
+    b.forEach((n, i) => {
+      const o = a[i];
+      if (!o) to.appendChild(n);
+      else if (o.nodeType !== n.nodeType || o.nodeName !== n.nodeName) to.replaceChild(n, o);
+      else if (n.nodeType === 1) morphEl(o, n);
+      else if (o.nodeValue !== n.nodeValue) o.nodeValue = n.nodeValue;
+    });
+    for (let i = b.length; i < a.length; i++) a[i].remove();
+  }
+  function morphEl(o, n) {
+    for (const { name } of [...o.attributes]) if (!n.hasAttribute(name)) o.removeAttribute(name);
+    for (const { name, value } of n.attributes) if (o.getAttribute(name) !== value) o.setAttribute(name, value);
+    if (o.tagName === "INPUT") {
+      if (o.checked !== n.hasAttribute("checked")) o.checked = n.hasAttribute("checked");
+      if (o !== document.activeElement && o.value !== (n.getAttribute("value") ?? "")) o.value = n.getAttribute("value") ?? "";
+    }
+    morphChildren(o, n);
+    if (o.tagName === "OPTION" && o.selected !== n.hasAttribute("selected")) o.selected = n.hasAttribute("selected");
+  }
+
   // ---------------------------------------------------------------- login
   async function showAuth() {
     stopPolling();
@@ -165,7 +196,7 @@
   function renderMeter(d) {
     const g = d.system.gpu || {};
     const pct = g.total ? Math.min(100, (g.used || 0) / g.total * 100) : 0;
-    $("meter").innerHTML = `GPU ${gb(g.used)} / ${gb(g.total)} <span class="progress"><span class="progress-fill" style="width:${pct}%;display:block"></span></span>`;
+    patch($("meter"), `GPU ${gb(g.used)} / ${gb(g.total)} <span class="progress"><span class="progress-fill" style="width:${pct}%;display:block"></span></span>`);
   }
 
   function splitBar(mine, total, used) {
@@ -184,7 +215,7 @@
       <div class="facts legend"><span><i style="background:var(--sage)"></i>Memorize <b>${gb(ram.memorize)}</b></span><span><i style="background:rgba(255,255,255,.3)"></i>other apps <b>${gb(ram.used - (ram.memorize || 0))}</b></span></div></div>`;
     h += `<div class="panel"><div class="panel-head"><h2>GPU load</h2></div><div class="big">${g.util ?? "–"}%</div>
       <div class="facts"><span><b>${g.temp ?? "–"}</b> °C</span><span><b>${g.power != null ? Math.round(g.power) : "–"}</b> W</span>${d.system.cpu != null ? `<span>CPU <b>${Math.round(d.system.cpu)}%</b></span>` : ""}<span><b>${loadedN}</b> model${loadedN === 1 ? "" : "s"} loaded</span><span>idle unload <b>${ttlLabel(d.config_ttl)}</b></span></div></div>`;
-    $("system").innerHTML = h;
+    patch($("system"), h);
   }
 
   // The bar spans the whole card (gpuTotal), so its empty end is memory actually free and the ceiling sits where it is.
@@ -196,27 +227,27 @@
     bar += `<span class="others" style="width:${w(b.others)}%">${w(b.others) > 9 ? "other apps " + gb(b.others) : ""}</span>`;
     if (b.reserved) bar += `<span class="reserved" style="width:${w(b.reserved)}%">${w(b.reserved) > 9 ? "reserved " + gb(b.reserved) : ""}</span>`;
     bar += `<i class="over" style="width:${100 - w(b.ceiling)}%"></i>`;
-    $("budget").innerHTML = bar;
-    $("budget-note").innerHTML = s.loading ? '<span class="state loading"><i></i>loading a model</span>' : `ceiling ${gb(b.ceiling)}`;
+    patch($("budget"), bar);
+    patch($("budget-note"), s.loading ? '<span class="state loading"><i></i>loading a model</span>' : `ceiling ${gb(b.ceiling)}`);
     $("procs").hidden = !showProcs || !(b.processes && b.processes.length);
-    if (!$("procs").hidden) $("procs").innerHTML = `<table><tr><th>Process</th><th class="num">PID</th><th class="num">VRAM</th><th></th></tr>${b.processes.map((x) =>
+    if (!$("procs").hidden) patch($("procs"), `<table><tr><th>Process</th><th class="num">PID</th><th class="num">VRAM</th><th></th></tr>${b.processes.map((x) =>
       `<tr><td><span class="${x.pid ? "name" : "muted"}">${esc(x.name)}</span></td><td class="num">${x.pid ?? "–"}</td><td class="num">${gb(x.vram)}</td>
-      <td>${x.memorize ? '<span class="chip ghost">Memorize</span>' : ""}${x.reservation ? `<span class="chip ghost">reserved · ${esc(x.reservation)}</span>` : ""}</td></tr>`).join("")}</table>`;
-    $("budget-facts").innerHTML = `<span><b>${gb(b.used)}</b> used</span><span><b>${gb(Math.max(0, b.free))}</b> free under the ceiling</span><span>Memorize <b>${gb(b.ours)}</b></span>${b.processes && b.processes.length ? `<button class="btn btn-ghost small" id="procs-toggle" aria-expanded="${showProcs}">other apps <b>${gb(b.others)}</b> ${showProcs ? "▴" : "▾"}</button>` : `<span>other apps <b>${gb(b.others)}</b></span>`}${b.reserved ? `<span>reserved <b>${gb(b.reserved)}</b></span>` : ""}` +
-      b.units.filter((u) => u.vram > 64 * 2 ** 20).map((u, i) => `<span class="legend"><i style="background:${PALETTE[i % PALETTE.length]}"></i>${esc(u.name)} <b>${gb(u.vram)}</b>${u.protected ? " · protected" : ""}</span>`).join("");
+      <td>${x.memorize ? '<span class="chip ghost">Memorize</span>' : ""}${x.reservation ? `<span class="chip ghost">reserved · ${esc(x.reservation)}</span>` : ""}</td></tr>`).join("")}</table>`);
+    patch($("budget-facts"), `<span><b>${gb(b.used)}</b> used</span><span><b>${gb(Math.max(0, b.free))}</b> free under the ceiling</span><span>Memorize <b>${gb(b.ours)}</b></span>${b.processes && b.processes.length ? `<button class="btn btn-ghost small" id="procs-toggle" aria-expanded="${showProcs}">other apps <b>${gb(b.others)}</b> ${showProcs ? "▴" : "▾"}</button>` : `<span>other apps <b>${gb(b.others)}</b></span>`}${b.reserved ? `<span>reserved <b>${gb(b.reserved)}</b></span>` : ""}` +
+      b.units.filter((u) => u.vram > 64 * 2 ** 20).map((u, i) => `<span class="legend"><i style="background:${PALETTE[i % PALETTE.length]}"></i>${esc(u.name)} <b>${gb(u.vram)}</b>${u.protected ? " · protected" : ""}</span>`).join(""));
   }
 
   function renderReservations(list) {
     $("reservations-panel").hidden = !list.length;
     if (!list.length) return;
-    $("reservations").innerHTML = `<div class="scroll"><table><tr><th>Program</th><th>Priority</th><th class="num">Reserved</th><th class="num">In use</th><th class="num">Kept free</th><th>Since</th><th></th></tr>${list.map((r) => `
+    patch($("reservations"), `<div class="scroll"><table><tr><th>Program</th><th>Priority</th><th class="num">Reserved</th><th class="num">In use</th><th class="num">Kept free</th><th>Since</th><th></th></tr>${list.map((r) => `
       <tr><td><span class="name">${esc(r.name)}</span>${r.pid ? ` <span class="sub">pid ${r.pid}</span>` : ""}${r.key ? `<div class="sub">${esc(r.key)}</div>` : ""}</td>
       <td><span class="chip ghost ${r.level === "max" ? "warn" : ""}">${esc(r.level)}</span></td>
       <td class="num">${gb(r.size)}${r.dynamic ? `<div class="sub">${r.starting ? `starting · at least ${gb(r.initial)}` : `use + ${gb(r.headroom)}`}</div>` : ""}</td>
       <td class="num">${gb(r.used)}</td><td class="num">${gb(r.room)}</td>
       <td class="wrap">${ago(r.since)}</td>
       <td><div class="actions">${r.state !== "held" ? `<span class="state loading"><i></i>${r.state}</span>`
-        : `<button class="btn" data-reserve="${esc(r.name)}" data-force="0">Release</button>${r.kill ? `<button class="btn btn-ghost" data-reserve="${esc(r.name)}" data-force="1">Kill</button>` : ""}`}</div></td></tr>`).join("")}</table></div>`;
+        : `<button class="btn" data-reserve="${esc(r.name)}" data-force="0">Release</button>${r.kill ? `<button class="btn btn-ghost" data-reserve="${esc(r.name)}" data-force="1">Kill</button>` : ""}`}</div></td></tr>`).join("")}</table></div>`);
   }
 
   const isLoaded = (m) => ["loaded", "busy", "error"].includes(m.state);
@@ -303,8 +334,8 @@
   function renderGroups(d) {
     const groups = d.groups.filter((g) => g.models.length);
     if (modelFilter.group && !groups.some((g) => g.group === modelFilter.group)) modelFilter.group = "";
-    $("model-group").innerHTML = [["", "All"], ...groups.map((g) => [g.group, GROUP_SHORT[g.group] || g.group])].map(([v, label]) =>
-      `<button class="seg-btn ${modelFilter.group === v ? "on" : ""}" data-g="${esc(v)}">${esc(label)}</button>`).join("");
+    patch($("model-group"), [["", "All"], ...groups.map((g) => [g.group, GROUP_SHORT[g.group] || g.group])].map(([v, label]) =>
+      `<button class="seg-btn ${modelFilter.group === v ? "on" : ""}" data-g="${esc(v)}">${esc(label)}</button>`).join(""));
     const words = modelFilter.q.toLowerCase().split(/\s+/).filter(Boolean);
     let shown = 0, total = 0, loaded = 0;
     const html = groups.filter((g) => !modelFilter.group || g.group === modelFilter.group).map((g) => {
@@ -319,41 +350,41 @@
           <div class="head-right small muted">${models.length < g.models.length ? `${models.length} of ` : ""}${g.models.length} model${g.models.length === 1 ? "" : "s"}${on ? ` · <span class="state loaded">${on} loaded</span>` : ""}</div></div>
         <div class="mlist">${models.map((m) => modelRow(m, g.group)).join("")}</div></div>`;
     }).join("");
-    $("groups").innerHTML = html || `<div class="panel"><p class="sub" style="margin:0">No models match.</p></div>`;
+    patch($("groups"), html || `<div class="panel"><p class="sub" style="margin:0">No models match.</p></div>`);
     $("model-count").textContent = `${shown < total ? `${shown} of ` : ""}${total} models · ${loaded} loaded`;
   }
 
   function renderLoaded(d) {
     const rows = d.groups.flatMap((g) => g.models.filter((m) => (isLoaded(m) || m.state === "loading") && !m.shared_with));
-    $("loaded").innerHTML = rows.length ? `<div class="scroll"><table><tr><th>Model</th><th>Group</th><th>State</th><th class="num">VRAM</th><th class="num">RAM</th><th>Idle</th><th></th></tr>${rows.map((m) => `
+    patch($("loaded"), rows.length ? `<div class="scroll"><table><tr><th>Model</th><th>Group</th><th>State</th><th class="num">VRAM</th><th class="num">RAM</th><th>Idle</th><th></th></tr>${rows.map((m) => `
       <tr><td><span class="name">${esc(m.name)}</span></td><td><span class="chip ghost">${GROUP_SHORT[m.group] || esc(m.group)}</span></td><td>${stateCell(m)}</td>
       <td class="num">${gb(m.vram)}</td><td class="num">${gb(m.ram)}</td><td class="wrap">${idleCell(m)}</td><td>${actions(m)}</td></tr>`).join("")}</table></div>`
-      : `<p class="sub" style="margin:0">Nothing loaded. Models load on their first request, or with Load on the Models tab.</p>`;
+      : `<p class="sub" style="margin:0">Nothing loaded. Models load on their first request, or with Load on the Models tab.</p>`);
   }
 
   function renderSets(s) {
-    $("sets").innerHTML = s.sets.map((x) => `<div class="set">
+    patch($("sets"), s.sets.map((x) => `<div class="set">
       <div class="row"><span class="name">${esc(x.name)}</span><span class="chip st-${x.state}">${x.state}</span><span class="sub" style="margin-left:auto">priority ${x.priority}</span></div>
       ${x.description ? `<div class="sub">${esc(x.description)}</div>` : ""}
       <ul>${x.members.map((m) => `<li><i class="dot ${m.loaded ? "on" : ""}"></i><span>${m.loaded ? `<b>${esc(m.loaded)}</b>` : `<span class="muted">${esc(m.alternatives[0])}</span>`}${m.alternatives.length > 1 ? `<span class="sub"> · ${m.alternatives.length - 1} alternative${m.alternatives.length > 2 ? "s" : ""}</span>` : ""}${m.optional ? '<span class="sub"> · optional</span>' : ""}</span></li>`).join("")}</ul>
       <div class="row"><span class="sub" style="flex:1">when full: ${esc(x.on_full)}${x.live ? " · live while speech runs" : ""}${x.ceiling ? ` · up to ${gb(x.ceiling)}` : ""}</span>
         ${x.pinned ? `<button class="btn" data-set="${esc(x.name)}" data-active="0">Release</button>` : `<button class="btn" data-set="${esc(x.name)}" data-active="1">Pin</button>`}</div>
-    </div>`).join("");
+    </div>`).join(""));
   }
 
   function renderRecent(recent) {
     const rows = recent.filter((r) => !recentFilter || r.group === recentFilter);
-    $("recent").innerHTML = `<tr><th>Time</th><th>Key</th><th>Model</th><th>Kind</th><th>Size</th><th class="num">Waited</th><th class="num">First</th><th class="num">Total</th><th class="num">Tok/s · audio</th><th>Result</th></tr>` +
+    patch($("recent"), `<tr><th>Time</th><th>Key</th><th>Model</th><th>Kind</th><th>Size</th><th class="num">Waited</th><th class="num">First</th><th class="num">Total</th><th class="num">Tok/s · audio</th><th>Result</th></tr>` +
       (rows.length ? rows.map((r) => `<tr><td class="num">${time(r.at)}</td><td>${r.key ? esc(r.key) : '<span class="muted">–</span>'}</td><td>${esc(r.model)}</td><td class="sub">${esc(r.kind)}</td><td class="sub">${esc(r.size)}</td>
         <td class="num">${ms(r.wait_ms)}</td><td class="num">${ms(r.first_ms)}</td><td class="num">${ms(r.total_ms)}</td><td class="num">${r.tok_s != null ? r.tok_s : r.audio_s != null ? r.audio_s + " s" : "–"}</td>
         <td class="wrap">${r.ok ? '<span class="state loaded"><i></i>ok</span>' : `<span class="err">${esc(r.error || "failed")}</span>`}</td></tr>`).join("")
-        : `<tr><td colspan="10" class="sub">No requests since Memorize started.</td></tr>`);
+        : `<tr><td colspan="10" class="sub">No requests since Memorize started.</td></tr>`));
   }
 
   function renderDecisions(list) {
-    $("decisions").innerHTML = `<tr><th>Time</th><th>Action</th><th>Model</th><th>Why</th></tr>` + (list.length
+    patch($("decisions"), `<tr><th>Time</th><th>Action</th><th>Model</th><th>Why</th></tr>` + (list.length
       ? list.map((x) => `<tr><td class="num">${time(x.at)}</td><td class="a-${esc(x.action.split(" ")[0])}">${esc(x.action)}</td><td>${esc(x.model)}</td><td class="sub wrap">${esc(x.reason)}</td></tr>`).join("")
-      : `<tr><td colspan="4" class="sub">Nothing decided yet.</td></tr>`);
+      : `<tr><td colspan="4" class="sub">Nothing decided yet.</td></tr>`));
   }
 
   // model and set actions
@@ -465,11 +496,11 @@
   }
 
   function renderKeyList() {
-    $("keylist").innerHTML = keys.length ? keys.map((k) => `<button class="keyrow ${k.id === selected ? "on" : ""} ${k.disabled ? "disabled" : ""}" data-key="${k.id}">
+    patch($("keylist"), keys.length ? keys.map((k) => `<button class="keyrow ${k.id === selected ? "on" : ""} ${k.disabled ? "disabled" : ""}" data-key="${k.id}">
       <div class="top"><span class="name">${esc(k.name)}</span>${k.disabled ? '<span class="chip ghost">disabled</span>' : ""}<span class="mono">${esc(k.prefix)}…</span></div>
       <div class="chips">${accessChips(k)}</div>
       <div class="sub">${k.stats.requests} request${k.stats.requests === 1 ? "" : "s"} · used ${ago(k.last_used)}</div></button>`).join("")
-      : `<p class="sub" style="margin:0">No keys yet. Clients need one: create it with New key.</p>`;
+      : `<p class="sub" style="margin:0">No keys yet. Clients need one: create it with New key.</p>`);
   }
 
   function select(id) {
@@ -492,7 +523,7 @@
   function renderEditor() {
     const box = $("key-editor");
     const k = keys.find((x) => x.id === selected);
-    if (!draft || (!k && selected !== "new")) { box.innerHTML = `<div class="panel-head"><h2>Key</h2></div><p class="sub" style="margin:0">Pick a key, or create one.</p>`; return; }
+    if (!draft || (!k && selected !== "new")) { patch(box, `<div class="panel-head"><h2>Key</h2></div><p class="sub" style="margin:0">Pick a key, or create one.</p>`); return; }
     const isNew = selected === "new";
     const groupRow = (g) => {
       const models = catalog[g] || [];
@@ -504,7 +535,7 @@
       if (acc && !all) h += `<div class="models chips">${models.map((m) => `<button class="chip ${acc.includes(m.name) ? "on" : ""}" data-pick="${g}" data-model="${esc(m.name)}">${esc(m.name)}</button>`).join("")}</div>`;
       return h;
     };
-    box.innerHTML = `<div class="panel-head"><h2>${isNew ? "New key" : "Key"}</h2>
+    patch(box, `<div class="panel-head"><h2>${isNew ? "New key" : "Key"}</h2>
         <div class="head-right">${!isNew ? `<button class="btn" id="key-toggle">${k.disabled ? "Enable" : "Disable"}</button><button class="icon-btn danger" id="key-delete" aria-label="Delete key">${ICON_TRASH}</button>` : ""}</div></div>
       ${newSecret ? `<div class="notice info" style="flex-direction:column"><span>Copy the key now; it isn't shown again.</span>
         <div class="secret"><input class="input mono" id="secret" readonly value="${esc(newSecret)}"><button class="btn" id="copy-secret">${ICON_COPY}Copy</button></div></div>` : ""}
@@ -513,7 +544,7 @@
       <div class="field"><label>Admin <span class="sub">· “Included” means the models this key may use</span></label><div class="access">${ADMIN.map(([area, label, levels]) => `<div class="opt"><span>${label}</span>
         <div class="seg">${Object.entries(levels).map(([v, text]) => `<button class="seg-btn ${draft.admin[area] === v ? "on" : ""}" data-admin="${area}" data-v="${v}">${text}</button>`).join("")}</div></div>`).join("")}</div></div>
       <div class="row"><button class="btn btn-primary" id="key-save" ${changed() ? "" : "disabled"}>${isNew ? "Create key" : "Save"}</button>
-        ${!isNew ? `<span class="sub">created ${new Date(k.created * 1000).toLocaleDateString()} · ${esc(k.prefix)}…</span>` : ""}</div>`;
+        ${!isNew ? `<span class="sub">created ${new Date(k.created * 1000).toLocaleDateString()} · ${esc(k.prefix)}…</span>` : ""}</div>`);
   }
 
   function refreshSave() { const b = $("key-save"); if (b) b.disabled = !changed(); }
@@ -583,7 +614,7 @@
     }
     const peak = Math.max(1, ...days.map(([, n]) => n));
     const models = Object.entries(s.models).sort((a, b) => b[1].requests - a[1].requests);
-    box.innerHTML = `<div class="panel-head"><h2>Usage</h2><div class="head-right small muted">${k.last_used ? `last used ${ago(k.last_used)}${k.last_ip ? " from " + esc(k.last_ip) : ""}` : "not used yet"}</div></div>
+    patch(box, `<div class="panel-head"><h2>Usage</h2><div class="head-right small muted">${k.last_used ? `last used ${ago(k.last_used)}${k.last_ip ? " from " + esc(k.last_ip) : ""}` : "not used yet"}</div></div>
       <div class="row">
         <div class="stat"><b>${num(s.requests)}</b><span>requests</span></div>
         <div class="stat"><b>${num(s.errors)}</b><span>errors</span></div>
@@ -595,7 +626,7 @@
       ${models.length ? `<div class="scroll"><table><tr><th>Model</th><th>Group</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">Tokens in</th><th class="num">Tokens out</th><th class="num">Audio</th></tr>
         ${models.map(([name, m]) => `<tr><td>${esc(name)}</td><td><span class="chip ghost">${GROUP_SHORT[m.group] || esc(m.group)}</span></td><td class="num">${num(m.requests)}</td><td class="num">${m.errors || 0}</td>
           <td class="num">${m.tokens_in ? num(m.tokens_in) : "–"}</td><td class="num">${m.tokens_out ? num(m.tokens_out) : "–"}</td><td class="num">${m.audio_s ? dur(m.audio_s) : "–"}</td></tr>`).join("")}</table></div>` : ""}
-      <div class="row"><button class="btn btn-ghost" id="reset-stats">Reset usage</button></div>`;
+      <div class="row"><button class="btn btn-ghost" id="reset-stats">Reset usage</button></div>`);
   }
   $("key-stats").addEventListener("click", async (e) => {
     if (!e.target.closest("#reset-stats")) return;
